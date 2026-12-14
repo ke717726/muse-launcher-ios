@@ -19,7 +19,7 @@ jobs:
     # macos-26 + Xcode 26 provides the iOS 26 SDK required by the
     # Liquid Glass APIs; the deployment target stays iOS 17 and all
     # glass calls are availability-gated with material fallbacks.
-    runs-on: macos-26
+    runs-on: macos-15
 
     steps:
       - name: Check out repository
