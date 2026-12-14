@@ -27,10 +27,12 @@ struct ContentView: View {
     @State private var showingWorkflows = false
     @State private var feedNotice: FeedNotice?
     @Namespace private var accountBarNamespace
+    @State private var keyboardVisible = false
 
     /// Outcome of a shared-space feed, shown after the space sheet
     /// dismisses and the target account is in front.
     struct FeedNotice: Identifiable {
+        
         let id = UUID()
         var title: String
         var message: String
@@ -407,8 +409,15 @@ struct ContentView: View {
             }
             Divider()
             webViewArea
+                .ignoresSafeArea(.keyboard, edges: .bottom)
+            if !keyboardVisible {
             accountBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+            .animation(.easeInOut(duration: 0.25), value: keyboardVisible)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardVisible = true }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardVisible = false }
     }
 
     /// Top toolbar: back/forward/reload stay fixed on the left;
