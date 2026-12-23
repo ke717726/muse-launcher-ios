@@ -1,21 +1,26 @@
-name: Build unsigned IPA (intel)
+name: Build unsigned IPA matrix
 
 "on":
   push:
-    branches: [build-intel]
+    branches: [build-matrix]
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-intel-ipa
+  group: build-matrix-ipa
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build unsigned IPA intel
-    runs-on: macos-26-intel
+    name: Build ${{ matrix.runner }} slot ${{ matrix.slot }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-26-intel, macos-15]
+        slot: [1, 2, 3, 4, 5]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -101,17 +106,8 @@ jobs:
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MuseLauncher-unsigned-ipa
+          name: MuseLauncher-${{ matrix.runner }}-${{ matrix.slot }}
           path: |
             MuseLauncher-unsigned.ipa
             MuseLauncher-unsigned.ipa.sha256
           if-no-files-found: error
-      - name: Publish IPA to latest release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest MuseLauncher-unsigned.ipa MuseLauncher-unsigned.ipa.sha256 --clobber
-          else
-            gh release create latest MuseLauncher-unsigned.ipa MuseLauncher-unsigned.ipa.sha256 --title "Latest unsigned IPA" --notes "Unsigned MuseLauncher 1.5.3 IPA built by GitHub Actions. Sign it with AltStore/SideStore before installing."
-          fi
