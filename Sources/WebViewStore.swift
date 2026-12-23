@@ -21,6 +21,10 @@ struct BrowserNavigationState: Equatable {
 @MainActor
 final class WebViewStore: ObservableObject {
     @Published private(set) var navigationStates: [UUID: BrowserNavigationState] = [:]
+    @Published private(set) var terminatedAccountIDs: Set<UUID> = []
+    private var recentAccountIDs: [UUID] = []
+    private var resumeURLs: [UUID: URL] = [:]
+    static let maxLiveWebViews = 2
 
     private var webViews: [UUID: WKWebView] = [:]
     private var delegates: [UUID: BrowserWebViewDelegate] = [:]
@@ -39,7 +43,7 @@ final class WebViewStore: ObservableObject {
         didSet { applyAutoApprove() }
     }
     var selectedAccountID: UUID? {
-        didSet { applyAutoApprove() }
+        didSet { applyAutoApprove(); applyTaskProbe() }
     }
     var taskBoardEnabled: Bool = false {
         didSet { applyTaskProbe() }
@@ -51,6 +55,7 @@ final class WebViewStore: ObservableObject {
     static let safariUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
 
     func webView(for account: Account) -> WKWebView {
+        touch(account.id)
         if let existingWebView = webViews[account.id] {
             if appliedProxyFingerprints[account.id] == proxyFingerprint(for: account) {
                 return existingWebView
@@ -61,7 +66,30 @@ final class WebViewStore: ObservableObject {
             removeWebView(for: account.id)
             return makeWebView(for: account, initialURL: resumeURL ?? Self.homeURL)
         }
-        return makeWebView(for: account, initialURL: Self.homeURL)
+        return makeWebView(for: account, initialURL: resumeURLs[account.id] ?? Self.homeURL)
+    }
+
+    private func touch(_ id: UUID) {
+        recentAccountIDs.removeAll { $0 == id }
+        recentAccountIDs.append(id)
+    }
+
+    /// Keep only current + most recent web view live (iOS 17 memory).
+    private func evictExcessWebViews(keeping keepID: UUID) {
+        while webViews.count > Self.maxLiveWebViews {
+            guard let victim = recentAccountIDs.first(where: { $0 != keepID && $0 != selectedAccountID && webViews[$0] != nil }) else { break }
+            if let url = webViews[victim]?.url { resumeURLs[victim] = url }
+            removeWebView(for: victim)
+            recentAccountIDs.removeAll { $0 == victim }
+        }
+    }
+
+    func recoverWebView(for account: Account) {
+        terminatedAccountIDs.remove(account.id)
+        if let webView = webViews[account.id] {
+            if webView.url != nil { webView.reload() }
+            else { webView.load(URLRequest(url: resumeURLs[account.id] ?? Self.homeURL)) }
+        } else { _ = webView(for: account) }
     }
 
     /// Forces a rebuild (e.g. after a proxy edit) preserving the page.
@@ -136,8 +164,10 @@ final class WebViewStore: ObservableObject {
                 }
             }
         )
+        delegate.onTerminated = { [weak self] id in Task { @MainActor in self?.terminatedAccountIDs.insert(id) } }
         delegates[account.id] = delegate
         webViews[account.id] = webView
+        evictExcessWebViews(keeping: account.id)
         delegate.attach(to: webView)
 
         // Re-inject pending imported session cookies before first
@@ -183,6 +213,7 @@ final class WebViewStore: ObservableObject {
     // MARK: - Theme / auto-approve application
 
     private func handlePageFinished(accountID: UUID) {
+        terminatedAccountIDs.remove(accountID)
         if let webView = webViews[accountID] {
             webView.evaluateJavaScript(
                 InjectedScripts.themeScript(dark: themeDark),
@@ -223,9 +254,10 @@ final class WebViewStore: ObservableObject {
     }
 
     private func applyTaskProbe() {
-        for (_, webView) in webViews {
+        // Probe only the foreground account; stop it everywhere else.
+        for (accountID, webView) in webViews {
             webView.evaluateJavaScript(
-                taskBoardEnabled
+                (taskBoardEnabled && accountID == selectedAccountID)
                     ? InjectedScripts.taskProbeStartScript
                     : InjectedScripts.taskProbeStopScript,
                 completionHandler: nil

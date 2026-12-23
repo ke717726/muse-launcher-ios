@@ -32,7 +32,6 @@ struct ContentView: View {
     /// Outcome of a shared-space feed, shown after the space sheet
     /// dismisses and the target account is in front.
     struct FeedNotice: Identifiable {
-        
         let id = UUID()
         var title: String
         var message: String
@@ -157,7 +156,12 @@ struct ContentView: View {
                 // resumes on return; nothing runs while frozen.
                 workflowStore.setForeground(phase == .active)
                 if phase == .active, let selectedID = accountStore.selectedAccountID {
-                    probeIdentity(accountID: selectedID)
+                    // Let the page recover first; probing immediately
+                    // competes with WebContent restart after backgrounding.
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        if scenePhase == .active { probeIdentity(accountID: selectedID) }
+                    }
                 }
             }
             .onChange(of: accountStore.proxyRevision) { _, _ in
@@ -411,13 +415,17 @@ struct ContentView: View {
             webViewArea
                 .ignoresSafeArea(.keyboard, edges: .bottom)
             if !keyboardVisible {
-            accountBar
+                accountBar
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-            .animation(.easeInOut(duration: 0.25), value: keyboardVisible)
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardVisible = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardVisible = false }
+        .animation(.easeInOut(duration: 0.22), value: keyboardVisible)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardVisible = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardVisible = false
+        }
     }
 
     /// Top toolbar: back/forward/reload stay fixed on the left;
@@ -685,6 +693,19 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay {
+            if let account = selectedAccount,
+               webViewStore.terminatedAccountIDs.contains(account.id) {
+                VStack(spacing: 12) {
+                    Image(systemName: "arrow.clockwise.circle").font(.largeTitle)
+                    Text("页面已回收，点按恢复").font(.subheadline)
+                    Button("重新加载") { webViewStore.recoverWebView(for: account) }
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding(20)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
     }
 
     /// Floating glass account bar. Each item is a capsule with the
@@ -816,6 +837,13 @@ struct ContentView: View {
                     store: accountStore, account: account,
                     size: 44, circular: true
                 )
+                .overlay(alignment: .bottomTrailing) {
+                    // Proxy status dot: blue = per-account proxy, gray = direct.
+                    Circle()
+                        .fill(account.proxySettings != nil ? Color.blue : Color.gray.opacity(0.6))
+                        .frame(width: 10, height: 10)
+                        .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
+                }
                 if isSelected {
                     Text(account.displayName)
                         .font(.subheadline.weight(.semibold))

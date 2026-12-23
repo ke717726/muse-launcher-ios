@@ -13,6 +13,8 @@ struct AccountEditView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var pickedImage: UIImage?
     @State private var proxyTestMessage: String?
+    @State private var proxyLinkText: String = ""
+    @State private var proxyImportMessage: String?
     @State private var isTestingProxy = false
     @State private var isRedetectingIdentity = false
     @State private var identityProbeMessage: String?
@@ -211,6 +213,14 @@ struct AccountEditView: View {
                 Section {
                     Toggle(store.t("proxy_enabled"), isOn: $draft.proxyEnabled)
                     if draft.proxyEnabled {
+                        TextField("粘贴代理链接 socks5://user:pass@host:port", text: $proxyLinkText)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        Button("从链接导入") { importProxyLink() }
+                            .disabled(proxyLinkText.trimmingCharacters(in: .whitespaces).isEmpty)
+                        if let proxyImportMessage {
+                            Text(proxyImportMessage).font(.footnote).foregroundColor(.secondary)
+                        }
                         Picker(store.t("proxy_scheme"), selection: $draft.proxyScheme) {
                             Text("HTTP").tag(ProxySettings.Scheme.http)
                             Text("HTTPS").tag(ProxySettings.Scheme.https)
@@ -476,18 +486,23 @@ struct AccountEditView: View {
         let settings = draft.draftProxySettings
         let password = draft.proxyPassword
         Task {
-            let result = await ProxyTester.test(settings: settings, password: password)
+            proxyTestMessage = await ProxyTester.testStages(settings: settings, password: password)
             isTestingProxy = false
-            if result.succeeded, let ip = result.exitIP {
-                var message = "\(store.t("proxy_test_ok")): \(ip)"
-                if let milliseconds = result.milliseconds {
-                    message += " · \(milliseconds) ms"
-                }
-                proxyTestMessage = message
-            } else {
-                proxyTestMessage = store.t("proxy_test_failed")
-            }
         }
+    }
+
+    private func importProxyLink() {
+        guard let parsed = ProxySettings.parse(proxyLinkText), let settings = parsed.settings else {
+            proxyImportMessage = "链接无效，检查格式"
+            return
+        }
+        draft.proxyScheme = settings.scheme
+        draft.proxyHost = settings.host
+        draft.proxyPortText = String(settings.port)
+        draft.proxyUsername = settings.username
+        draft.proxyPassword = parsed.password
+        proxyLinkText = ""
+        proxyImportMessage = "已导入 \(settings.scheme.rawValue)://\(settings.host):\(settings.port)，点测试验证"
     }
 
     private func save() {

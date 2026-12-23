@@ -23,6 +23,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     private weak var webView: WKWebView?
     private weak var refreshControl: UIRefreshControl?
     private var terminationCount = 0
+    private var lastState: BrowserNavigationState?
+    private var lastPublishAt = Date.distantPast
+    var onTerminated: ((UUID) -> Void)?
 
     init(
         accountID: UUID,
@@ -92,13 +95,21 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             }
             return
         }
-        let state = BrowserNavigationState(
+        var state = BrowserNavigationState(
             canGoBack: webView.canGoBack,
             canGoForward: webView.canGoForward,
             isLoading: webView.isLoading,
             progress: webView.estimatedProgress,
             currentURL: webView.url
         )
+        // KVO throttle: bucket progress, dedupe, max ~10/s while loading.
+        state.progress = (state.progress * 20).rounded() / 20
+        let now = Date()
+        if state == lastState { return }
+        if state.isLoading, now.timeIntervalSince(lastPublishAt) < 0.1,
+           lastState?.isLoading == true, lastState?.currentURL == state.currentURL { return }
+        lastState = state
+        lastPublishAt = now
         onStateChange(accountID, state)
     }
 
@@ -161,9 +172,11 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         terminationCount += 1
-        if terminationCount <= 3 {
-            webView.reload()
-        }
+        onTerminated?(accountID)
+        // Always attempt recovery; UI also shows a manual reload button
+        // instead of leaving a black page after N failures.
+        if webView.url != nil { webView.reload() }
+        else { webView.load(URLRequest(url: WebViewStore.homeURL)) }
         publishState(from: webView)
     }
 

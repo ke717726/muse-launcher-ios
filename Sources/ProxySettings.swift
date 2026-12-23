@@ -312,3 +312,67 @@ enum ProxyTester {
         }
     }
 }
+
+
+extension ProxyTester {
+    /// Three-stage check: TCP reachability, exit IP, Muse reachability.
+    static func testStages(settings: ProxySettings?, password: String) async -> String {
+        var lines: [String] = []
+        if let settings {
+            let tcpOK = await tcpReachable(host: settings.host, port: settings.port)
+            lines.append(tcpOK ? "① 代理端口连通 ✓" : "① 代理端口不通 ✗")
+            if !tcpOK { return lines.joined(separator: "\n") }
+        } else {
+            lines.append("① 直连（无代理）")
+        }
+        let ipResult = await test(settings: settings, password: password)
+        if ipResult.succeeded, let ip = ipResult.exitIP {
+            lines.append("② 出口 IP \(ip) · \(ipResult.milliseconds ?? 0) ms ✓")
+        } else {
+            lines.append("② 出口 IP 失败（\(ipResult.message)）✗")
+            return lines.joined(separator: "\n")
+        }
+        let museOK = await httpsReachable(settings: settings, password: password, url: "https://muse.ai/")
+        lines.append(museOK ? "③ muse.ai 可达 ✓" : "③ muse.ai 不可达 ✗")
+        return lines.joined(separator: "\n")
+    }
+
+    private static func tcpReachable(host: String, port: Int) async -> Bool {
+        await withCheckedContinuation { continuation in
+            guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+                continuation.resume(returning: false); return
+            }
+            let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+            let lock = NSLock(); var done = false
+            func finish(_ ok: Bool) {
+                lock.lock(); defer { lock.unlock() }
+                guard !done else { return }; done = true
+                connection.cancel(); continuation.resume(returning: ok)
+            }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(true)
+                case .failed, .cancelled: finish(false)
+                default: break
+                }
+            }
+            connection.start(queue: .global(qos: .utility))
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { finish(false) }
+        }
+    }
+
+    private static func httpsReachable(settings: ProxySettings?, password: String, url: String) async -> Bool {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 10
+        if let settings {
+            guard let proxy = settings.makeConfiguration(password: password) else { return false }
+            configuration.proxyConfigurations = [proxy]
+        }
+        guard let url = URL(string: url) else { return false }
+        var request = URLRequest(url: url); request.httpMethod = "HEAD"
+        do {
+            let (_, response) = try await URLSession(configuration: configuration).data(for: request)
+            return (response as? HTTPURLResponse) != nil
+        } catch { return false }
+    }
+}
