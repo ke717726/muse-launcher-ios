@@ -1,0 +1,35 @@
+name: Unpack MuseLauncher 1.5.3 source
+"on":
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [MuseLauncher-1.5.3-source.zip]
+permissions:
+  contents: write
+  actions: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack and commit source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          test -f MuseLauncher-1.5.3-source.zip
+          mkdir -p /tmp/src
+          unzip -o MuseLauncher-1.5.3-source.zip -d /tmp/src
+          test -f /tmp/src/project.yml
+          grep -R "1.5.3" /tmp/src/project.yml /tmp/src/Sources
+          grep -R "com.misskey24.muselauncher" /tmp/src/project.yml
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name MuseLauncher-1.5.3-source.zip -exec rm -rf {} +
+          cp -a /tmp/src/. .
+          rm -f MuseLauncher-1.5.3-source.zip .github/workflows/unpack-source.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "MuseLauncher 1.5.3 (Bundle ID unchanged for in-place upgrade)"
+          git push origin HEAD:main
+          gh workflow run build.yml --ref main
