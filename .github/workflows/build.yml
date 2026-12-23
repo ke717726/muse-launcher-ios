@@ -1,29 +1,24 @@
-name: Build unsigned IPA
+name: Build unsigned IPA (intel)
 
 "on":
   push:
-    branches: [main]
-  workflow_dispatch:
+    branches: [build-intel]
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-unsigned-ipa
+  group: build-intel-ipa
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build unsigned IPA
-    # macos-26 + Xcode 26 provides the iOS 26 SDK required by the
-    # Liquid Glass APIs; the deployment target stays iOS 17 and all
-    # glass calls are availability-gated with material fallbacks.
-    runs-on: macos-26
-
+    name: Build unsigned IPA intel
+    runs-on: macos-26-intel
+    timeout-minutes: 40
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-
       - name: Select latest Xcode
         run: |
           ls -d /Applications/Xcode*.app
@@ -33,13 +28,10 @@ jobs:
           fi
           xcodebuild -version
           echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
-
       - name: Install XcodeGen
         run: brew install xcodegen
-
       - name: Generate Xcode project
         run: xcodegen generate
-
       - name: Build unsigned Release app
         run: |
           xcodebuild \
@@ -50,9 +42,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            build
-
+            CODE_SIGNING_REQUIRED=NO
       - name: Package unsigned IPA
         run: |
           APP_PATH="build/Build/Products/Release-iphoneos/MuseLauncher.app"
@@ -60,16 +50,20 @@ jobs:
           rm -rf Payload MuseLauncher-unsigned.ipa
           mkdir Payload
           cp -R "$APP_PATH" Payload/
-          ditto -c -k --sequesterRsrc --keepParent Payload MuseLauncher-unsigned.ipa
+          /usr/bin/zip -r -y MuseLauncher-unsigned.ipa Payload -x '*.DS_Store'
           ls -lh MuseLauncher-unsigned.ipa
-
       - name: Verify IPA structure, Bundle ID, version and unsigned state
         run: |
           set -e
           ls -lh MuseLauncher-unsigned.ipa
-          shasum -a 256 MuseLauncher-unsigned.ipa
+          shasum -a 256 MuseLauncher-unsigned.ipa | tee MuseLauncher-unsigned.ipa.sha256
+          unzip -l MuseLauncher-unsigned.ipa
+          if unzip -l MuseLauncher-unsigned.ipa | grep -E '__MACOSX|_CodeSignature|embedded.mobileprovision'; then
+            echo 'ERROR: unexpected signature or macOS resource fork entries'
+            exit 1
+          fi
           rm -rf /tmp/ipa-check && mkdir -p /tmp/ipa-check
-          ditto -x -k MuseLauncher-unsigned.ipa /tmp/ipa-check
+          unzip -q MuseLauncher-unsigned.ipa -d /tmp/ipa-check
           find /tmp/ipa-check -maxdepth 3 -print
           APP="/tmp/ipa-check/Payload/MuseLauncher.app"
           test -d "$APP"
@@ -78,34 +72,46 @@ jobs:
           BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")
           VERSION=$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")
           BUILD=$(plutil -extract CFBundleVersion raw "$APP/Info.plist")
-          MIN_OS=$(plutil -extract MinimumOSVersion raw "$APP/Info.plist" || echo unknown)
+          EXECUTABLE=$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")
+          MIN_OS=$(plutil -extract MinimumOSVersion raw "$APP/Info.plist")
           echo "Bundle ID: $BUNDLE_ID"
           echo "Version: $VERSION ($BUILD)"
+          echo "Executable: $EXECUTABLE"
           echo "MinimumOSVersion: $MIN_OS"
+          plutil -p "$APP/Info.plist"
           test "$BUNDLE_ID" = "com.misskey24.muselauncher"
           test "$VERSION" = "1.5.3"
+          test "$EXECUTABLE" = "MuseLauncher"
           test ! -e "$APP/_CodeSignature"
           test ! -e "$APP/embedded.mobileprovision"
-          codesign -dv "$APP" 2>&1 || echo "Unsigned as expected: ready for AltStore/SideStore re-signing"
+          if codesign -dv "$APP" 2>/tmp/codesign.txt; then
+            echo 'ERROR: app is unexpectedly signed'
+            cat /tmp/codesign.txt
+            exit 1
+          else
+            echo 'Unsigned as expected, ready for re-signing:'
+            cat /tmp/codesign.txt
+          fi
           file "$APP/MuseLauncher"
-          lipo -info "$APP/MuseLauncher" || true
-          echo "VERIFY_OK in-place upgrade: same Bundle ID, version $VERSION ($BUILD), unsigned IPA structure valid"
-
+          ARCHS=$(lipo -archs "$APP/MuseLauncher")
+          echo "Architectures: $ARCHS"
+          case " $ARCHS " in *' arm64 '*) ;; *) echo 'ERROR: arm64 slice missing'; exit 1;; esac
+          ls -la "$APP"
+          echo "VERIFY_OK same Bundle ID, version $VERSION ($BUILD), unsigned signable IPA"
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: MuseLauncher-unsigned-ipa
-          path: MuseLauncher-unsigned.ipa
+          path: |
+            MuseLauncher-unsigned.ipa
+            MuseLauncher-unsigned.ipa.sha256
           if-no-files-found: error
-
       - name: Publish IPA to latest release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest MuseLauncher-unsigned.ipa --clobber
+            gh release upload latest MuseLauncher-unsigned.ipa MuseLauncher-unsigned.ipa.sha256 --clobber
           else
-            gh release create latest MuseLauncher-unsigned.ipa \
-              --title "Latest unsigned IPA" \
-              --notes "Unsigned MuseLauncher IPA built by GitHub Actions. Sign it with AltStore before installing."
+            gh release create latest MuseLauncher-unsigned.ipa MuseLauncher-unsigned.ipa.sha256 --title "Latest unsigned IPA" --notes "Unsigned MuseLauncher 1.5.3 IPA built by GitHub Actions. Sign it with AltStore/SideStore before installing."
           fi
