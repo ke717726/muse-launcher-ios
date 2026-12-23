@@ -1,25 +1,24 @@
-name: Build unsigned iOS IPA
+name: Build unsigned IPA
 
-on:
-  workflow_dispatch:
+"on":
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-ios-ipa-${{ github.ref }}
+  group: build-unsigned-ipa
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build MuseLauncher
+    name: Build unsigned IPA
     # macos-26 + Xcode 26 provides the iOS 26 SDK required by the
     # Liquid Glass APIs; the deployment target stays iOS 17 and all
     # glass calls are availability-gated with material fallbacks.
-    runs-on: macos-26-intel
+    runs-on: macos-26
 
     steps:
       - name: Check out repository
@@ -63,6 +62,34 @@ jobs:
           cp -R "$APP_PATH" Payload/
           ditto -c -k --sequesterRsrc --keepParent Payload MuseLauncher-unsigned.ipa
           ls -lh MuseLauncher-unsigned.ipa
+
+      - name: Verify IPA structure, Bundle ID, version and unsigned state
+        run: |
+          set -e
+          ls -lh MuseLauncher-unsigned.ipa
+          shasum -a 256 MuseLauncher-unsigned.ipa
+          rm -rf /tmp/ipa-check && mkdir -p /tmp/ipa-check
+          ditto -x -k MuseLauncher-unsigned.ipa /tmp/ipa-check
+          find /tmp/ipa-check -maxdepth 3 -print
+          APP="/tmp/ipa-check/Payload/MuseLauncher.app"
+          test -d "$APP"
+          test -f "$APP/Info.plist"
+          test -x "$APP/MuseLauncher"
+          BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")
+          VERSION=$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")
+          BUILD=$(plutil -extract CFBundleVersion raw "$APP/Info.plist")
+          MIN_OS=$(plutil -extract MinimumOSVersion raw "$APP/Info.plist" || echo unknown)
+          echo "Bundle ID: $BUNDLE_ID"
+          echo "Version: $VERSION ($BUILD)"
+          echo "MinimumOSVersion: $MIN_OS"
+          test "$BUNDLE_ID" = "com.misskey24.muselauncher"
+          test "$VERSION" = "1.5.3"
+          test ! -e "$APP/_CodeSignature"
+          test ! -e "$APP/embedded.mobileprovision"
+          codesign -dv "$APP" 2>&1 || echo "Unsigned as expected: ready for AltStore/SideStore re-signing"
+          file "$APP/MuseLauncher"
+          lipo -info "$APP/MuseLauncher" || true
+          echo "VERIFY_OK in-place upgrade: same Bundle ID, version $VERSION ($BUILD), unsigned IPA structure valid"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
