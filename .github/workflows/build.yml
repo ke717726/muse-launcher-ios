@@ -1,20 +1,20 @@
-name: Build unsigned IPA (intel)
+name: Build unsigned IPA (macos15)
 
 "on":
   push:
-    branches: [build-intel]
+    branches: [build-m15]
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-intel-ipa
+  group: build-m15-ipa
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build unsigned IPA intel
-    runs-on: macos-26-intel
+    name: Build unsigned IPA macos15
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - name: Check out repository
