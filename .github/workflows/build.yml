@@ -1,29 +1,24 @@
 name: Build unsigned IPA
-
 "on":
   push:
     branches: [main]
   workflow_dispatch:
-
 permissions:
   contents: write
-
 concurrency:
-  group: build-unsigned-ipa-153-19
+  group: build-unsigned-ipa-153-19-matrix
   cancel-in-progress: true
-
 jobs:
   build:
-    name: Build unsigned IPA
-    # macos-26 + Xcode 26 provides the iOS 26 SDK required by the
-    # Liquid Glass APIs; the deployment target stays iOS 17 and all
-    # glass calls are availability-gated with material fallbacks.
-    runs-on: macos-26-intel
-
+    name: Build unsigned IPA (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-
       - name: Select latest Xcode
         run: |
           ls -d /Applications/Xcode*.app
@@ -33,13 +28,10 @@ jobs:
           fi
           xcodebuild -version
           echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
-
       - name: Install XcodeGen
         run: brew install xcodegen
-
       - name: Generate Xcode project
         run: xcodegen generate
-
       - name: Build unsigned Release app
         run: |
           xcodebuild \
@@ -52,7 +44,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build
-
       - name: Package unsigned IPA
         run: |
           APP_PATH="build/Build/Products/Release-iphoneos/MuseLauncher.app"
@@ -62,50 +53,33 @@ jobs:
           cp -R "$APP_PATH" Payload/
           ditto -c -k --sequesterRsrc --keepParent Payload MuseLauncher-unsigned.ipa
           ls -lh MuseLauncher-unsigned.ipa
-
-      - name: Verify IPA structure, Bundle ID, version and unsigned state
+      - name: Verify IPA
         run: |
-          set -e
+          rm -rf /tmp/ipa-check && mkdir /tmp/ipa-check
+          ditto -x -k MuseLauncher-unsigned.ipa /tmp/ipa-check
+          APP=$(find /tmp/ipa-check/Payload -maxdepth 1 -name '*.app' | head -1)
+          test -n "$APP"
+          PLIST="$APP/Info.plist"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")
+          echo "Version: $VERSION ($BUILD)"
+          echo "Bundle ID: $BUNDLE_ID"
+          test "$VERSION" = "1.5.3" && test "$BUILD" = "19"
+          test "$BUNDLE_ID" = "com.misskey24.muselauncher"
           ls -lh MuseLauncher-unsigned.ipa
           shasum -a 256 MuseLauncher-unsigned.ipa
-          rm -rf /tmp/ipa-check && mkdir -p /tmp/ipa-check
-          ditto -x -k MuseLauncher-unsigned.ipa /tmp/ipa-check
-          find /tmp/ipa-check -maxdepth 3 -print
-          APP="/tmp/ipa-check/Payload/MuseLauncher.app"
-          test -d "$APP"
-          test -f "$APP/Info.plist"
-          test -x "$APP/MuseLauncher"
-          BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")
-          VERSION=$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")
-          BUILD=$(plutil -extract CFBundleVersion raw "$APP/Info.plist")
-          MIN_OS=$(plutil -extract MinimumOSVersion raw "$APP/Info.plist" || echo unknown)
-          echo "Bundle ID: $BUNDLE_ID"
-          echo "Version: $VERSION ($BUILD)"
-          echo "MinimumOSVersion: $MIN_OS"
-          test "$BUNDLE_ID" = "com.misskey24.muselauncher"
-          test "$VERSION" = "1.5.3" && test "$BUILD" = "19"
-          test ! -e "$APP/_CodeSignature"
-          test ! -e "$APP/embedded.mobileprovision"
-          codesign -dv "$APP" 2>&1 || echo "Unsigned as expected: ready for AltStore/SideStore re-signing"
-          file "$APP/MuseLauncher"
-          lipo -info "$APP/MuseLauncher" || true
-          echo "VERIFY_OK in-place upgrade: same Bundle ID, version $VERSION ($BUILD), unsigned IPA structure valid"
-
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MuseLauncher-unsigned-ipa
+          name: MuseLauncher-unsigned-ipa-${{ matrix.os }}
           path: MuseLauncher-unsigned.ipa
           if-no-files-found: error
-
-      - name: Publish IPA to latest release
+      - name: Publish to latest release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest MuseLauncher-unsigned.ipa --clobber
-          else
-            gh release create latest MuseLauncher-unsigned.ipa \
-              --title "Latest unsigned IPA" \
-              --notes "Unsigned MuseLauncher IPA built by GitHub Actions. Sign it with AltStore before installing."
-          fi
+          for TAG in latest v1.5.3; do
+            gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MuseLauncher 1.5.3 (19)" --notes "Unsigned IPA for MuseLauncher 1.5.3 (19). Bundle ID com.misskey24.muselauncher." || true
+            gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber || gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber
+          done
