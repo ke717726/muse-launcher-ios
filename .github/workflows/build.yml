@@ -83,7 +83,7 @@ jobs:
           echo "Version: $VERSION ($BUILD)"
           echo "MinimumOSVersion: $MIN_OS"
           test "$BUNDLE_ID" = "com.misskey24.muselauncher"
-          test "$VERSION" = "1.5.3"
+          test "$VERSION" = "1.5.3" && test "$BUILD" = "19"
           test ! -e "$APP/_CodeSignature"
           test ! -e "$APP/embedded.mobileprovision"
           codesign -dv "$APP" 2>&1 || echo "Unsigned as expected: ready for AltStore/SideStore re-signing"
