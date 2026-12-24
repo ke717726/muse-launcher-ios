@@ -17,7 +17,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.misskey24.muselauncher
         PRODUCT_NAME: MuseLauncher
         MARKETING_VERSION: "1.5.3"
-        CURRENT_PROJECT_VERSION: "18"
+        CURRENT_PROJECT_VERSION: "19"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"

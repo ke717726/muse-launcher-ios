@@ -45,6 +45,17 @@ enum L10n {
         "account_list": Entry(zh: "账号列表", en: "Accounts"),
         "return_to_claude": Entry(zh: "返回 Muse", en: "Back to Muse"),
         "external_site": Entry(zh: "外部网站", en: "External site"),
+        "page_recycled": Entry(zh: "页面已回收，点按恢复", en: "Page was recycled; tap to restore"),
+        "reload_now": Entry(zh: "重新加载", en: "Reload now"),
+        "retry": Entry(zh: "重试", en: "Retry"),
+        "load_blocked_proxy": Entry(
+            zh: "代理不可用，已阻止加载（不会改走直连）",
+            en: "Proxy unavailable; loading blocked (no direct fallback)"
+        ),
+        "load_blocked_cookie": Entry(
+            zh: "Cookie 未就绪，已阻止加载",
+            en: "Cookies are not ready; loading blocked"
+        ),
         // Account bar / list
         "add": Entry(zh: "添加", en: "Add"),
         "add_account": Entry(zh: "新增账号", en: "Add Account"),
@@ -199,6 +210,10 @@ enum L10n {
         ),
         "credential_error": Entry(zh: "密码错误或文件损坏", en: "Wrong password or corrupted file"),
         "credential_version_error": Entry(zh: "不支持此账号归档版本", en: "Unsupported credential archive version"),
+        "credential_too_large": Entry(
+            zh: "账号数据超过 .musecred 安全上限，未导出/未导入。请减少账号数或头像后重试。",
+            en: "Account data exceeds the .musecred safety limit; nothing was exported/imported. Reduce accounts or avatars and retry."
+        ),
         "no_accounts_to_export": Entry(zh: "没有可导出的账号", en: "No accounts to export"),
         // Proxy (phase 2)
         "proxy_enabled": Entry(zh: "启用代理", en: "Use proxy"),
@@ -217,6 +232,52 @@ enum L10n {
         ),
         "proxy_password_save_failed": Entry(zh: "代理密码保存到钥匙串失败，请重试", en: "Failed to save the proxy password to the Keychain; please retry"),
         "proxy_invalid_imported": Entry(zh: "导入文件中有无效的代理配置，已忽略该代理", en: "The import contained an invalid proxy configuration, which was ignored"),
+        "proxy_on": Entry(zh: "代理开", en: "Proxy on"),
+        "proxy_off": Entry(zh: "代理关", en: "Proxy off"),
+        "edit_proxy": Entry(zh: "编辑代理", en: "Edit proxy"),
+        "proxy_link_placeholder": Entry(
+            zh: "粘贴代理链接 socks5://user:pass@host:port",
+            en: "Paste a proxy link: socks5://user:pass@host:port"
+        ),
+        "proxy_import_link": Entry(zh: "从链接导入", en: "Import from link"),
+        "proxy_link_invalid": Entry(zh: "链接无效，检查格式", en: "Invalid link; check the format"),
+        "proxy_link_error_empty": Entry(zh: "链接为空，先粘贴代理链接", en: "The link is empty; paste a proxy link first"),
+        "proxy_link_error_too_long": Entry(zh: "链接太长，不是有效的代理链接", en: "The link is too long to be a proxy link"),
+        "proxy_link_error_whitespace": Entry(zh: "链接里有空格或换行，删掉后再导入", en: "The link contains spaces or line breaks; remove them and retry"),
+        "proxy_link_error_scheme": Entry(
+            zh: "协议 %@ 不支持，只支持 http / https / socks5",
+            en: "Protocol %@ is not supported; use http, https, or socks5"
+        ),
+        "proxy_link_error_missing_host": Entry(zh: "链接里缺少主机地址", en: "The link is missing the host address"),
+        "proxy_link_error_invalid_host": Entry(
+            zh: "主机地址无效，检查域名或 IP（IPv6 要用 [ ] 包住）",
+            en: "Invalid host; check the domain or IP (wrap IPv6 in [ ])"
+        ),
+        "proxy_link_error_invalid_port": Entry(zh: "端口不是数字，检查冒号后的端口", en: "The port is not a number; check the part after the colon"),
+        "proxy_link_error_port_range": Entry(zh: "端口超出范围，应在 1–65535 之间", en: "The port is out of range; it must be 1-65535"),
+        "proxy_link_error_username_encoding": Entry(
+            zh: "用户名里的 % 编码无效，检查转义写法",
+            en: "Invalid % encoding in the username; check the escapes"
+        ),
+        "proxy_link_error_password_encoding": Entry(
+            zh: "密码里的 % 编码无效，检查转义写法",
+            en: "Invalid % encoding in the password; check the escapes"
+        ),
+        "proxy_link_error_path": Entry(
+            zh: "链接不能带路径、参数或 # 片段，只保留到端口为止",
+            en: "The link must not contain a path, query, or # fragment; keep only up to the port"
+        ),
+        "proxy_link_imported": Entry(
+            zh: "已导入 %@，点测试验证",
+            en: "Imported %@; tap Test to verify"
+        ),
+        "proxy_stage_tcp_ok": Entry(zh: "① 代理端口连通 ✓", en: "① Proxy port reachable ✓"),
+        "proxy_stage_tcp_failed": Entry(zh: "① 代理端口不通 ✗", en: "① Proxy port unreachable ✗"),
+        "proxy_stage_direct": Entry(zh: "① 直连（无代理）", en: "① Direct (no proxy)"),
+        "proxy_stage_exit_ip": Entry(zh: "② 出口 IP %@ · %@ ms ✓", en: "② Exit IP %@ · %@ ms ✓"),
+        "proxy_stage_exit_ip_failed": Entry(zh: "② 出口 IP 失败（%@）✗", en: "② Exit IP failed (%@) ✗"),
+        "proxy_stage_muse_ok": Entry(zh: "③ muse.ai 可达 ✓", en: "③ muse.ai reachable ✓"),
+        "proxy_stage_muse_failed": Entry(zh: "③ muse.ai 不可达 ✗", en: "③ muse.ai unreachable ✗"),
         // Task board
         "task_board": Entry(zh: "任务面板", en: "Task board"),
         "task_board_enabled": Entry(zh: "启用任务面板", en: "Enable task board"),
@@ -232,6 +293,7 @@ enum L10n {
         "task_status_idle": Entry(zh: "空闲", en: "Idle"),
         "task_status_unknown": Entry(zh: "状态未知", en: "Unknown"),
         "task_status_not_activated": Entry(zh: "未激活", en: "Not activated"),
+        "task_status_dormant": Entry(zh: "休眠", en: "Dormant"),
         // Work groups
         "work_groups": Entry(zh: "工作组", en: "Work groups"),
         "group_create": Entry(zh: "新建工作组", en: "New work group"),
@@ -292,6 +354,15 @@ enum L10n {
             en: "Both the main file and its backup are corrupted. To avoid overwriting existing sign-in data, account loading has stopped. Corrupted files are kept in the app data folder; fix them manually and relaunch, or archive them and start fresh (sign-in states will be lost)."
         ),
         "start_fresh": Entry(zh: "归档损坏文件并从空白开始", en: "Archive corrupted files and start fresh"),
+        "backup_frozen_notice": Entry(
+            zh: "账号数据曾有缺失且未能全部从备份找回，为保护旧备份，备份轮转已暂停。请先核对当前账号列表：确认无误后可恢复备份轮转；不确认则保持暂停，旧备份不会被覆盖。",
+            en: "Some account data was missing and could not all be recovered from backup, so backup rotation is paused to protect the old backups. Check the current account list: if it is complete, resume backup rotation; otherwise keep it paused and the old backups stay untouched."
+        ),
+        "backup_unfreeze_confirm": Entry(
+            zh: "当前账号无误，恢复备份轮转",
+            en: "Current accounts are complete, resume backups"
+        ),
+        "backup_keep_frozen": Entry(zh: "保持暂停", en: "Keep paused"),
         "save_failed": Entry(zh: "保存失败，修改未生效", en: "Save failed; changes were not applied"),
         // Shared spaces
         "shared_spaces": Entry(zh: "共享空间", en: "Shared Spaces"),
@@ -360,8 +431,8 @@ enum L10n {
         ),
         "space_degraded": Entry(zh: "空间数据损坏", en: "Space data damaged"),
         "space_degraded_note": Entry(
-            zh: "该空间的清单文件损坏，文件保留在磁盘上但暂不显示；新增文件会重建清单。",
-            en: "This space's manifest is damaged. Files remain on disk but are hidden; adding a file rebuilds the manifest."
+            zh: "该空间的清单文件损坏，文件保留在磁盘上但暂不显示，导出已暂停；新增文件会重建清单，损坏的清单会另存保留、不会覆盖备份。",
+            en: "This space's manifest is damaged. Files remain on disk but are hidden and export is paused; adding a file rebuilds the manifest, archiving the damaged copy aside without overwriting the backup."
         ),
         "space_preview": Entry(zh: "预览", en: "Preview"),
         "space_share": Entry(zh: "分享", en: "Share"),

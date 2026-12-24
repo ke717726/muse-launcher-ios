@@ -65,7 +65,7 @@ private struct GlassSurfaceModifier: ViewModifier {
             content
                 .background {
                     ZStack {
-                        shape.fallbackShape.fill(.ultraThinMaterial)
+                        shape.fallbackShape.fill(LegacySurface.fill)
                         if let tint {
                             shape.fallbackShape.fill(tint.opacity(0.16))
                         }

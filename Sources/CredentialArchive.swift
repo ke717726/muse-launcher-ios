@@ -24,6 +24,9 @@ enum CredentialArchive {
         /// Wrong password or corrupted/tampered file (intentionally one case).
         case authenticationFailed
         case unsupportedVersion
+        /// Export payload exceeds what the importer accepts; the
+        /// export is refused instead of writing an unimportable file.
+        case tooLarge
     }
 
     // MARK: - Plaintext models (PascalCase keys, every field always present)
@@ -191,6 +194,11 @@ enum CredentialArchive {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let plaintext = try encoder.encode(payload)
+        // Never write a file the importer would reject for size
+        // (and never let the Int32 length field trap/overflow).
+        guard plaintext.count <= maxFileLength - headerLength - tagLength else {
+            throw ArchiveError.tooLarge
+        }
 
         let salt = try randomBytes(count: 16)
         let nonceData = try randomBytes(count: 12)

@@ -162,6 +162,15 @@ struct Account: Identifiable, Codable, Equatable {
         return name
     }
 
+    /// Name safe to persist in snapshots or send outside the app
+    /// (shared-space manifests/bundles, workflow summaries that can
+    /// be copied/shared, thread records): the user-chosen name, or
+    /// the stored default ("账号 1"). Unlike `displayName` it never
+    /// falls back to the detected email/phone identity.
+    var shareableName: String {
+        name
+    }
+
     /// Name written into a .musecred export. The archive name is capped
     /// at 16 characters on the Windows side, so a full email must never
     /// land there: a custom name exports as-is; an auto account with a
@@ -169,7 +178,7 @@ struct Account: Identifiable, Codable, Equatable {
     /// number) truncated to 16; otherwise the stored default name.
     var credentialExportName: String {
         if nameIsCustom {
-            return name
+            return String(name.prefix(16))
         }
         if let identity, !identity.isEmpty {
             let local = identity.split(separator: "@", maxSplits: 1)
@@ -180,7 +189,7 @@ struct Account: Identifiable, Codable, Equatable {
                 return clipped
             }
         }
-        return name
+        return String(name.prefix(16))
     }
 
     /// Whether a stored name looks like an auto-generated default
@@ -289,6 +298,11 @@ struct AccountDraft {
             let key = clipped.lowercased()
             if seen.insert(key).inserted {
                 result.append(clipped)
+                // Cap the count too: an unbounded tag list bloats
+                // accounts.json (and its list_prev copy) toward the
+                // load cap and produces exports the importer
+                // (<=100 tags) would reject.
+                if result.count >= 20 { break }
             }
         }
         return result
@@ -312,6 +326,12 @@ struct AccountDraft {
     var proxyIsValid: Bool {
         if forceProxy && !proxyEnabled { return false }
         guard proxyEnabled else { return true }
+        // Bound credential lengths: an unbounded username bloats
+        // accounts.json and makes the .musecred export exceed the
+        // importer's proxy-length cap.
+        guard proxyUsername.count <= 256, proxyPassword.count <= 1024 else {
+            return false
+        }
         let portText = proxyPortText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !portText.isEmpty, Int(portText) == nil { return false }
         return draftProxySettings?.isValid ?? false

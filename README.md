@@ -71,6 +71,6 @@ GitHub Actions 产出的是**未签名 IPA**，不能直接安装，需要先用
 ## 说明
 
 - Bundle ID：`com.misskey24.muselauncher`
-- 版本：`1.5.2`
+- 版本：`1.5.3`
 - 账号资料与设置保存在应用沙盒 `Application Support/accounts.json`（含备份文件），头像图片保存在 `Application Support/Avatars/`；网页登录数据由 WebKit 按账号隔离保存；待恢复的导入 Cookie 与代理密码保存在系统钥匙串，账号文件只保存脱敏代理端点。
 - 本项目与 Meta / muse.ai 官方无关，请遵守目标服务条款。

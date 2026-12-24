@@ -68,7 +68,15 @@ struct CredentialActionsView: View {
                 runImport(password: password)
             }
         }
-        .sheet(isPresented: $showingExportResult) {
+        .sheet(isPresented: $showingExportResult, onDismiss: {
+            // The staged export contains session cookies; do not
+            // leave it sitting in the temporary directory after
+            // the share sheet is done with it.
+            if let exportFileURL {
+                try? FileManager.default.removeItem(at: exportFileURL)
+            }
+            exportFileURL = nil
+        }) {
             exportResultSheet
         }
         .fileImporter(
@@ -132,8 +140,16 @@ struct CredentialActionsView: View {
         defer {
             if scoped { url.stopAccessingSecurityScopedResource() }
         }
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
-            showResult(title: store.t("import_credentials"), message: store.t("credential_error"))
+        // Size precheck + bounded read: never load an oversized
+        // (or size-unknown) picked file whole into memory; the
+        // archive cap is enforced before the password prompt.
+        guard let data = ZipArchive.readBounded(
+            url: url, limit: CredentialArchive.maxFileLength
+        ), !data.isEmpty else {
+            showResult(
+                title: store.t("import_credentials"),
+                message: store.t("credential_too_large")
+            )
             return
         }
         pendingImportData = data
@@ -152,6 +168,9 @@ struct CredentialActionsView: View {
                 )
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent(result.fileName)
+                if let previous = exportFileURL, previous != url {
+                    try? FileManager.default.removeItem(at: previous)
+                }
                 try result.data.write(to: url, options: [.atomic])
                 exportFileURL = url
                 exportMissingNames = result.missingLoginNames
@@ -210,9 +229,15 @@ struct CredentialActionsView: View {
     }
 
     private func errorMessage(for error: Error) -> String {
-        if let archiveError = error as? CredentialArchive.ArchiveError,
-           archiveError == .unsupportedVersion {
-            return store.t("credential_version_error")
+        if let archiveError = error as? CredentialArchive.ArchiveError {
+            switch archiveError {
+            case .unsupportedVersion:
+                return store.t("credential_version_error")
+            case .tooLarge:
+                return store.t("credential_too_large")
+            case .authenticationFailed:
+                break
+            }
         }
         return store.t("credential_error")
     }

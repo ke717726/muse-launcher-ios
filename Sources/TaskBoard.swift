@@ -9,6 +9,9 @@ enum AccountTaskStatus: String, Equatable {
     case idle
     case unknown
     case notActivated
+    /// Was activated (and probed) but its web view was evicted
+    /// under the live cap; the last snapshot is retained.
+    case dormant
 }
 
 struct AccountTaskSnapshot: Identifiable, Equatable {
@@ -41,9 +44,10 @@ final class TaskBoardStore: ObservableObject {
     @Published private(set) var snapshots: [UUID: AccountTaskSnapshot] = [:]
     @Published private(set) var history: [TaskBoardHistoryItem] = []
     @Published private(set) var isRefreshing = false
-    @Published private(set) var lastRefreshedAt: Date?
+    private(set) var lastRefreshedAt: Date?
 
     private var previousStatuses: [UUID: AccountTaskStatus] = [:]
+    private var refreshInFlight = false
 
     var badgeStatus: AccountTaskStatus? {
         let statuses = snapshots.values.map(\.status)
@@ -53,46 +57,90 @@ final class TaskBoardStore: ObservableObject {
         return nil
     }
 
-    func refresh(accounts: [Account], activatedIDs: Set<UUID>, webViewStore: WebViewStore) async {
-        guard !isRefreshing else { return }
-        isRefreshing = true
+    func refresh(accounts: [Account], activatedIDs: Set<UUID>,
+                 webViewStore: WebViewStore, showSpinner: Bool = false) async {
+        guard !refreshInFlight else { return }
+        if KeyboardActivityCenter.shared.isVisible, !showSpinner { return }
+        refreshInFlight = true
+        if showSpinner, !isRefreshing { isRefreshing = true }
         defer {
-            isRefreshing = false
-            lastRefreshedAt = Date()
+            refreshInFlight = false
+            if showSpinner, isRefreshing { isRefreshing = false }
         }
+        // Assemble locally, publish once at the end: assigning
+        // into the @Published dictionary per account fired an
+        // objectWillChange (and a ContentView/badge re-render)
+        // for every account on every poll.
+        var nextSnapshots = snapshots
+        var newHistoryItems: [TaskBoardHistoryItem] = []
         for account in accounts {
             guard activatedIDs.contains(account.id),
                   let webView = webViewStore.existingWebView(for: account.id) else {
-                snapshots[account.id] = AccountTaskSnapshot(
-                    accountID: account.id,
-                    accountName: account.displayName,
-                    status: .notActivated,
-                    title: "",
-                    urlString: "",
-                    summary: "",
-                    updatedAt: Date()
+                // Activated but no live web view = evicted under
+                // the cap: mark dormant and keep the last known
+                // title/summary/url instead of blanking the row.
+                // Never-activated accounts stay notActivated.
+                // previousStatuses is left untouched so a
+                // running -> dormant -> idle sequence still
+                // records its history transition on return.
+                let previous = nextSnapshots[account.id]
+                let isDormant = activatedIDs.contains(account.id)
+                let idle = AccountTaskSnapshot(
+                    accountID: account.id, accountName: account.displayName,
+                    status: isDormant ? .dormant : .notActivated,
+                    title: isDormant ? (previous?.title ?? "") : "",
+                    urlString: isDormant ? (previous?.urlString ?? "") : "",
+                    summary: isDormant ? (previous?.summary ?? "") : "",
+                    updatedAt: previous?.updatedAt ?? Date()
                 )
+                if nextSnapshots[account.id] != idle {
+                    nextSnapshots[account.id] = idle
+                }
                 continue
             }
             let snapshot = await Self.probe(webView: webView, account: account)
-            recordTransition(snapshot)
-            snapshots[account.id] = snapshot
+            if let item = recordTransition(snapshot) {
+                newHistoryItems.append(item)
+            }
+            // Ignore updatedAt churn: only publish on real change.
+            if var old = nextSnapshots[account.id] {
+                let newUpdated = snapshot.updatedAt
+                old.updatedAt = newUpdated
+                if old != snapshot { nextSnapshots[account.id] = snapshot }
+            } else { nextSnapshots[account.id] = snapshot }
         }
-        // Drop snapshots for deleted accounts.
         let liveIDs = Set(accounts.map(\.id))
-        snapshots = snapshots.filter { liveIDs.contains($0.key) }
+        nextSnapshots = nextSnapshots.filter { liveIDs.contains($0.key) }
         previousStatuses = previousStatuses.filter { liveIDs.contains($0.key) }
+        var changed = false
+        if nextSnapshots != snapshots {
+            snapshots = nextSnapshots
+            changed = true
+        }
+        if !newHistoryItems.isEmpty {
+            // Preserve the old insert-at-0 order (later accounts
+            // first) in a single publish, capped at 50.
+            history = Array(
+                (Array(newHistoryItems.reversed()) + history).prefix(50)
+            )
+            changed = true
+        }
+        if changed { lastRefreshedAt = Date() }
     }
 
-    private func recordTransition(_ snapshot: AccountTaskSnapshot) {
+    /// Returns the history item for a running/waiting -> idle
+    /// transition; the caller batches items into one publish.
+    private func recordTransition(
+        _ snapshot: AccountTaskSnapshot
+    ) -> TaskBoardHistoryItem? {
         let previous = previousStatuses[snapshot.accountID]
         previousStatuses[snapshot.accountID] = snapshot.status
         guard let previous,
               previous == .running || previous == .waitingApproval,
               snapshot.status == .idle else {
-            return
+            return nil
         }
-        history.insert(TaskBoardHistoryItem(
+        return TaskBoardHistoryItem(
             id: UUID(),
             accountID: snapshot.accountID,
             accountName: snapshot.accountName,
@@ -100,10 +148,7 @@ final class TaskBoardStore: ObservableObject {
             urlString: snapshot.urlString,
             finishedAt: Date(),
             wasWaitingApproval: previous == .waitingApproval
-        ), at: 0)
-        if history.count > 50 {
-            history = Array(history.prefix(50))
-        }
+        )
     }
 
     private static func probe(webView: WKWebView, account: Account) async -> AccountTaskSnapshot {
@@ -112,22 +157,43 @@ final class TaskBoardStore: ObservableObject {
                 accountID: account.id,
                 accountName: account.displayName,
                 status: .unknown,
-                title: webView.title ?? "",
-                urlString: webView.url?.absoluteString ?? "",
+                title: String((webView.title ?? "").prefix(160)),
+                urlString: String(
+                    (webView.url?.absoluteString ?? "").prefix(2048)
+                ),
                 summary: "",
                 updatedAt: Date()
             )
         }
-        // Install the probe if this page does not have it yet; the first
-        // snapshot after installation may still be approximate.
-        _ = try? await webView.evaluateJavaScript(InjectedScripts.taskProbeStartScript)
-        guard let raw = try? await webView.evaluateJavaScript(
-                  InjectedScripts.taskProbeSnapshotScript
-              ),
-              let json = raw as? String,
-              let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
+        func readSnapshot() async -> [String: Any]? {
+            guard let raw = try? await webView.evaluateJavaScript(
+                      InjectedScripts.taskProbeSnapshotScript
+                  ),
+                  let json = raw as? String,
+                  let data = json.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(
+                      with: data
+                  ) as? [String: Any]
+            else {
+                return nil
+            }
+            return object
+        }
+        // Snapshot first; install the probe only when the page
+        // does not have it yet (snapshot script returns null).
+        // The old order re-evaluated the full start script —
+        // parse included — for every account on every poll even
+        // though it early-returns when already running. The
+        // first snapshot after installation may still be
+        // approximate, as before.
+        var object = await readSnapshot()
+        if object == nil {
+            _ = try? await webView.evaluateJavaScript(
+                InjectedScripts.taskProbeStartScript
+            )
+            object = await readSnapshot()
+        }
+        guard let object else {
             return unknown()
         }
         let status = AccountTaskStatus(rawValue: object["status"] as? String ?? "")
@@ -152,7 +218,6 @@ struct TaskBoardView: View {
     var onOpen: (Account, URL?) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
 
     private var orderedSnapshots: [AccountTaskSnapshot] {
         store.accounts.compactMap { taskBoard.snapshots[$0.id] }
@@ -215,14 +280,13 @@ struct TaskBoardView: View {
                 }
             }
             .task {
+                // One refresh on open only. Periodic polling has a
+                // single owner — ContentView's foreground 4s task,
+                // which keeps running under this sheet and also
+                // drives the toolbar badge. This view used to run
+                // its own identical 4s loop, so with the sheet open
+                // every account was probed twice per cycle.
                 refresh()
-                // Foreground polling only: skip ticks while backgrounded.
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    if scenePhase == .active {
-                        refresh()
-                    }
-                }
             }
         }
     }
@@ -270,7 +334,7 @@ struct TaskBoardView: View {
             await taskBoard.refresh(
                 accounts: store.accounts,
                 activatedIDs: activatedIDs,
-                webViewStore: webViewStore
+                webViewStore: webViewStore, showSpinner: true
             )
         }
     }
@@ -291,7 +355,7 @@ struct TaskBoardView: View {
         case .waitingApproval: return .orange
         case .running: return .blue
         case .idle: return .green
-        case .unknown, .notActivated: return .secondary
+        case .unknown, .notActivated, .dormant: return .secondary
         }
     }
 
@@ -302,6 +366,7 @@ struct TaskBoardView: View {
         case .idle: return store.t("task_status_idle")
         case .unknown: return store.t("task_status_unknown")
         case .notActivated: return store.t("task_status_not_activated")
+        case .dormant: return store.t("task_status_dormant")
         }
     }
 

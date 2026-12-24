@@ -213,10 +213,10 @@ struct AccountEditView: View {
                 Section {
                     Toggle(store.t("proxy_enabled"), isOn: $draft.proxyEnabled)
                     if draft.proxyEnabled {
-                        TextField("粘贴代理链接 socks5://user:pass@host:port", text: $proxyLinkText)
+                        TextField(store.t("proxy_link_placeholder"), text: $proxyLinkText)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
-                        Button("从链接导入") { importProxyLink() }
+                        Button(store.t("proxy_import_link")) { importProxyLink() }
                             .disabled(proxyLinkText.trimmingCharacters(in: .whitespaces).isEmpty)
                         if let proxyImportMessage {
                             Text(proxyImportMessage).font(.footnote).foregroundColor(.secondary)
@@ -485,15 +485,38 @@ struct AccountEditView: View {
         proxyTestMessage = nil
         let settings = draft.draftProxySettings
         let password = draft.proxyPassword
+        let language = store.languageMode
         Task {
-            proxyTestMessage = await ProxyTester.testStages(settings: settings, password: password)
+            proxyTestMessage = await ProxyTester.testStages(
+                settings: settings, password: password, language: language
+            )
             isTestingProxy = false
         }
     }
 
     private func importProxyLink() {
-        guard let parsed = ProxySettings.parse(proxyLinkText), let settings = parsed.settings else {
-            proxyImportMessage = "链接无效，检查格式"
+        let parsed: ProxySettings.Parsed
+        switch ProxySettings.parseDetailed(proxyLinkText) {
+        case .success(let value):
+            parsed = value
+        case .failure(let error):
+            // Say exactly what is wrong. A credential-bearing link is
+            // cleared even on failure so the password does not sit in
+            // the text field; a link without "@" stays for correction.
+            if proxyLinkText.contains("@") {
+                proxyLinkText = ""
+            }
+            if case .unsupportedScheme(let scheme) = error {
+                proxyImportMessage = String(
+                    format: store.t(error.localizationKey), scheme
+                )
+            } else {
+                proxyImportMessage = store.t(error.localizationKey)
+            }
+            return
+        }
+        guard let settings = parsed.settings else {
+            proxyImportMessage = store.t("proxy_link_error_empty")
             return
         }
         draft.proxyScheme = settings.scheme
@@ -502,7 +525,11 @@ struct AccountEditView: View {
         draft.proxyUsername = settings.username
         draft.proxyPassword = parsed.password
         proxyLinkText = ""
-        proxyImportMessage = "已导入 \(settings.scheme.rawValue)://\(settings.host):\(settings.port)，点测试验证"
+        let hostPart = settings.host.contains(":") ? "[\(settings.host)]" : settings.host
+        proxyImportMessage = String(
+            format: store.t("proxy_link_imported"),
+            "\(settings.scheme.rawValue)://\(hostPart):\(settings.port)"
+        )
     }
 
     private func save() {
@@ -538,10 +565,13 @@ struct AccountEditView: View {
         guard let account = store.accounts.first(where: { $0.id == accountID }),
               account.avatarImageSource == .auto,
               let fetched = await webViewStore.probeAssistantAvatar(
-                  accountID: accountID,
+                  account: account,
                   knownURLHash: account.autoAvatarURLHash,
                   hasCachedImage: account.avatarImageFileName != nil,
-                  force: true
+                  force: true,
+                  currentAccount: {
+                      store.accounts.first(where: { $0.id == accountID })
+                  }
               ) else {
             return
         }

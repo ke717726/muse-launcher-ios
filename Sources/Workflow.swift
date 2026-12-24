@@ -141,11 +141,34 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
     /// Claim lease; an expired lease on resume returns the node to
     /// the pool instead of assuming the step is still running.
     var leaseExpiresAt: Date?
-    /// Assistant-message baseline captured before dispatch, so a
-    /// retry after timeout/relaunch waits for the same reply instead
-    /// of sending the prompt twice.
+    /// Assistant-message baseline captured before dispatch. This is
+    /// only the comparison baseline for spotting the reply; it is NOT a
+    /// sent marker. Whether the prompt was actually sent lives in
+    /// the `promptSent*` fields below, bound to the account and the
+    /// exact prompt fingerprint, so a captured-but-unsent baseline
+    /// never skips the send and a sent prompt is never re-sent.
+    /// All of these are optional so records written before they
+    /// existed still decode (missing key -> nil).
     var baselineAssistantCount: Int = 0
     var baselineAssistantText: String = ""
+    /// Account the baseline was captured from, and the fingerprint
+    /// of the prompt it was captured for. A baseline captured on
+    /// another account or for another prompt must never be compared
+    /// against this account's page.
+    var baselineAccountID: UUID?
+    var baselineFingerprint: String?
+    /// Set (and persisted) immediately before the fill/click send
+    /// is attempted, cleared only on a definitive not-sent outcome.
+    /// Non-nil with no `promptSentAt` means the send outcome is
+    /// unknown (crash/cancel/unconfirmed click): recovery must
+    /// check the page for evidence before deciding to re-send.
+    var promptSendAttemptedAt: Date?
+    /// Set only after the send is confirmed. This, not the
+    /// baseline, is what makes a retry/relaunch wait for the
+    /// existing reply instead of sending the prompt again.
+    var promptSentAccountID: UUID?
+    var promptSentAt: Date?
+    var promptSentFingerprint: String?
 }
 
 /// A point where the engine stopped and needs a user decision.
@@ -201,9 +224,18 @@ struct WorkflowRun: Identifiable, Codable, Equatable {
     var currentStepText: String = ""
     var attention: WorkflowAttention?
     /// Baseline for planner/replan replies (node baselines live on
-    /// the node itself).
+    /// the node itself). Same split as on the node: the baseline is
+    /// only the reply-comparison baseline, `promptSent*` is the sent
+    /// marker, `promptSendAttemptedAt` marks an unknown outcome.
+    /// Optional so older records still decode.
     var baselineAssistantCount: Int = 0
     var baselineAssistantText: String = ""
+    var baselineAccountID: UUID?
+    var baselineFingerprint: String?
+    var promptSendAttemptedAt: Date?
+    var promptSentAccountID: UUID?
+    var promptSentAt: Date?
+    var promptSentFingerprint: String?
     var summary: String = ""
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
@@ -270,9 +302,11 @@ enum WorkflowPlanParser {
             return .failure(ParseFailure(message: "no_json"))
         }
         let rawNodes: [[String: Any]]
+        var rootObject: [String: Any]?
         if let array = root as? [[String: Any]] {
             rawNodes = array
         } else if let object = root as? [String: Any] {
+            rootObject = object
             var found: [[String: Any]]?
             for key in ["nodes", "tasks", "subtasks", "steps", "plan", "items"] {
                 if let array = object[key] as? [[String: Any]] {
@@ -295,6 +329,12 @@ enum WorkflowPlanParser {
         var seenIDs = Set<String>()
         for (index, raw) in rawNodes.enumerated() {
             let rawID = stringValue(raw, keys: ["id", "key", "node_id", "nodeId"])
+            // An explicit but unusable id must fail loudly: silently
+            // renaming the node would orphan every dependency that
+            // references the planner's id (dropped dependencies).
+            if rawID != nil, sanitizeID(rawID) == nil {
+                return .failure(ParseFailure(message: "duplicate_id"))
+            }
             let id = sanitizeID(rawID) ?? "node_\(index + 1)"
             guard !seenIDs.contains(id), !allowedExternalIDs.contains(id) else {
                 return .failure(ParseFailure(message: "duplicate_id"))
@@ -320,20 +360,22 @@ enum WorkflowPlanParser {
                 raw,
                 keys: ["suggested_role", "suggestedRole", "role", "assignee_role", "owner_role"]
             ) ?? ""
+            // Union every dependency alias that is present, and
+            // fail on any entry that cannot be read as a node id.
+            // The old first-key-wins + compactMap silently dropped
+            // dependencies given as {"id": ...} objects, numbers,
+            // a second alias key, or an unrecognized alias name,
+            // so nodes ran before their prerequisites.
             var dependencies: [String] = []
-            for key in ["dependencies", "deps", "depends_on", "dependsOn", "after", "requires"] {
-                if let list = raw[key] as? [Any] {
-                    dependencies = list.compactMap { item in
-                        (item as? String).flatMap { sanitizeID($0) }
-                    }
-                    break
+            for key in Self.dependencyKeys {
+                guard let value = raw[key] else { continue }
+                guard let parsed = dependencyIDs(from: value) else {
+                    return .failure(ParseFailure(message: "bad_dependency"))
                 }
-                if let single = raw[key] as? String, let dep = sanitizeID(single) {
-                    dependencies = [dep]
-                    break
+                for dep in parsed where !dependencies.contains(dep) {
+                    dependencies.append(dep)
                 }
             }
-            dependencies = Array(NSOrderedSet(array: dependencies)) as? [String] ?? dependencies
             nodes.append(WorkflowNode(
                 id: id,
                 title: String(title.prefix(200)),
@@ -343,6 +385,14 @@ enum WorkflowPlanParser {
                 dependencies: dependencies,
                 suggestedRole: String(role.prefix(80))
             ))
+        }
+
+        // Dependencies declared at the top level (an "edges" list or
+        // a "dependencies" map) are part of the graph too: apply
+        // them, or fail, but never silently drop them.
+        if let rootObject,
+           !applyTopLevelDependencies(rootObject, to: &nodes) {
+            return .failure(ParseFailure(message: "bad_dependency"))
         }
 
         // Dependencies must exist (in-graph or committed external),
@@ -359,6 +409,145 @@ enum WorkflowPlanParser {
             return .failure(ParseFailure(message: "cycle"))
         }
         return .success(nodes)
+    }
+
+    /// Every field name a planner may use for a node's prerequisites.
+    private static let dependencyKeys = [
+        "dependencies", "dependency", "deps", "depends_on", "dependsOn",
+        "depend_on", "after", "requires", "prerequisites", "prereqs",
+        "blocked_by", "blockedBy", "upstream", "parents", "needs"
+    ]
+
+    /// Reads dependency ids from one field value: a list of ids, a
+    /// single id, a comma/semicolon separated string, a numeric id,
+    /// or {"id": ...} objects. Returns nil when any part is present
+    /// but unreadable, so the caller fails instead of dropping it.
+    private static func dependencyIDs(from value: Any) -> [String]? {
+        switch value {
+        case let list as [Any]:
+            var result: [String] = []
+            for item in list {
+                guard let parsed = dependencyIDs(from: item) else { return nil }
+                for dep in parsed where !result.contains(dep) {
+                    result.append(dep)
+                }
+            }
+            return result
+        case let object as [String: Any]:
+            for key in ["id", "key", "node_id", "nodeId", "name"] {
+                if let raw = object[key] {
+                    return dependencyIDs(from: raw)
+                }
+            }
+            return nil
+        case let string as String:
+            let parts = string
+                .split(whereSeparator: { ",;、\n".contains($0) })
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            var result: [String] = []
+            for part in parts {
+                guard let dep = sanitizeID(part) else { return nil }
+                if !result.contains(dep) { result.append(dep) }
+            }
+            return result
+        case let number as NSNumber:
+            // JSON booleans bridge to NSNumber; true is not node "1".
+            guard CFGetTypeID(number as CFTypeRef) != CFBooleanGetTypeID(),
+                  let dep = sanitizeID(number.stringValue) else {
+                return nil
+            }
+            return [dep]
+        default:
+            return nil
+        }
+    }
+
+    /// Applies top-level dependency declarations to the parsed
+    /// nodes. Supported shapes:
+    /// - "edges"/"links"/"connections": [{"from": A, "to": B}] or
+    ///   [{"source": A, "target": B}] or [{"parent": A, "child": B}]
+    ///   or [[A, B]] (A is the prerequisite, B depends on A), and
+    ///   [{"node": B, "depends_on": A}] style entries.
+    /// - "dependencies": {"B": ["A", ...]} map.
+    /// Returns false on any malformed or unresolvable entry.
+    private static func applyTopLevelDependencies(
+        _ root: [String: Any],
+        to nodes: inout [WorkflowNode]
+    ) -> Bool {
+        func addDependency(_ dep: String, toNode nodeID: String) -> Bool {
+            guard let index = nodes.firstIndex(where: { $0.id == nodeID }) else {
+                return false
+            }
+            if !nodes[index].dependencies.contains(dep) {
+                nodes[index].dependencies.append(dep)
+            }
+            return true
+        }
+        if let mapValue = root["dependencies"] {
+            guard let map = mapValue as? [String: Any] else { return false }
+            for (rawNodeID, value) in map {
+                guard let nodeID = sanitizeID(rawNodeID),
+                      let deps = dependencyIDs(from: value) else {
+                    return false
+                }
+                for dep in deps where !addDependency(dep, toNode: nodeID) {
+                    return false
+                }
+            }
+        }
+        for key in ["edges", "links", "connections"] {
+            guard let value = root[key] else { continue }
+            guard let edges = value as? [Any] else { return false }
+            for edge in edges {
+                if let pair = edge as? [Any] {
+                    guard pair.count == 2,
+                          let from = dependencyIDs(from: pair[0]), from.count == 1,
+                          let to = dependencyIDs(from: pair[1]), to.count == 1,
+                          addDependency(from[0], toNode: to[0]) else {
+                        return false
+                    }
+                    continue
+                }
+                guard let object = edge as? [String: Any] else { return false }
+                let prerequisiteKeys = ["from", "source", "parent", "prerequisite"]
+                let dependentKeys = ["to", "target", "child", "dependent"]
+                if let fromKey = prerequisiteKeys.first(where: { object[$0] != nil }),
+                   let toKey = dependentKeys.first(where: { object[$0] != nil }) {
+                    guard let from = dependencyIDs(from: object[fromKey]!),
+                          from.count == 1,
+                          let to = dependencyIDs(from: object[toKey]!),
+                          to.count == 1,
+                          addDependency(from[0], toNode: to[0]) else {
+                        return false
+                    }
+                    continue
+                }
+                // {"node": B, "depends_on": A} style.
+                guard let rawNode = object["node"] ?? object["id"],
+                      let nodeIDs = dependencyIDs(from: rawNode),
+                      nodeIDs.count == 1 else {
+                    return false
+                }
+                var applied = false
+                for depKey in dependencyKeys {
+                    guard let depValue = object[depKey] else { continue }
+                    guard let deps = dependencyIDs(from: depValue) else {
+                        return false
+                    }
+                    for dep in deps where !addDependency(dep, toNode: nodeIDs[0]) {
+                        return false
+                    }
+                    applied = true
+                }
+                if !applied { return false }
+            }
+        }
+        // A prerequisite may be a committed external node, but the
+        // dependent side must be in this graph (addDependency
+        // already enforces that); existence of prerequisites is
+        // checked by the caller against known ids.
+        return true
     }
 
     /// Three-colour DFS cycle check over in-graph edges.
@@ -416,34 +605,91 @@ enum WorkflowPlanParser {
 
     /// Parses a blind-review reply: JSON block preferred, then a
     /// leading PASS / REWORK / REPLAN keyword as a tolerant fallback.
+    ///
+    /// Matching is exact-token, never substring: the old
+    /// `contains("PASS")` read "PASSWORD", "does not PASS",
+    /// "not_pass" and even "broken" (contains "OK") as a pass, so
+    /// a rejected deliverable could be committed. A JSON verdict
+    /// that is present but unrecognized returns nil instead of
+    /// falling through to scanning the prose/reason for keywords.
     static func parseVerdict(from text: String) -> CriticVerdict? {
         if let jsonText = extractJSONText(from: text),
            let data = jsonText.data(using: .utf8),
-           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let raw = (stringValue(object, keys: ["verdict", "decision", "result", "conclusion"]) ?? "")
-                .uppercased()
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let raw = stringValue(
+               object, keys: ["verdict", "decision", "result", "conclusion"]
+           ) {
             let reason = stringValue(object, keys: ["reason", "reasons", "feedback", "comment", "explanation"]) ?? ""
-            if raw.contains("REPLAN") {
-                return CriticVerdict(verdict: .replan, reason: String(reason.prefix(2_000)))
+            guard let verdict = verdictToken(raw) else { return nil }
+            return CriticVerdict(verdict: verdict, reason: String(reason.prefix(2_000)))
+        }
+        guard let verdict = leadingVerdictToken(in: text) else { return nil }
+        return CriticVerdict(verdict: verdict, reason: String(text.prefix(2_000)))
+    }
+
+    /// Exact verdict tokens after trimming, uppercasing and folding
+    /// spaces/hyphens to underscores. Anything else ("NOT_PASS",
+    /// "PASS_WITH_CHANGES", "mostly ok") is unrecognized.
+    private static func verdictToken(_ raw: String) -> WorkflowVerdict? {
+        let token = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+            .replacingOccurrences(of: " ", with: "_")
+            .replacingOccurrences(of: "-", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".。!！:："))
+        switch token {
+        case "PASS", "PASSED", "APPROVE", "APPROVED", "OK", "通过", "合格":
+            return .pass
+        case "REWORK", "NEEDS_REWORK", "FAIL", "FAILED", "REJECT",
+             "REJECTED", "返工", "不通过", "不合格":
+            return .rework
+        case "REPLAN", "NEEDS_REPLAN", "重规划", "重新规划":
+            return .replan
+        default:
+            return nil
+        }
+    }
+
+    /// Tolerant fallback for non-JSON replies: the verdict keyword
+    /// must be the first whole word of the reply (after markdown
+    /// decoration and an optional "Verdict:" label). A keyword
+    /// buried in prose, negated ("does not pass"), or inside
+    /// another word ("password") never counts.
+    private static func leadingVerdictToken(in text: String) -> WorkflowVerdict? {
+        var head = String(text.prefix(400))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip markdown decoration: headings, quotes, bullets, bold.
+        while let first = head.first, "#>*-+` ".contains(first) {
+            head.removeFirst()
+            head = head.trimmingCharacters(in: .whitespaces)
+        }
+        for label in ["verdict", "decision", "result", "conclusion", "结论", "判定"] {
+            if head.lowercased().hasPrefix(label) {
+                let rest = head.dropFirst(label.count)
+                    .trimmingCharacters(in: .whitespaces)
+                if rest.hasPrefix(":") || rest.hasPrefix("：") {
+                    head = String(rest.dropFirst())
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                break
             }
-            if raw.contains("REWORK") || raw.contains("FAIL") || raw.contains("REJECT") {
-                return CriticVerdict(verdict: .rework, reason: String(reason.prefix(2_000)))
-            }
-            if raw.contains("PASS") || raw.contains("APPROVE") || raw.contains("OK") {
-                return CriticVerdict(verdict: .pass, reason: String(reason.prefix(2_000)))
-            }
         }
-        let head = String(text.prefix(400)).uppercased()
-        if head.contains("REPLAN") {
-            return CriticVerdict(verdict: .replan, reason: String(text.prefix(2_000)))
+        while let first = head.first, "*` ".contains(first) {
+            head.removeFirst()
         }
-        if head.contains("REWORK") {
-            return CriticVerdict(verdict: .rework, reason: String(text.prefix(2_000)))
+        // First token: letters/underscore/CJK up to a delimiter.
+        let token = String(head.prefix(while: {
+            $0.isLetter || $0 == "_"
+        }))
+        guard !token.isEmpty else { return nil }
+        // The token must end at a word boundary, not run into
+        // more word characters ("PASSword" is one token already,
+        // rejected by verdictToken; digits would glue it too).
+        let after = head.dropFirst(token.count)
+        if let next = after.first, next.isNumber {
+            return nil
         }
-        if head.contains("PASS") {
-            return CriticVerdict(verdict: .pass, reason: String(text.prefix(2_000)))
-        }
-        return nil
+        return verdictToken(token)
     }
 
     /// Delivery block a worker may append; plain text is also accepted.
@@ -460,7 +706,18 @@ enum WorkflowPlanParser {
         }
         let result = stringValue(object, keys: ["result", "output", "deliverable", "content"])
         let summary = stringValue(object, keys: ["summary", "abstract", "tldr"])
-        guard result != nil || summary != nil else { return nil }
+        guard result != nil || summary != nil else {
+            // A delivery block whose fields are present but empty
+            // is an empty deliverable, not plain text: returning
+            // nil here made the raw JSON itself the output, so an
+            // empty result sailed past the poison check to review.
+            let deliveryKeys = ["result", "output", "deliverable", "content",
+                                "summary", "abstract", "tldr"]
+            if deliveryKeys.contains(where: { object[$0] != nil }) {
+                return Delivery(summary: "", result: "")
+            }
+            return nil
+        }
         return Delivery(
             summary: String((summary ?? "").prefix(1_000)),
             result: String((result ?? summary ?? "").prefix(60_000))

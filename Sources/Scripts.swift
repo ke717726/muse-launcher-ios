@@ -3,6 +3,23 @@ import Foundation
 /// Clean-room injected scripts, written from the behaviour spec in
 /// FEATURES.md (theme sync section 1.9, auto-approve section 1.8).
 enum InjectedScripts {
+    /// Tracks IME composition state from documentStart (self-written;
+    /// patch referenced it without defining it).
+    static let imeTrackerScript = """
+    (function () {
+      if (window.__mlIME) return;
+      var ime = { composing: false, lastCompositionEndAt: 0 };
+      window.__mlIME = ime;
+      try {
+        document.addEventListener("compositionstart", function () { ime.composing = true; }, true);
+        document.addEventListener("compositionend", function () {
+          ime.composing = false;
+          ime.lastCompositionEndAt = Date.now();
+        }, true);
+      } catch (e) {}
+    })();
+    """
+
     /// Sets the page theme: updates the `theme` cookie on .muse.ai
     /// (preserving other JSON fields, changing only `mode`), toggles the
     /// dark/light class on <html> and sets CSS color-scheme. No reload.
@@ -44,10 +61,19 @@ enum InjectedScripts {
     /// approval cards and taps allow-type buttons. Behaviour rules:
     /// priority permanent-allow > allow-with-menu > direct allow >
     /// allow-once (after a 3s grace period) > banner review entry;
-    /// deny-type buttons are never tapped; record/history areas are
+    /// deny/negation-type buttons (Disallow, Don't allow, 不允许)
+    /// are never tapped and take priority over allow patterns;
+    /// allow/approve/review labels are only tapped inside a
+    /// permission-approval card, banner or dialog context, never
+    /// as arbitrary page buttons; record/history areas are
     /// untouched; every candidate is re-checked right before tapping;
     /// at most one tap per second and three attempts per element;
-    /// paused while the document is hidden.
+    /// paused while the document is hidden, while IME composition
+    /// is active, and for a short window after each input event
+    /// (scanning mid-keystroke stalls the iOS 17 keyboard); a
+    /// merely-focused composer only throttles scans. Candidates
+    /// are filtered by label first — visibility (layout) and
+    /// approval-context checks run only for label matches.
     static let autoApproveStartScript = """
     (function () {
       if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
@@ -59,21 +85,61 @@ enum InjectedScripts {
         timer: null,
         debounce: null,
         lastTapAt: 0,
+        allowMenuUntil: 0,
         attempts: new WeakMap(),
-        firstSeen: new WeakMap()
+        firstSeen: new WeakMap(),
+        composing: false,
+        lastEditingScanAt: 0,
+        lastInputAt: 0,
+        labelCache: null,
+        contextCache: null,
+        compositionStart: null,
+        compositionEnd: null,
+        inputHandler: null
       };
       window.__mlAutoApprove = state;
 
-      var DENY = /(deny|reject|decline|refuse|cancel|拒绝|不允许|取消|否决)/i;
-      var PERMANENT = /(always allow|allow always|permanent|remember|永久允许|始终允许|总是允许|一直允许)/i;
-      var ALLOW_ONCE = /(allow once|only once|just once|允许一次|仅一次|仅本次|只允许一次)/i;
-      var ALLOW = /(allow|approve|grant|允许|批准|同意|确认允许)/i;
-      var REVIEW = /(review|审核|查看请求|查看权限)/i;
+      // Word-boundary patterns only: substring matching made
+      // "Disallow" an allow button and "Preview" a review button.
+      // DENY is checked first, so negation always wins.
+      var DENY = /(\\bdisallow\\w*\\b|\\bdisapprove\\w*\\b|\\bdeny\\b|\\bdenies\\b|\\breject\\w*\\b|\\bdecline\\w*\\b|\\brefuse\\w*\\b|\\bblock\\b|\\bcancel\\b|\\bdon'?t\\b|\\bdo not\\b|\\bnever allow\\b|\\bnot now\\b|\\bno thanks\\b|^no\\b|^否$|^不$|拒绝|不允许|不要允许|暂不允许|禁止|否决|驳回|取消|不同意|不批准|不授权|不要|暂不)/i;
+      var STRONG_DENY = /(\\bdisallow\\w*\\b|\\bdisapprove\\w*\\b|\\bdeny\\b|\\breject\\w*\\b|\\bdecline\\w*\\b|\\brefuse\\w*\\b|\\bdon'?t allow\\b|\\bdo not allow\\b|\\bnever allow\\b|拒绝|不允许|不要允许|不同意|不批准|驳回)/i;
+      var PERMANENT = /(^.{0,12}?\\b(always allow|allow always|allow permanently|permanently allow|permanent allow|remember (this|my choice|my decision|and allow))\\b|永久允许|始终允许|总是允许|一直允许|以后都允许|记住选择|记住并允许)/i;
+      var ALLOW_ONCE = /(^.{0,12}?\\b(allow once|only once|just once|allow this time|this time only|allow for now)\\b|允许一次|只允许一次|只允许本次|仅一次|仅本次|本次允许)/i;
+      var ALLOW = /(^.{0,12}?\\b(allow|approve|grant)\\b|^.{0,6}(确认允许|允许|批准|同意|授权))/i;
+      var REVIEW = /(^.{0,12}?\\breview\\b|^.{0,6}(审核|查看请求|查看权限|查看申请|查看审批))/i;
+      // Labels granting something other than a Muse tool permission
+      // are never auto-tapped, whatever context they sit in.
+      var EXCLUDE_LABEL = /(\\b(notifications?|cookies?|location|camera|microphone|tracking|marketing|newsletter|subscribe|subscription|analytics|advertis\\w*)\\b|通知|定位|摄像头|麦克风|订阅)/i;
+      // Permission-approval copy in an ancestor. Deliberately noun
+      // forms only (permission/approval/authorization, 权限/审批),
+      // never the button verbs themselves, so a button cannot
+      // supply its own context.
+      var CONTEXT_TEXT = /(\\bpermissions?\\b|\\bauthori[sz]ation\\b|\\bapproval\\b|\\brequesting (permission|approval|access|authorization)\\b|\\brequests? (permission|approval|access|authorization)\\b|\\basking for (permission|approval|access)\\b|\\bwants to (access|use|run|execute|open|read|write|send|connect|call|modify|delete|create)\\b|\\bneeds your (approval|permission)\\b|\\bawaiting (review|approval)\\b|\\bpending (approval|review)\\b|\\bapprove this\\b|权限|审批|批准请求|请求批准|需要批准|等待批准|待批准|授权请求|请求授权|申请授权|请求访问|申请访问)/i;
+      // Cookie/notification/settings contexts never qualify, even
+      // with an Allow/Deny pair or dialog semantics.
+      var EXCLUDE_CONTEXT = /(\\bcookies?\\b|\\bnotifications?\\b|\\bsettings\\b|\\bpreferences\\b|\\bconsent\\b|\\bcamera\\b|\\bmicrophone\\b|\\blocation\\b|\\bcontacts\\b|\\bphotos\\b|\\banalytics\\b|\\btracking\\b|通知|设置|偏好|摄像头|麦克风|定位|通讯录|相册)/i;
 
+      // Label first, layout last: textContent (never innerText,
+      // which forces reflow on a dirty streaming page) is the
+      // cheap filter every button goes through; getClientRects /
+      // getComputedStyle / ancestor innerText run only for the
+      // few label matches. Cached per scan (reset in scan()) —
+      // the DOM cannot change mid-scan on a single thread, and
+      // the same labels are re-read by context stripping, the
+      // deny-counterpart check and the pre-tap re-check.
       function labelOf(el) {
-        var text = (el.innerText || el.textContent || "").trim();
+        if (state.labelCache && state.labelCache.has(el)) {
+          return state.labelCache.get(el);
+        }
+        var text = (el.textContent || "").trim();
         if (!text) text = (el.getAttribute("aria-label") || "").trim();
-        return text.replace(/\\s+/g, " ");
+        // Normalize curly apostrophes ("Don’t allow") and
+        // hyphen/underscore separators ("allow-once") for matching.
+        text = text.replace(/[’‘`]/g, "'").replace(/[-_]+/g, " ")
+                   .replace(/\\s+/g, " ");
+        if (state.labelCache) state.labelCache.set(el, text);
+        return text;
       }
 
       function isVisible(el) {
@@ -88,18 +154,153 @@ enum InjectedScripts {
         return !!el.closest('[data-testid*="history" i],[class*="history" i],[data-testid*="record" i]');
       }
 
-      function categoryOf(el) {
+      function attrContext(node) {
+        if (!node.getAttribute) return false;
+        var attrs = [node.getAttribute("id"), node.getAttribute("class"),
+                     node.getAttribute("data-testid"),
+                     node.getAttribute("data-test"),
+                     node.getAttribute("aria-label")].join(" ");
+        return /(permission|approval|authori[sz]ation)/i.test(attrs);
+      }
+
+      // Ancestor text with every button label removed, so a button
+      // can never supply its own approval context ("Review
+      // permissions" must not qualify itself). Null when the
+      // ancestor is too large to be a single card/banner.
+      function contextText(node) {
+        // Per-scan cache: sibling candidates share ancestors, and
+        // ancestor innerText is the priciest read in the scan.
+        if (state.contextCache && state.contextCache.has(node)) {
+          return state.contextCache.get(node);
+        }
+        var result = null;
+        if ((node.textContent || "").length <= 6000) {
+          var text = (node.innerText || "").replace(/\\s+/g, " ").trim();
+          var buttons = node.querySelectorAll('button, [role="button"], [role="menuitem"]');
+          for (var i = 0; i < buttons.length; i++) {
+            var label = labelOf(buttons[i]);
+            if (label) text = text.split(label).join(" ");
+          }
+          text = text.replace(/\\s+/g, " ").trim();
+          result = text.length > 2000 ? null : text;
+        }
+        if (state.contextCache) state.contextCache.set(node, result);
+        return result;
+      }
+
+      function hasStrongDenyCounterpart(node, el) {
+        var buttons = node.querySelectorAll('button, [role="button"], [role="menuitem"]');
+        for (var i = 0; i < buttons.length; i++) {
+          if (buttons[i] === el) continue;
+          // Label before visibility, same as candidates().
+          if (STRONG_DENY.test(labelOf(buttons[i])) &&
+              isVisible(buttons[i])) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      // Allow/approve/review labels are only tapped inside a real
+      // permission-approval card/banner/dialog: a bounded ancestor
+      // (never body/main/nav/header/footer/aside) must carry
+      // permission/approval copy or attributes, dialog semantics,
+      // or a strong deny counterpart beside explanatory text. A
+      // menu opened by our own context-verified tap also qualifies
+      // briefly, since portal menus lose the card context.
+      // Cookie/notification/settings contexts never qualify.
+      function inApprovalContext(el) {
+        if (Date.now() < state.allowMenuUntil &&
+            el.closest('[role="menu"], [data-radix-popper-content-wrapper]')) {
+          return true;
+        }
+        if (attrContext(el)) return true;
+        var node = el.parentElement;
+        for (var depth = 0; node && depth < 10; depth++) {
+          var tag = node.tagName;
+          if (tag === "BODY" || tag === "HTML" || tag === "MAIN" ||
+              tag === "NAV" || tag === "HEADER" || tag === "FOOTER" ||
+              tag === "ASIDE") break;
+          var isDialog = false;
+          try {
+            isDialog = node.matches('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+          } catch (e) {}
+          var text = contextText(node);
+          if (text === null) {
+            // Too large to be one card: only dialog semantics or
+            // explicit permission attributes can still qualify it.
+            if (isDialog) {
+              var head = (node.textContent || "").substring(0, 2500);
+              return !EXCLUDE_CONTEXT.test(head);
+            }
+            if (attrContext(node)) return true;
+          } else {
+            var excluded = EXCLUDE_CONTEXT.test(text);
+            var hasContext = CONTEXT_TEXT.test(text);
+            var hasPair = text.length >= 10 &&
+                          hasStrongDenyCounterpart(node, el);
+            var qualifies = isDialog || hasContext || hasPair ||
+                            attrContext(node);
+            if (excluded && qualifies) return false;
+            if (qualifies) return true;
+          }
+          node = node.parentElement;
+        }
+        return false;
+      }
+
+      // Label-only category: no layout, no ancestor reads. This
+      // is the filter every button on the page goes through.
+      function labelCategoryOf(el) {
         var label = labelOf(el);
         if (!label || label.length > 80) return 0;
+        // Negation first: "Disallow" / "Don't allow" / "不允许"
+        // must never fall through to the allow patterns below.
         if (DENY.test(label)) return 0;
+        if (EXCLUDE_LABEL.test(label)) return 0;
         if (PERMANENT.test(label)) return 1;
-        var hasMenu = el.getAttribute("aria-haspopup") === "menu" ||
-                      el.getAttribute("aria-haspopup") === "true";
-        if (ALLOW.test(label) && !ALLOW_ONCE.test(label)) return hasMenu ? 2 : 3;
         if (ALLOW_ONCE.test(label)) return 4;
+        if (ALLOW.test(label)) {
+          var hasMenu = el.getAttribute("aria-haspopup") === "menu" ||
+                        el.getAttribute("aria-haspopup") === "true";
+          return hasMenu ? 2 : 3;
+        }
         if (REVIEW.test(label)) return 5;
         return 0;
       }
+
+      function isEditing() {
+        var ae = document.activeElement;
+        if (!ae) return false;
+        if (ae.isContentEditable) return true;
+        if (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT") return true;
+        try { if (ae.closest('[contenteditable="true"], [role="textbox"]')) return true; } catch (e) {}
+        return false;
+      }
+      // Active-input pause: composition in progress, or an input
+      // event within the last 1.5s, means the user is mid-
+      // keystroke and a DOM scan would compete with the keyboard.
+      // A merely-focused composer (waiting on a reply, approval
+      // card on screen) is not input — it only throttles scans
+      // in scan(), so approval still happens with keyboard up.
+      // The input handler only stamps a timestamp; no keydown
+      // listener (capture-phase key handling stalls IME).
+      function inputPaused() {
+        if (state.composing) return true;
+        if (window.__mlIME && window.__mlIME.composing) return true;
+        return Date.now() - state.lastInputAt < 1500;
+      }
+      state.compositionStart = function () { state.composing = true; };
+      state.compositionEnd = function () {
+        state.composing = false;
+        state.lastInputAt = Date.now();
+      };
+      state.inputHandler = function () { state.lastInputAt = Date.now(); };
+      try {
+        document.addEventListener("compositionstart", state.compositionStart, true);
+        document.addEventListener("compositionend", state.compositionEnd, true);
+        document.addEventListener("input", state.inputHandler, true);
+      } catch (e) {}
 
       function candidates() {
         var nodes = document.querySelectorAll('button, [role="button"], [role="menuitem"]');
@@ -107,9 +308,17 @@ enum InjectedScripts {
         for (var i = 0; i < nodes.length; i++) {
           var el = nodes[i];
           if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
-          if (!isVisible(el) || inRecordArea(el)) continue;
-          var category = categoryOf(el);
-          if (category > 0) result.push({ el: el, category: category });
+          // Cheapest first: label, then record area, then
+          // visibility (layout), then approval context
+          // (ancestor innerText). Most buttons die at the label.
+          var category = labelCategoryOf(el);
+          if (category === 0) continue;
+          if (inRecordArea(el)) continue;
+          if (!isVisible(el)) continue;
+          // A matching label alone is not enough: arbitrary page
+          // Allow/Review buttons are never tapped.
+          if (!inApprovalContext(el)) continue;
+          result.push({ el: el, category: category });
         }
         result.sort(function (a, b) { return a.category - b.category; });
         return result;
@@ -120,16 +329,38 @@ enum InjectedScripts {
         if (now - state.lastTapAt < 1000) return false;
         var attempts = state.attempts.get(el) || 0;
         if (attempts >= 3) return false;
-        // Re-check right before tapping.
-        if (!isVisible(el) || categoryOf(el) === 0) return false;
+        // Re-check right before tapping, same cheap-to-expensive
+        // order as candidates().
+        if (labelCategoryOf(el) === 0) return false;
+        if (inRecordArea(el)) return false;
+        if (!isVisible(el)) return false;
+        if (!inApprovalContext(el)) return false;
         state.attempts.set(el, attempts + 1);
         state.lastTapAt = now;
+        // A menu this verified tap opens may render in a portal
+        // without the card context; let its items qualify briefly.
+        if (el.getAttribute("aria-haspopup") === "menu" ||
+            el.getAttribute("aria-haspopup") === "true") {
+          state.allowMenuUntil = now + 6000;
+        }
         el.click();
         return true;
       }
 
       function scan() {
         if (!state.running || document.hidden) return;
+        // Fully paused while the user is actively typing /
+        // composing; the 2.5s interval (and the next mutation
+        // debounce) retries once input settles, so an approval
+        // card that appears mid-typing is picked up right after.
+        if (inputPaused()) return;
+        if (isEditing()) {
+          var editNow = Date.now();
+          if (editNow - state.lastEditingScanAt < 3000) return;
+          state.lastEditingScanAt = editNow;
+        }
+        state.labelCache = new WeakMap();
+        state.contextCache = new WeakMap();
         var list = candidates();
         var now = Date.now();
         for (var i = 0; i < list.length; i++) {
@@ -151,12 +382,14 @@ enum InjectedScripts {
 
       function schedule() {
         if (state.debounce) clearTimeout(state.debounce);
-        state.debounce = setTimeout(scan, 500);
+        // Typing mutations land past the input-pause window
+        // instead of waking a scan that would only bounce off it.
+        state.debounce = setTimeout(scan, inputPaused() ? 1700 : 800);
       }
 
       state.observer = new MutationObserver(schedule);
-      state.observer.observe(document.documentElement, { childList: true, subtree: true });
-      state.timer = setInterval(scan, 2000);
+      state.observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
+      state.timer = setInterval(scan, 2500);
       scan();
     })();
     """
@@ -169,6 +402,9 @@ enum InjectedScripts {
       if (state.observer) state.observer.disconnect();
       if (state.timer) clearInterval(state.timer);
       if (state.debounce) clearTimeout(state.debounce);
+      try { if (state.compositionStart) document.removeEventListener("compositionstart", state.compositionStart, true); } catch (e) {}
+      try { if (state.compositionEnd) document.removeEventListener("compositionend", state.compositionEnd, true); } catch (e) {}
+      try { if (state.inputHandler) document.removeEventListener("input", state.inputHandler, true); } catch (e) {}
       window.__mlAutoApprove = null;
     })();
     """
@@ -255,7 +491,9 @@ enum InjectedScripts {
       } catch (e) {}
       function labelOf(el) {
         if (!el) return "";
-        var text = (el.innerText || el.textContent || "").trim();
+        // textContent, not innerText: this runs for every button
+        // on every task-board poll and must not force reflow.
+        var text = (el.textContent || "").trim();
         if (!text) text = (el.getAttribute && el.getAttribute("aria-label") || "").trim();
         return text.replace(/\\s+/g, " ");
       }
@@ -276,22 +514,13 @@ enum InjectedScripts {
           }
         } catch (e) {}
       };
-      state.keyHandler = function (event) {
-        try {
-          if (event.key !== "Enter" || event.shiftKey) return;
-          var el = event.target;
-          if (el && (el.tagName === "TEXTAREA" || el.isContentEditable)) {
-            state.lastSendAt = Date.now();
-            touch();
-          }
-        } catch (e) {}
-      };
+      // No keydown listener: capture-phase JS keyboard listener makes
+      // every keystroke a synchronous round trip (IME stutter, iOS 17).
       document.addEventListener("click", state.clickHandler, true);
-      document.addEventListener("keydown", state.keyHandler, true);
       try {
         state.observer = new MutationObserver(function () {
           if (state.debounce) clearTimeout(state.debounce);
-          state.debounce = setTimeout(touch, 600);
+          state.debounce = setTimeout(touch, 1500);
         });
         state.observer.observe(document.documentElement, { childList: true, subtree: true });
       } catch (e) {}
@@ -302,14 +531,14 @@ enum InjectedScripts {
           var runningMarker = false;
           for (var i = 0; i < buttons.length; i++) {
             var button = buttons[i];
-            if (!isVisible(button)) continue;
             var label = labelOf(button);
-            if (/(allow|approve|deny|reject|review|允许|批准|拒绝|审核)/i.test(label) && label.length <= 80) {
-              waiting = true;
-            }
-            if (/^(stop|停止|停止生成|stop generating)$/i.test(label)) {
-              runningMarker = true;
-            }
+            if (!label || label.length > 80) continue;
+            var isPermission = /(allow|approve|deny|reject|review|允许|批准|拒绝|审核)/i.test(label);
+            var isStop = /^(stop|停止|停止生成|stop generating)$/i.test(label);
+            if (!isPermission && !isStop) continue;
+            if (!isVisible(button)) continue;
+            if (isPermission) waiting = true;
+            if (isStop) runningMarker = true;
           }
           if (!runningMarker) {
             var busy = document.querySelector('[aria-busy="true"], [role="progressbar"]');
@@ -324,19 +553,32 @@ enum InjectedScripts {
           try {
             var messages = document.querySelectorAll('[data-message-item="true"], [data-testid*="message" i]');
             if (messages.length > 0) {
-              summary = (messages[messages.length - 1].innerText || "").trim().replace(/\\s+/g, " ").substring(0, 160);
+              // Bounded before normalizing: a huge last message
+              // must not be copied/whitespace-collapsed whole on
+              // every poll just to keep 160 characters.
+              summary = (messages[messages.length - 1].textContent || "")
+                .substring(0, 400).trim().replace(/\\s+/g, " ")
+                .substring(0, 160);
             }
           } catch (e) {}
+          // Length-capped in the page, before crossing to native:
+          // title/url are display strings, never worth an
+          // unbounded payload per account per poll.
           return JSON.stringify({
             status: status,
-            title: document.title || "",
-            url: location.href,
+            title: (document.title || "").substring(0, 160),
+            url: (location.href || "").substring(0, 2048),
             summary: summary,
             lastActivityAt: state.lastActivityAt,
             lastSendAt: state.lastSendAt
           });
         } catch (e) {
-          return JSON.stringify({ status: "unknown", title: document.title || "", url: location.href, summary: "" });
+          return JSON.stringify({
+            status: "unknown",
+            title: (document.title || "").substring(0, 160),
+            url: (location.href || "").substring(0, 2048),
+            summary: ""
+          });
         }
       };
     })();
@@ -350,7 +592,6 @@ enum InjectedScripts {
       try { if (state.observer) state.observer.disconnect(); } catch (e) {}
       try { if (state.debounce) clearTimeout(state.debounce); } catch (e) {}
       try { document.removeEventListener("click", state.clickHandler, true); } catch (e) {}
-      try { document.removeEventListener("keydown", state.keyHandler, true); } catch (e) {}
       try { if (state.originalFetch) window.fetch = state.originalFetch; } catch (e) {}
       try { if (state.originalEventSource) window.EventSource = state.originalEventSource; } catch (e) {}
       window.__mlTaskProbe = null;
@@ -2651,6 +2892,8 @@ enum InjectedScripts {
         (function () {
           var text = \(literal);
           try {
+            var ime = window.__mlIME;
+            if (ime && (ime.composing || Date.now() - ime.lastCompositionEndAt < 250)) return "busy";
             var candidates = document.querySelectorAll(
               'textarea, [contenteditable="true"], [role="textbox"]'
             );
@@ -2871,6 +3114,8 @@ enum InjectedScripts {
           var text = \(literal);
           var marker = \(marker);
           try {
+            var ime = window.__mlIME;
+            if (ime && (ime.composing || Date.now() - ime.lastCompositionEndAt < 250)) return "busy";
             var candidates = document.querySelectorAll(
               'textarea, [contenteditable="true"], [role="textbox"]'
             );
@@ -2935,6 +3180,8 @@ enum InjectedScripts {
     static let workflowSendScript = """
     (function () {
       try {
+        var ime = window.__mlIME;
+        if (ime && (ime.composing || Date.now() - ime.lastCompositionEndAt < 250)) return "busy";
         function labelOf(el) {
           var text = (el.innerText || el.textContent || "").trim();
           if (!text) text = (el.getAttribute && el.getAttribute("aria-label") || "").trim();

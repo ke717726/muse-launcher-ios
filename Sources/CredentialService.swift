@@ -20,14 +20,61 @@ enum CredentialService {
 
     @MainActor
     static func export(accounts: [Account], store: AccountStore, password: String) async throws -> ExportResult {
+        // Preflight against the importer's own limits (see
+        // CredentialArchive.validatePayloadJSON): an export the
+        // importer would reject -- too many accounts, oversized
+        // proxy/tags/cookies, plaintext over the file cap -- must
+        // fail here with a clear error, not produce a file that
+        // only fails later on the other device.
+        guard accounts.count <= 200 else {
+            throw CredentialArchive.ArchiveError.tooLarge
+        }
         var archiveAccounts: [CredentialArchive.ArchiveAccount] = []
         var missingLoginNames: [String] = []
         var totalAvatarBytes = 0
+        var totalCookies = 0
 
         for account in accounts {
             let cookies = await CookieService.allCookies(for: account.id)
-            let archiveCookies = cookies.compactMap(archiveCookie(from:))
+            var archiveCookies = cookies.compactMap(archiveCookie(from:))
+            // Importer caps: <=1000 cookies per account, <=20000
+            // total, each value <=16384 chars. Keep the session
+            // cookie first so capping can never drop the login
+            // state the export exists to carry.
+            archiveCookies = archiveCookies.filter { cookie in
+                cookie.name.count <= 256 && cookie.value.count <= 16384
+                    && cookie.path.count <= 2048
+                    && cookie.path.hasPrefix("/") && !cookie.path.contains(";")
+                    && !cookie.value.unicodeScalars.contains {
+                        CharacterSet.controlCharacters.contains($0)
+                    }
+                    && cookie.name.allSatisfy {
+                        $0.isASCII && ($0.isLetter || $0.isNumber
+                            || "!#$%&'*+-.^_`|~".contains($0))
+                    }
+            }
+            archiveCookies.sort {
+                ($0.name == CookieService.sessionCookieName ? 0 : 1)
+                    < ($1.name == CookieService.sessionCookieName ? 0 : 1)
+            }
+            // The importer rejects duplicate cookie identities;
+            // keep the first of each (session cookie sorted first
+            // above wins its identity).
+            var seenCookieIdentities = Set<String>()
+            archiveCookies = archiveCookies.filter {
+                seenCookieIdentities.insert(
+                    $0.domain.lowercased() + "\u{1}" + $0.path + "\u{1}" + $0.name
+                ).inserted
+            }
+            let cookieBudget = min(1000, 20000 - totalCookies)
+            if archiveCookies.count > cookieBudget {
+                archiveCookies = Array(archiveCookies.prefix(max(0, cookieBudget)))
+            }
+            totalCookies += archiveCookies.count
             let captured = CookieService.hasUsableSessionCookie(cookies)
+                && archiveCookies.contains {
+                    $0.name == CookieService.sessionCookieName
+                }
             if !captured {
                 missingLoginNames.append(account.displayName)
             }
@@ -41,9 +88,22 @@ enum CredentialService {
                 totalAvatarBytes += data.count
                 avatarImage = data.base64EncodedString()
                 let ext = (fileName as NSString).pathExtension.lowercased()
-                avatarExtension = "." + (ext.isEmpty ? "jpg" : ext)
+                // Importer only accepts these extensions; anything
+                // else would make the whole archive unimportable.
+                if ["png", "jpg", "jpeg", "bmp", "gif"].contains(ext) {
+                    avatarExtension = "." + ext
+                } else {
+                    avatarImage = nil
+                    totalAvatarBytes -= data.count
+                }
             }
 
+            let proxyURL = account.proxySettings?.exportURLString(
+                password: ProxyCredentialStore.password(for: account.id)
+            ) ?? ""
+            guard proxyURL.count <= 8192 else {
+                throw CredentialArchive.ArchiveError.tooLarge
+            }
             archiveAccounts.append(CredentialArchive.ArchiveAccount(
                 // Archive name cap is 16 chars: never the full
                 // email. Custom name as-is; auto accounts export
@@ -52,11 +112,11 @@ enum CredentialService {
                 avatar: String(account.avatarText.prefix(2)),
                 // Full proxy URL including credentials, recombined from
                 // the sanitized endpoint + Keychain password for export.
-                proxy: account.proxySettings?.exportURLString(
-                    password: ProxyCredentialStore.password(for: account.id)
-                ) ?? "",
+                proxy: proxyURL,
                 forceProxy: account.forceProxy,
-                tags: account.tags,
+                tags: Array(account.tags.prefix(100)).map {
+                    String($0.prefix(256))
+                },
                 avatarImage: avatarImage,
                 avatarExtension: avatarExtension,
                 cookiesCaptured: captured,
@@ -74,6 +134,9 @@ enum CredentialService {
         let data = try await Task.detached(priority: .userInitiated) {
             try CredentialArchive.encrypt(payload: payload, password: password)
         }.value
+        guard data.count <= CredentialArchive.maxFileLength else {
+            throw CredentialArchive.ArchiveError.tooLarge
+        }
 
         let dayFormatter = DateFormatter()
         dayFormatter.dateFormat = "yyyyMMdd"
@@ -167,9 +230,28 @@ enum CredentialService {
                 }
             }
 
-        if usable.contains(where: { $0.isSession }),
-           let pendingData = try? JSONEncoder().encode(usable) {
-            _ = KeychainHelper.save(pendingData, account: accountID.uuidString)
+        // Pending copy: session cookies only (persistent ones
+        // already survive in the data store; keeping a second
+        // Keychain copy of every cookie only widens exposure).
+        // A failed pending save/clear is a failed restore: the
+        // session would silently vanish on relaunch while the
+        // import reported success.
+        let sessionCookies = usable.filter(\.isSession)
+        if sessionCookies.isEmpty {
+            // No session cookie to replay: drop any stale pending
+            // copy from an earlier import instead of letting it
+            // resurrect a superseded login on first open.
+            guard KeychainHelper.delete(account: accountID.uuidString) else {
+                return false
+            }
+        } else if let pendingData = try? JSONEncoder().encode(sessionCookies) {
+            guard KeychainHelper.save(
+                pendingData, account: accountID.uuidString
+            ) else {
+                return false
+            }
+        } else {
+            return false
         }
         return verified
     }
@@ -206,11 +288,23 @@ enum CredentialService {
         guard let data = KeychainHelper.load(account: accountID.uuidString) else {
             return true
         }
-        guard let cookies = try? JSONDecoder().decode(
+        guard let decoded = try? JSONDecoder().decode(
             [CredentialArchive.ArchiveCookie].self, from: data
         ) else {
             return KeychainHelper.delete(account: accountID.uuidString)
         }
+        // Replay only what pending storage is for: unexpired
+        // session cookies on muse domains. Anything else found
+        // here (older build stored every cookie, tampered item)
+        // is dropped, not injected.
+        let now = Date()
+        let cookies = Array(decoded.filter { cookie in
+            cookie.isSession
+                && CookieService.isMuseCookieDomain(cookie.domain)
+                && (cookie.expiresUnixSeconds.map {
+                    Date(timeIntervalSince1970: $0) > now
+                } ?? true)
+        }.prefix(1000))
         let existing = await CookieService.allCookies(for: accountID)
         if !CookieService.hasUsableSessionCookie(existing) {
             for archiveCookie in cookies {
@@ -222,7 +316,11 @@ enum CredentialService {
         return KeychainHelper.delete(account: accountID.uuidString)
     }
 
-    static func clearPendingCookies(for accountID: UUID) {
+    /// Returns false when the pending copy could not be removed
+    /// (callers deleting an account must surface that instead of
+    /// leaving session cookies behind in the Keychain silently).
+    @discardableResult
+    static func clearPendingCookies(for accountID: UUID) -> Bool {
         KeychainHelper.delete(account: accountID.uuidString)
     }
 }

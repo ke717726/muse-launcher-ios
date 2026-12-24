@@ -27,7 +27,16 @@ struct ContentView: View {
     @State private var showingWorkflows = false
     @State private var feedNotice: FeedNotice?
     @Namespace private var accountBarNamespace
-    @State private var keyboardVisible = false
+    /// Single keyboard-state source, shared with WebViewStore's
+    /// deferral checks: frame-calibrated, reset on background, and
+    /// recalibrated on foreground inside KeyboardActivityCenter.
+    /// Keeping a separate willShow/willHide @State here let the two
+    /// disagree (bar hidden while work ran, or vice versa).
+    @ObservedObject private var keyboardCenter = KeyboardActivityCenter.shared
+    private var keyboardVisible: Bool { keyboardCenter.isVisible }
+    private var keyboardAnimationDuration: Double {
+        keyboardCenter.animationDuration
+    }
 
     /// Outcome of a shared-space feed, shown after the space sheet
     /// dismisses and the target account is in front.
@@ -50,9 +59,12 @@ struct ContentView: View {
         accountStore.selectedAccount
     }
 
+    /// Only the selected account's state is @Published in the
+    /// store, so background progress ticks no longer redraw
+    /// this whole view; syncWebViewStore/selectAccount keep
+    /// webViewStore.selectedAccountID on the visible account.
     private var selectedNavigationState: BrowserNavigationState {
-        guard let selectedAccount else { return BrowserNavigationState() }
-        return webViewStore.navigationState(for: selectedAccount.id)
+        webViewStore.selectedNavigationState
     }
 
     private var effectiveDark: Bool {
@@ -99,6 +111,12 @@ struct ContentView: View {
                     },
                     onSelectAccount: { id in
                         activatedAccountIDs.insert(id)
+                        // Sync the web-view store first so its
+                        // selection side effects (stop old probe/
+                        // auto-approve, publish nav state) target
+                        // the new account before anything creates
+                        // or loads its web view.
+                        webViewStore.selectedAccountID = id
                         accountStore.selectAccount(id: id)
                         ensureActivatedWebViews()
                     }
@@ -134,10 +152,12 @@ struct ContentView: View {
             .onChange(of: accountStore.selectedAccountID) { _, newID in
                 if let newID {
                     activatedAccountIDs.insert(newID)
-                    probeIdentity(accountID: newID)
                 }
                 syncWebViewStore()
                 ensureActivatedWebViews()
+                if let newID {
+                    probeIdentity(accountID: newID)
+                }
             }
             .onChange(of: accountStore.accounts.map(\.id)) { _, _ in
                 ensureActivatedWebViews()
@@ -152,6 +172,15 @@ struct ContentView: View {
                 syncWebViewStore()
             }
             .onChange(of: scenePhase) { _, phase in
+                // Keyboard state is owned by KeyboardActivityCenter:
+                // it resets on resign/background (willHide is not
+                // guaranteed there) and recalibrates here, so a
+                // keyboard still up on return keeps the account bar
+                // hidden even without a fresh willShow.
+                if phase == .active {
+                    KeyboardActivityCenter.shared
+                        .recalibrateAfterForeground()
+                }
                 // Workflow scheduling pauses in the background and
                 // resumes on return; nothing runs while frozen.
                 workflowStore.setForeground(phase == .active)
@@ -165,15 +194,26 @@ struct ContentView: View {
                 }
             }
             .onChange(of: accountStore.proxyRevision) { _, _ in
-                // Proxy endpoint/password changed: webView(for:) rebuilds
-                // any activated account whose proxy fingerprint differs.
+                // Proxy endpoint/password/forceProxy changed: tear
+                // down stale non-selected live pages immediately
+                // (they must not keep loading under the old
+                // configuration), then webView(for:) rebuilds the
+                // selected account if its fingerprint differs.
+                webViewStore.invalidateStaleProxyWebViews(
+                    accounts: accountStore.accounts
+                )
                 ensureActivatedWebViews()
             }
             .task(id: accountStore.taskBoardEnabled) {
-                // Foreground-only task-board polling.
+                // Foreground-only task-board polling. Single owner:
+                // TaskBoardView does not poll (it refreshes once on
+                // open), so accounts are probed once per cycle
+                // whether or not the sheet is up.
+                guard accountStore.taskBoardEnabled else { return }
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    if accountStore.taskBoardEnabled, scenePhase == .active {
+                    if accountStore.taskBoardEnabled, scenePhase == .active,
+                       !KeyboardActivityCenter.shared.isVisible {
                         await taskBoard.refresh(
                             accounts: accountStore.accounts,
                             activatedIDs: activatedAccountIDs,
@@ -318,8 +358,26 @@ struct ContentView: View {
                     set: { if !$0 { accountStore.recoveryNotice = nil } }
                 )
             ) {
-                Button(accountStore.t("ok"), role: .cancel) {
-                    accountStore.recoveryNotice = nil
+                if accountStore.backupRotationFrozen {
+                    // Explicit unfreeze exit: only the user's
+                    // confirmation that the current list is
+                    // complete resumes backup rotation. Keeping
+                    // it paused leaves the old backups untouched
+                    // and the notice returns next launch.
+                    Button(accountStore.t("backup_unfreeze_confirm")) {
+                        accountStore
+                            .acceptCurrentAccountsAndUnfreezeBackups()
+                    }
+                    Button(
+                        accountStore.t("backup_keep_frozen"),
+                        role: .cancel
+                    ) {
+                        accountStore.recoveryNotice = nil
+                    }
+                } else {
+                    Button(accountStore.t("ok"), role: .cancel) {
+                        accountStore.recoveryNotice = nil
+                    }
                 }
             } message: {
                 Text(accountStore.recoveryNotice ?? "")
@@ -412,21 +470,34 @@ struct ContentView: View {
                 externalBar
             }
             Divider()
+            // Keyboard safe area is not ignored: avoidance
+            // keeps the page composer above the keyboard; hiding
+            // the account bar reclaims its height instead.
             webViewArea
-                .ignoresSafeArea(.keyboard, edges: .bottom)
-            if !keyboardVisible {
-                accountBar
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            // The account bar stays resident in the view tree while
+            // the keyboard is up: conditionally removing it destroyed
+            // the ScrollView's offset and rebuilt the whole bar
+            // (dropped frames) on every keyboard show/hide. Collapse
+            // its height and fade it instead; fixedSize keeps the
+            // bar's intrinsic height so the shrinking frame clips it
+            // rather than squashing its contents.
+            accountBar
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(
+                    height: keyboardVisible ? 0 : Self.accountBarHeight,
+                    alignment: .top
+                )
+                .clipped()
+                .opacity(keyboardVisible ? 0 : 1)
+                .allowsHitTesting(!keyboardVisible)
+                .accessibilityHidden(keyboardVisible)
         }
-        .animation(.easeInOut(duration: 0.22), value: keyboardVisible)
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-            keyboardVisible = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            keyboardVisible = false
-        }
+        .animation(.easeInOut(duration: keyboardAnimationDuration), value: keyboardVisible)
     }
+
+    /// Account-bar height: 52pt items + 6pt inner vertical padding
+    /// + 6pt outer vertical padding (see `accountBar`).
+    private static let accountBarHeight: CGFloat = 76
 
     /// Top toolbar: back/forward/reload stay fixed on the left;
     /// every other action lives in a horizontally scrollable
@@ -572,7 +643,7 @@ struct ContentView: View {
         .font(.body)
         .padding(.horizontal, 10)
         .frame(height: 56)
-        .background(.ultraThinMaterial)
+        .background(LegacySurface.fill)
         .overlay(alignment: .bottom) {
             if selectedNavigationState.isLoading && selectedNavigationState.progress < 1 {
                 ProgressView(value: min(1, max(0, selectedNavigationState.progress.isFinite
@@ -683,7 +754,18 @@ struct ContentView: View {
         ZStack {
             ForEach(accountStore.accounts.filter { activatedAccountIDs.contains($0.id) }) { account in
                 if let webView = webViewStore.existingWebView(for: account.id) {
-                    BrowserWebView(webView: webView)
+                    BrowserWebView(webView: webView,
+                                   isActive: account.id == accountStore.selectedAccountID)
+                        // Identity follows the WKWebView instance:
+                        // a rebuild (blocked retry, proxy edit,
+                        // eviction) must remount the representable
+                        // so the replacement enters the view tree
+                        // instead of the detached old page staying
+                        // on screen. The container in
+                        // BrowserWebView also swaps subviews on
+                        // instance change, covering address reuse
+                        // after the old instance deallocates.
+                        .id(ObjectIdentifier(webView))
                         .opacity(account.id == accountStore.selectedAccountID ? 1 : 0)
                         .allowsHitTesting(account.id == accountStore.selectedAccountID)
                         .accessibilityHidden(account.id != accountStore.selectedAccountID)
@@ -695,15 +777,38 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay {
             if let account = selectedAccount,
+               let blockedReason = webViewStore.loadBlockedReasons[account.id] {
+                // First load was withheld fail-closed (unusable
+                // proxy / pending-cookie cleanup failure): say
+                // why instead of showing a silent blank page.
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle").font(.largeTitle)
+                    Text(accountStore.t(blockedReason.localizationKey))
+                        .font(.subheadline)
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 12) {
+                        Button(accountStore.t("retry")) {
+                            _ = webViewStore.rebuildWebView(for: account)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button(accountStore.t("edit_proxy")) {
+                            editingAccount = account
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(20)
+                .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
+            } else if let account = selectedAccount,
                webViewStore.terminatedAccountIDs.contains(account.id) {
                 VStack(spacing: 12) {
                     Image(systemName: "arrow.clockwise.circle").font(.largeTitle)
-                    Text("页面已回收，点按恢复").font(.subheadline)
-                    Button("重新加载") { webViewStore.recoverWebView(for: account) }
+                    Text(accountStore.t("page_recycled")).font(.subheadline)
+                    Button(accountStore.t("reload_now")) { webViewStore.recoverWebView(for: account) }
                         .buttonStyle(.borderedProminent)
                 }
                 .padding(20)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
             }
         }
     }
@@ -735,9 +840,34 @@ struct ContentView: View {
                 }
                 .onChange(of: accountStore.selectedAccountID) { _, newID in
                     guard let newID else { return }
-                    withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                    // No spring on scrollTo: a springy scroll
+                    // fighting the selection-pill morph (and, when
+                    // the keyboard is animating, the bar-height
+                    // animation) dropped frames on iOS 17. A short
+                    // ease lands the same place deterministically.
+                    withAnimation(.easeInOut(duration: 0.25)) {
                         proxy.scrollTo(
                             "account-\(newID.uuidString)", anchor: .center
+                        )
+                    }
+                }
+                .onChange(of: keyboardVisible) { _, keyboardUp in
+                    // The bar is resident now, so its scroll offset
+                    // survives the keyboard; still re-centre the
+                    // selected account when the bar reappears (the
+                    // selection may have changed while it was hidden).
+                    // Timed to the keyboard animation itself so the
+                    // scroll and the bar-height change are one
+                    // motion, not a spring chasing it.
+                    guard !keyboardUp,
+                          let selectedID = accountStore.selectedAccountID
+                    else { return }
+                    withAnimation(
+                        .easeInOut(duration: keyboardAnimationDuration)
+                    ) {
+                        proxy.scrollTo(
+                            "account-\(selectedID.uuidString)",
+                            anchor: .center
                         )
                     }
                 }
@@ -843,6 +973,9 @@ struct ContentView: View {
                         .fill(account.proxySettings != nil ? Color.blue : Color.gray.opacity(0.6))
                         .frame(width: 10, height: 10)
                         .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
+                        .accessibilityLabel(accountStore.t(
+                            account.proxySettings != nil ? "proxy_on" : "proxy_off"
+                        ))
                 }
                 if isSelected {
                     Text(account.displayName)
@@ -865,7 +998,12 @@ struct ContentView: View {
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(account.displayName)
+        // The button label overrides child labels, so fold the
+        // proxy-dot status into it for VoiceOver.
+        .accessibilityLabel(
+            "\(account.displayName), "
+                + accountStore.t(account.proxySettings != nil ? "proxy_on" : "proxy_off")
+        )
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             if sharedSpaceStore.isEnabled {
@@ -952,7 +1090,10 @@ struct ContentView: View {
     private func syncWebViewStore() {
         webViewStore.themeDark = effectiveDark
         webViewStore.autoApproveLevel = accountStore.autoApproveLevel
-        webViewStore.selectedAccountID = accountStore.selectedAccountID
+        // Visible account (selectedAccount falls back to the
+        // first account), so published navigation state and
+        // probe/auto-approve targeting match what is on screen.
+        webViewStore.selectedAccountID = accountStore.selectedAccount?.id
         webViewStore.taskBoardEnabled = accountStore.taskBoardEnabled
     }
 
@@ -961,7 +1102,7 @@ struct ContentView: View {
         case .waitingApproval: return .orange
         case .running: return .blue
         case .idle: return .green
-        case .unknown, .notActivated: return .secondary
+        case .unknown, .notActivated, .dormant: return .secondary
         }
     }
 
@@ -972,13 +1113,20 @@ struct ContentView: View {
         }
     }
 
-    /// Creates web views for activated accounts outside of body
+    /// Creates the selected account's web view outside of body
     /// evaluation. Creation publishes navigation state, which must not
     /// happen during a SwiftUI update pass.
     private func ensureActivatedWebViews() {
-        for account in accountStore.accounts where activatedAccountIDs.contains(account.id) {
-            _ = webViewStore.webView(for: account)
-        }
+        // Only the selected account is created/rebuilt here.
+        // Creating every activated account defeated the live
+        // web-view cap (evicted accounts were recreated, evicting
+        // another, on every call) and polluted LRU order via
+        // touch(). Non-selected accounts keep any existing web
+        // view unless a proxy change tore it down as stale (see
+        // invalidateStaleProxyWebViews); webView(for:) still
+        // checks the proxy fingerprint on selection as a backstop.
+        guard let selectedAccount else { return }
+        _ = webViewStore.webView(for: selectedAccount)
     }
 
     /// Identity detection trigger shared by page-finish, account
@@ -1016,9 +1164,12 @@ struct ContentView: View {
             store.avatarImageData(fileName: $0) != nil
         } ?? false
         guard let fetched = await webStore.probeAssistantAvatar(
-            accountID: accountID,
+            account: account,
             knownURLHash: account.autoAvatarURLHash,
-            hasCachedImage: hasCachedImage
+            hasCachedImage: hasCachedImage,
+            currentAccount: {
+                store.accounts.first(where: { $0.id == accountID })
+            }
         ) else {
             return
         }
@@ -1047,6 +1198,9 @@ struct ContentView: View {
 
     private func selectAccount(_ account: Account) {
         activatedAccountIDs.insert(account.id)
+        // Web-view store first (see workflow onSelectAccount),
+        // then the account store, then create/load.
+        webViewStore.selectedAccountID = account.id
         accountStore.selectAccount(id: account.id)
         ensureActivatedWebViews()
         accountStore.refreshLoginState(id: account.id)
@@ -1056,9 +1210,12 @@ struct ContentView: View {
         if accountStore.selectedAccountID == account.id,
            let replacement = accountStore.accounts.first(where: { $0.id != account.id }) {
             activatedAccountIDs.insert(replacement.id)
+            webViewStore.selectedAccountID = replacement.id
         }
         activatedAccountIDs.remove(account.id)
-        webViewStore.removeWebView(for: account.id)
+        // Full teardown, not just the live web view: resume/
+        // recent/identity/avatar traces go too.
+        webViewStore.forgetAccount(id: account.id)
         accountStore.deleteAccount(id: account.id)
         ensureActivatedWebViews()
     }
@@ -1080,8 +1237,8 @@ struct ContentView: View {
 
     private func returnToClaude() {
         guard let selectedAccount else { return }
-        webViewStore.existingWebView(for: selectedAccount.id)?
-            .load(URLRequest(url: WebViewStore.homeURL))
+        // Via the store so a load-blocked account stays blocked.
+        webViewStore.load(accountID: selectedAccount.id, url: WebViewStore.homeURL)
     }
 
     private func openInSafari() {
@@ -1125,31 +1282,33 @@ struct ContentView: View {
         let prompt = accountStore.t("space_handoff_prompt")
             + "\n"
             + entries.map(\.fileName).joined(separator: "\n")
-        guard let payload = sharedSpaceStore.prepareFeedPayload(
-            spaceID: spaceID,
-            entryIDs: entryIDs,
-            handoffPrompt: prompt
-        ) else {
-            feedNotice = FeedNotice(
-                title: accountStore.t("shared_spaces"),
-                message: accountStore.t("space_feed_unavailable")
-            )
-            return
-        }
-        selectAccount(target)
-        let isImage = entries.count == 1 && entries.first?.kind == .image
-        guard let data = payload.data else {
-            // Over the in-page limit: manual path with staged file.
-            UIPasteboard.general.string = prompt
-            feedNotice = FeedNotice(
-                title: accountStore.t("shared_spaces"),
-                message: accountStore.t("space_feed_too_large"),
-                stagedURL: payload.stagedURL,
-                stagedIsImage: isImage
-            )
-            return
-        }
+        // Payload build (file reads / ZIP) runs off the main thread;
+        // account switch and UI updates stay on the main actor.
         Task { @MainActor in
+            guard let payload = await sharedSpaceStore.prepareFeedPayloadAsync(
+                spaceID: spaceID,
+                entryIDs: entryIDs,
+                handoffPrompt: prompt
+            ) else {
+                feedNotice = FeedNotice(
+                    title: accountStore.t("shared_spaces"),
+                    message: accountStore.t("space_feed_unavailable")
+                )
+                return
+            }
+            selectAccount(target)
+            let isImage = entries.count == 1 && entries.first?.kind == .image
+            guard let data = payload.data else {
+                // Over the in-page limit: manual path with staged file.
+                UIPasteboard.general.string = prompt
+                feedNotice = FeedNotice(
+                    title: accountStore.t("shared_spaces"),
+                    message: accountStore.t("space_feed_too_large"),
+                    stagedURL: payload.stagedURL,
+                    stagedIsImage: isImage
+                )
+                return
+            }
             // Let the target account page settle after the switch.
             try? await Task.sleep(nanoseconds: 800_000_000)
             let verdict = await webViewStore.feedFile(

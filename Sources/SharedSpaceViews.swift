@@ -204,8 +204,15 @@ struct SharedSpaceListView: View {
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
-            guard let data = try? Data(contentsOf: url), !data.isEmpty else {
-                notice = store.t("space_import_invalid")
+            // Refuse oversized archives before loading them into
+            // memory at all (bounded read also covers files whose
+            // size cannot be determined up front); ZipArchive
+            // enforces the same cap (and the extracted-size caps)
+            // again during parsing.
+            guard let data = ZipArchive.readBounded(
+                url: url, limit: ZipArchive.maxInputSize
+            ), !data.isEmpty else {
+                notice = store.t("space_import_too_large")
                 return
             }
             // Parsing/inflating can be slow for big bundles; keep it
@@ -357,7 +364,11 @@ struct SharedSpaceCreateView: View {
     private func save() {
         let bound = store.accounts
             .filter { selectedIDs.contains($0.id) }
-            .map { SharedSpace.BoundAccount(id: $0.id, name: $0.displayName) }
+            // Snapshot the shareable name only: bound names are
+            // persisted in workspaces.json and shown after the
+            // account is deleted; the detected email/phone
+            // (displayName) must not be stored there.
+            .map { SharedSpace.BoundAccount(id: $0.id, name: $0.shareableName) }
         guard !bound.isEmpty else { return }
         if let pendingImport {
             isWorking = true
@@ -431,19 +442,31 @@ struct SharedSpaceDetailView: View {
         store.selectedAccount
     }
 
+    /// Lock state comes from the store's one `accessLevel` decision
+    /// (built on `canUse`), the same gate export enforces in the
+    /// data layer, so UI and store cannot disagree.
+    private var accessLevel: SharedSpaceStore.SharedSpaceAccess {
+        spaceStore.accessLevel(
+            spaceID: spaceID,
+            actingAccountID: actingAccount?.id,
+            liveAccountIDs: Set(store.accounts.map(\.id))
+        )
+    }
+
     private var actingIsBound: Bool {
-        guard let actingAccount else { return false }
-        return spaceStore.canUse(spaceID: spaceID, accountID: actingAccount.id)
+        accessLevel == .usable
     }
 
     /// Locked = bound accounts still exist but the selected one is not
     /// among them. Files stay hidden until a bound account is active.
     private var isLocked: Bool {
-        !liveBound.isEmpty && !actingIsBound
+        accessLevel == .locked
     }
 
     private var isOrphaned: Bool {
-        liveBound.isEmpty
+        // A missing space has no live bound account either; gating
+        // treats it as orphaned, as before.
+        accessLevel == .orphaned || accessLevel == .missing
     }
 
     var body: some View {
@@ -541,6 +564,9 @@ struct SharedSpaceDetailView: View {
             TextField(store.t("name"), text: $spaceNameText)
             Button(store.t("cancel"), role: .cancel) {}
             Button(store.t("save")) {
+                // Re-check at action time: the acting account may
+                // have changed while the alert was up.
+                guard !isLocked else { return }
                 _ = spaceStore.renameSpace(id: spaceID, name: spaceNameText)
             }
         }
@@ -567,6 +593,7 @@ struct SharedSpaceDetailView: View {
             titleVisibility: .visible
         ) {
             Button(store.t("delete"), role: .destructive) {
+                guard !isLocked else { return }
                 spaceStore.deleteSpace(id: spaceID)
                 dismiss()
             }
@@ -594,29 +621,36 @@ struct SharedSpaceDetailView: View {
                 }
             } else {
                 Menu {
+                    // Locked: no rename/export/delete until a bound
+                    // account is active (export is also refused in
+                    // the store). Orphaned keeps them as recovery.
                     Button {
                         showingRenameSpace = true
                         spaceNameText = space?.name ?? ""
                     } label: {
                         Label(store.t("space_rename"), systemImage: "pencil")
                     }
+                    .disabled(isLocked)
                     Button {
                         exportZip()
                     } label: {
                         Label(store.t("space_export_zip"), systemImage: "square.and.arrow.up")
                     }
+                    .disabled(isLocked)
                     if !spaceStore.entries(for: spaceID).isEmpty {
                         Button {
                             editMode = .active
                         } label: {
                             Label(store.t("space_select_files"), systemImage: "checkmark.circle")
                         }
+                        .disabled(isLocked)
                     }
                     Button(role: .destructive) {
                         showingDeleteSpace = true
                     } label: {
                         Label(store.t("space_delete"), systemImage: "trash")
                     }
+                    .disabled(isLocked)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -993,10 +1027,19 @@ struct SharedSpaceDetailView: View {
     }
 
     private func exportZip() {
+        guard !isLocked else { return }
+        // Snapshot the acting/live accounts at tap time; the store
+        // re-checks them against the binding before exporting.
+        let actingAccountID = actingAccount?.id
+        let liveAccountIDs = Set(store.accounts.map(\.id))
         isWorking = true
         Task { @MainActor in
             defer { isWorking = false }
-            if let url = spaceStore.exportSpaceZip(spaceID: spaceID) {
+            if let url = await spaceStore.exportSpaceZipAsync(
+                spaceID: spaceID,
+                actingAccountID: actingAccountID,
+                liveAccountIDs: liveAccountIDs
+            ) {
                 shareBox = ShareBox(url: url)
             } else {
                 notice = store.t("save_failed")
