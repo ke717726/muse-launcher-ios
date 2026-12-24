@@ -10,9 +10,12 @@ import WebKit
 /// iOS 17.1.2 drops marked text / stalls the keyboard when a WKWebView
 /// is asked to run heavy JavaScript or re-layout during an active input
 /// session, so anything expensive waits for the keyboard to go away.
-/// Single source of truth for keyboard visibility: ContentView
-/// observes this instead of keeping its own willShow/willHide state,
-/// so the account bar and the page-work deferral can never disagree.
+/// Single source of truth for keyboard visibility: the account-bar
+/// slot (KeyboardCollapsibleBar) observes this instead of keeping
+/// its own willShow/willHide state, so the account bar and the
+/// page-work deferral can never disagree. ContentView itself must
+/// not observe it — that re-rendered the whole view tree on every
+/// keyboard show/hide.
 ///
 /// Visibility is derived from the keyboard's actual end frame, not
 /// from the notification name alone: willShow/didShow re-check the
@@ -26,18 +29,6 @@ final class KeyboardActivityCenter: ObservableObject {
     static let shared = KeyboardActivityCenter()
 
     @Published private(set) var isVisible = false
-    /// Duration of the most recent keyboard animation, for syncing
-    /// layout changes (account-bar collapse) with the keyboard.
-    /// Deliberately NOT @Published: it is always written in the
-    /// same handler pass just before `isVisible` flips, so the
-    /// single isVisible publish already re-renders readers with
-    /// the fresh duration. Publishing it separately fired a
-    /// second objectWillChange (and a second ContentView render
-    /// pass) for every keyboard show/hide, and a duration-only
-    /// change (willChangeFrame, same visibility) needs no render
-    /// at all — nothing on screen depends on it until the next
-    /// visibility flip, which re-reads it.
-    private(set) var animationDuration: TimeInterval = 0.25
     private(set) var lastChangeAt = Date.distantPast
     /// Last keyboard end frame seen, kept for foreground recalibration.
     private var lastFrame: CGRect?
@@ -69,12 +60,17 @@ final class KeyboardActivityCenter: ObservableObject {
                 queue: .main
             ) { [weak self] note in
                 let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
-                let duration = note.userInfo?[
-                    UIResponder.keyboardAnimationDurationUserInfoKey
-                ] as? TimeInterval
-                Task { @MainActor [weak self] in
+                // queue: .main already delivers on the main thread,
+                // so handle synchronously instead of hopping through
+                // a Task: `isVisible` then flips in the same runloop
+                // turn as willShow/willHide, and the account bar's
+                // instant collapse lands in the same transaction as
+                // the system's keyboard safe-area animation instead
+                // of a frame or two behind it (bar lingering, then
+                // snapping away mid-animation).
+                MainActor.assumeIsolated {
                     self?.handleKeyboardNotification(
-                        name: name, frame: frame, duration: duration
+                        name: name, frame: frame
                     )
                 }
             }
@@ -92,7 +88,7 @@ final class KeyboardActivityCenter: ObservableObject {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.resetForBackground()
                 }
             }
@@ -103,7 +99,7 @@ final class KeyboardActivityCenter: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.recalibrateAfterForeground()
             }
         }
@@ -112,13 +108,8 @@ final class KeyboardActivityCenter: ObservableObject {
 
     private func handleKeyboardNotification(
         name: Notification.Name,
-        frame: CGRect?,
-        duration: TimeInterval?
+        frame: CGRect?
     ) {
-        if let duration, duration > 0,
-           abs(duration - animationDuration) > 0.001 {
-            animationDuration = duration
-        }
         switch name {
         case UIResponder.keyboardWillHideNotification,
              UIResponder.keyboardDidHideNotification:
@@ -141,14 +132,38 @@ final class KeyboardActivityCenter: ObservableObject {
         }
     }
 
-    /// A frame counts as visible only if it overlaps the screen by
-    /// more than an accessory bar's height. A hidden keyboard's end
-    /// frame is parked below the screen (zero overlap).
+    /// A frame counts as visible only if it overlaps the app's
+    /// window by more than an accessory bar's height. A hidden
+    /// keyboard's end frame is parked below the window (zero
+    /// overlap). Measured against the foreground window/scene,
+    /// not UIScreen.main: the keyboard frame is in screen
+    /// coordinates, and on a window that does not fill the screen
+    /// (or after a scene resize) the screen bounds would count a
+    /// keyboard parked outside this window as visible.
     private static func isOnScreen(frame: CGRect) -> Bool {
-        let screen = UIScreen.main.bounds
-        let overlap = min(frame.maxY, screen.maxY)
-            - max(frame.minY, screen.minY)
-        return overlap > 80
+        var referenceRects: [CGRect] = []
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene,
+                  scene.activationState == .foregroundActive
+                    || scene.activationState == .foregroundInactive
+            else { continue }
+            referenceRects.append(contentsOf: windowScene.windows.map(\.frame))
+            if referenceRects.isEmpty {
+                referenceRects.append(windowScene.screen.bounds)
+            }
+        }
+        // No foreground scene yet (early launch): fall back to any
+        // connected scene's screen rather than guessing visible.
+        if referenceRects.isEmpty {
+            referenceRects = UIApplication.shared.connectedScenes
+                .compactMap { ($0 as? UIWindowScene)?.screen.bounds }
+        }
+        return referenceRects.contains { rect in
+            let intersection = rect.intersection(frame)
+            return !intersection.isNull
+                && intersection.height > 80
+                && intersection.width > 0
+        }
     }
 
     private func setVisible(_ visible: Bool) {
@@ -261,6 +276,54 @@ final class KeyboardActivityCenter: ObservableObject {
             frameBeforeBackgroundReset = nil
             setVisible(false)
         }
+    }
+}
+
+/// Layout slot that hides its content while the software keyboard
+/// is up, reclaiming the content's height for the page.
+///
+/// This is the ONLY view that observes KeyboardActivityCenter, so
+/// a keyboard show/hide invalidates this slot alone instead of
+/// ContentView's whole tree (toolbar, web views, account buttons,
+/// sheet/dialog wrappers). The content value is built once by the
+/// parent and reused across flips, so the bar's own body is not
+/// re-evaluated either; only the slot's frame/opacity change.
+///
+/// The height change is deliberately NOT animated. Animating it
+/// over the keyboard's duration re-laid-out the parent stack and
+/// resized the WKWebView on every frame (page relayout/repaint
+/// plus glass-capsule clip/shadow re-compositing), stacked on top
+/// of the safe-area resize the system already animates — the
+/// visible keyboard-open frame drops. Instant collapse costs one
+/// layout pass; the composer then rides the system's keyboard
+/// animation alone. Content stays resident (fixedSize + clipped,
+/// never removed) so its scroll offset survives, and opacity 0
+/// keeps the renderer from compositing the hidden bar during the
+/// keyboard animation.
+struct KeyboardCollapsibleBar<Content: View>: View {
+    var height: CGFloat
+    @ViewBuilder var content: Content
+
+    @ObservedObject private var keyboardCenter =
+        KeyboardActivityCenter.shared
+
+    init(height: CGFloat, @ViewBuilder content: () -> Content) {
+        self.height = height
+        self.content = content()
+    }
+
+    var body: some View {
+        let keyboardVisible = keyboardCenter.isVisible
+        content
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(
+                height: keyboardVisible ? 0 : height,
+                alignment: .top
+            )
+            .clipped()
+            .opacity(keyboardVisible ? 0 : 1)
+            .allowsHitTesting(!keyboardVisible)
+            .accessibilityHidden(keyboardVisible)
     }
 }
 

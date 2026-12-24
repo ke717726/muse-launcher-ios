@@ -1,6 +1,22 @@
 import SwiftUI
 import UIKit
 
+/// Owns the auxiliary stores without publishing anything itself.
+/// ContentView used to @StateObject all three directly, so every
+/// task-board poll, shared-space import tick and workflow
+/// transition redrew the entire root view (toolbar, web-view
+/// representables, account bar, sheet wrappers). Now only the
+/// small subviews that display their state observe them
+/// (badges, workflow banner, save-error alert, the sheets);
+/// ContentView reads them imperatively in handlers, which does
+/// not subscribe.
+@MainActor
+final class ContentAuxStores: ObservableObject {
+    let taskBoard = TaskBoardStore()
+    let sharedSpaceStore = SharedSpaceStore()
+    let workflowStore = WorkflowStore()
+}
+
 struct ContentView: View {
     @ObservedObject var accountStore: AccountStore
     @ObservedObject var webViewStore: WebViewStore
@@ -9,9 +25,12 @@ struct ContentView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
 
-    @StateObject private var taskBoard = TaskBoardStore()
-    @StateObject private var sharedSpaceStore = SharedSpaceStore()
-    @StateObject private var workflowStore = WorkflowStore()
+    @StateObject private var auxStores = ContentAuxStores()
+    private var taskBoard: TaskBoardStore { auxStores.taskBoard }
+    private var sharedSpaceStore: SharedSpaceStore {
+        auxStores.sharedSpaceStore
+    }
+    private var workflowStore: WorkflowStore { auxStores.workflowStore }
 
     @State private var activatedAccountIDs: Set<UUID> = []
     @State private var showingAccountList = false
@@ -27,16 +46,18 @@ struct ContentView: View {
     @State private var showingWorkflows = false
     @State private var feedNotice: FeedNotice?
     @Namespace private var accountBarNamespace
-    /// Single keyboard-state source, shared with WebViewStore's
-    /// deferral checks: frame-calibrated, reset on background, and
-    /// recalibrated on foreground inside KeyboardActivityCenter.
-    /// Keeping a separate willShow/willHide @State here let the two
-    /// disagree (bar hidden while work ran, or vice versa).
-    @ObservedObject private var keyboardCenter = KeyboardActivityCenter.shared
-    private var keyboardVisible: Bool { keyboardCenter.isVisible }
-    private var keyboardAnimationDuration: Double {
-        keyboardCenter.animationDuration
-    }
+    /// Keyboard state is deliberately NOT observed here.
+    /// KeyboardActivityCenter is the single source (shared with
+    /// WebViewStore's deferral checks), but observing it in
+    /// ContentView re-ran this whole body on every keyboard
+    /// show/hide — toolbar, every activated BrowserWebView's
+    /// updateUIView, all account buttons/avatars, and the
+    /// type-erased sheet/dialog wrappers — landing a main-thread
+    /// hitch exactly as the keyboard animation started. Only
+    /// KeyboardCollapsibleBar (the account-bar slot) observes it,
+    /// so a keyboard flip re-renders that slot alone. Imperative
+    /// reads of `KeyboardActivityCenter.shared.isVisible` in
+    /// event handlers below are fine; they don't subscribe.
 
     /// Outcome of a shared-space feed, shown after the space sheet
     /// dismisses and the target account is in front.
@@ -93,9 +114,8 @@ struct ContentView: View {
         .preferredColorScheme(preferredScheme)
     }
 
-    private func withLifecycle<V: View>(_ view: V) -> AnyView {
-        AnyView(
-            view
+    private func withLifecycle<V: View>(_ view: V) -> some View {
+        view
             .onAppear {
                 if let selected = accountStore.selectedAccount {
                     activatedAccountIDs.insert(selected.id)
@@ -126,16 +146,18 @@ struct ContentView: View {
                 let webStore = webViewStore
                 webViewStore.onPageFinished = { [weak store, weak webStore] accountID in
                     store?.refreshLoginState(id: accountID)
-                    // Detect the registered email/phone for display.
-                    // Rate limiting lives in WebViewStore.
+                    // Detect the registered email/phone for display,
+                    // then the assistant avatar -- serially, in one
+                    // task. They used to run as two parallel tasks
+                    // evaluating heavy DOM scans in the same page at
+                    // the same time, competing with each other (and
+                    // the keyboard) on page finish. Rate limiting
+                    // lives in WebViewStore.
                     Task { @MainActor in
                         guard let store, let webStore else { return }
                         await Self.probeAndApplyIdentity(
                             accountID: accountID, store: store, webStore: webStore
                         )
-                    }
-                    Task { @MainActor in
-                        guard let store, let webStore else { return }
                         await Self.probeAndApplyAvatar(
                             accountID: accountID, store: store, webStore: webStore
                         )
@@ -171,6 +193,9 @@ struct ContentView: View {
             .onChange(of: accountStore.taskBoardEnabled) { _, _ in
                 syncWebViewStore()
             }
+            .onChange(of: accountStore.languageMode) { _, _ in
+                syncWebViewStore()
+            }
             .onChange(of: scenePhase) { _, phase in
                 // Keyboard state is owned by KeyboardActivityCenter:
                 // it resets on resign/background (willHide is not
@@ -184,6 +209,9 @@ struct ContentView: View {
                 // Workflow scheduling pauses in the background and
                 // resumes on return; nothing runs while frozen.
                 workflowStore.setForeground(phase == .active)
+                if phase != .active {
+                    webViewStore.pauseAllMedia()
+                }
                 if phase == .active, let selectedID = accountStore.selectedAccountID {
                     // Let the page recover first; probing immediately
                     // competes with WebContent restart after backgrounding.
@@ -222,12 +250,10 @@ struct ContentView: View {
                     }
                 }
             }
-        )
     }
 
-    private func withSheets<V: View>(_ view: V) -> AnyView {
-        AnyView(
-            view
+    private func withSheets<V: View>(_ view: V) -> some View {
+        view
             .sheet(isPresented: $showingAccountList) {
                 AccountListView(
                     store: accountStore,
@@ -325,12 +351,10 @@ struct ContentView: View {
             .sheet(item: $editingAccount) { account in
                 AccountEditView(store: accountStore, webViewStore: webViewStore, account: account)
             }
-        )
     }
 
-    private func withDialogs<V: View>(_ view: V) -> AnyView {
-        AnyView(
-            view
+    private func withDialogs<V: View>(_ view: V) -> some View {
+        view
             .confirmationDialog(
                 accountStore.t("delete_account_title"),
                 isPresented: Binding(
@@ -423,20 +447,9 @@ struct ContentView: View {
             } message: {
                 Text(accountStore.saveError ?? "")
             }
-            .alert(
-                accountStore.t("workflows"),
-                isPresented: Binding(
-                    get: { workflowStore.saveError != nil },
-                    set: { if !$0 { workflowStore.saveError = nil } }
-                )
-            ) {
-                Button(accountStore.t("ok"), role: .cancel) {
-                    workflowStore.saveError = nil
-                }
-            } message: {
-                Text(accountStore.t(workflowStore.saveError ?? "save_failed"))
-            }
-        )
+            .modifier(WorkflowSaveErrorAlert(
+                workflowStore: workflowStore, accountStore: accountStore
+            ))
     }
 
     private var groupBinding: Binding<WorkGroup?> {
@@ -463,9 +476,11 @@ struct ContentView: View {
     private var mainView: some View {
         VStack(spacing: 0) {
             toolbar
-            if let activeRun = workflowStore.activeRun, activeRun.status.isActive {
-                workflowBanner(activeRun)
-            }
+            WorkflowBannerView(
+                workflowStore: workflowStore,
+                accountStore: accountStore,
+                onOpen: { showingWorkflows = true }
+            )
             if selectedNavigationState.isExternalPage {
                 externalBar
             }
@@ -476,23 +491,24 @@ struct ContentView: View {
             webViewArea
             // The account bar stays resident in the view tree while
             // the keyboard is up: conditionally removing it destroyed
-            // the ScrollView's offset and rebuilt the whole bar
-            // (dropped frames) on every keyboard show/hide. Collapse
-            // its height and fade it instead; fixedSize keeps the
-            // bar's intrinsic height so the shrinking frame clips it
-            // rather than squashing its contents.
-            accountBar
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(
-                    height: keyboardVisible ? 0 : Self.accountBarHeight,
-                    alignment: .top
-                )
-                .clipped()
-                .opacity(keyboardVisible ? 0 : 1)
-                .allowsHitTesting(!keyboardVisible)
-                .accessibilityHidden(keyboardVisible)
+            // the ScrollView's offset and rebuilt the whole bar on
+            // every keyboard show/hide. KeyboardCollapsibleBar
+            // collapses its slot height instead — instantly, with
+            // no animation anywhere in this VStack. The old
+            // `.animation(easeInOut, value: keyboardVisible)` on the
+            // whole stack interpolated the bar height 76→0 over the
+            // keyboard's duration, so every frame re-laid-out the
+            // stack, resized the WKWebView (page relayout/repaint
+            // per frame, on top of the safe-area resize the system
+            // already animates), and re-clipped/re-composited the
+            // glass capsule and its shadow. One instant height
+            // change leaves the system's keyboard safe-area
+            // animation as the only per-frame layout work, which
+            // is what keeps the composer tracking the keyboard.
+            KeyboardCollapsibleBar(height: Self.accountBarHeight) {
+                accountBar
+            }
         }
-        .animation(.easeInOut(duration: keyboardAnimationDuration), value: keyboardVisible)
     }
 
     /// Account-bar height: 52pt items + 6pt inner vertical padding
@@ -550,12 +566,7 @@ struct ContentView: View {
                         } label: {
                             toolbarIcon("list.bullet.rectangle")
                                 .overlay(alignment: .topTrailing) {
-                                    if let badge = taskBoard.badgeStatus {
-                                        Circle()
-                                            .fill(badgeColor(badge))
-                                            .frame(width: 8, height: 8)
-                                            .offset(x: 6, y: -6)
-                                    }
+                                    TaskBoardBadgeView(taskBoard: taskBoard)
                                 }
                         }
                         .glassIconButton()
@@ -567,18 +578,7 @@ struct ContentView: View {
                     } label: {
                         toolbarIcon("arrow.triangle.branch")
                             .overlay(alignment: .topTrailing) {
-                                if workflowStore.activeRun?.status == .needsAttention
-                                    || workflowStore.activeRun?.status == .planReview {
-                                    Circle()
-                                        .fill(Color.orange)
-                                        .frame(width: 8, height: 8)
-                                        .offset(x: 6, y: -6)
-                                } else if workflowStore.isEngineRunning {
-                                    Circle()
-                                        .fill(Color.blue)
-                                        .frame(width: 8, height: 8)
-                                        .offset(x: 6, y: -6)
-                                }
+                                WorkflowBadgeView(workflowStore: workflowStore)
                             }
                     }
                     .glassIconButton()
@@ -627,17 +627,27 @@ struct ContentView: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 6)
             }
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.05),
-                        .init(color: .black, location: 0.95),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
+            // Edge fade as an overlay gradient to the toolbar's
+            // solid background colour instead of a .mask: a mask
+            // forces an offscreen render pass over the scrolling
+            // strip every frame on iOS 17; two static gradient
+            // quads composite for free and look identical over
+            // LegacySurface.fill.
+            .overlay {
+                HStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [LegacySurface.fill, .clear],
+                        startPoint: .leading, endPoint: .trailing
+                    )
+                    .frame(width: 18)
+                    Spacer()
+                    LinearGradient(
+                        colors: [.clear, LegacySurface.fill],
+                        startPoint: .leading, endPoint: .trailing
+                    )
+                    .frame(width: 18)
+                }
+                .allowsHitTesting(false)
             }
         }
         .font(.body)
@@ -645,11 +655,7 @@ struct ContentView: View {
         .frame(height: 56)
         .background(LegacySurface.fill)
         .overlay(alignment: .bottom) {
-            if selectedNavigationState.isLoading && selectedNavigationState.progress < 1 {
-                ProgressView(value: min(1, max(0, selectedNavigationState.progress.isFinite
-                    ? selectedNavigationState.progress : 0)))
-                    .progressViewStyle(.linear)
-            }
+            NavigationProgressBar(model: webViewStore.progressModel)
         }
     }
 
@@ -658,59 +664,6 @@ struct ContentView: View {
     private func toolbarIcon(_ systemName: String) -> some View {
         Image(systemName: systemName)
             .frame(width: 20, height: 20)
-    }
-
-    /// Running-workflow banner: current step + account, pause/resume
-    /// and cancel without leaving the page. Tapping opens the detail.
-    private func workflowBanner(_ run: WorkflowRun) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.triangle.branch")
-                .foregroundColor(.accentColor)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(run.title)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                Text(run.currentStepText.isEmpty
-                    ? accountStore.t(run.status.localizationKey)
-                    : run.currentStepText)
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .onTapGesture { showingWorkflows = true }
-            Text(run.progressText)
-                .font(.caption.monospacedDigit())
-                .foregroundColor(.secondary)
-            if run.status == .running || run.status == .planning {
-                Button {
-                    workflowStore.pauseRun(id: run.id)
-                } label: {
-                    Image(systemName: "pause.fill")
-                }
-                .accessibilityLabel(accountStore.t("workflow_pause"))
-            } else if run.status == .paused || run.status == .planReview {
-                Button {
-                    showingWorkflows = true
-                } label: {
-                    Image(systemName: "play.fill")
-                }
-                .accessibilityLabel(accountStore.t("workflow_resume"))
-            }
-            Button(role: .destructive) {
-                workflowStore.cancelRun(id: run.id)
-            } label: {
-                Image(systemName: "stop.fill")
-            }
-            .accessibilityLabel(accountStore.t("workflow_cancel_run"))
-        }
-        .font(.subheadline)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .glassCapsule(tint: Color.accentColor.opacity(0.55))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
     }
 
     private var externalBar: some View {
@@ -823,7 +776,13 @@ struct ContentView: View {
         GlassContainer(spacing: 12) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    // Lazy: only on-screen capsules are built, so a
+                    // long account list no longer constructs every
+                    // avatar/glass button up front. IDs are unchanged,
+                    // so scrollTo(selected) and the resident bar's
+                    // preserved offset (KeyboardCollapsibleBar never
+                    // removes this content) behave as before.
+                    LazyHStack(spacing: 6) {
                         ForEach(accountStore.workGroups) { group in
                             groupButton(for: group)
                                 .id("group-\(group.id.uuidString)")
@@ -841,34 +800,31 @@ struct ContentView: View {
                 .onChange(of: accountStore.selectedAccountID) { _, newID in
                     guard let newID else { return }
                     // No spring on scrollTo: a springy scroll
-                    // fighting the selection-pill morph (and, when
-                    // the keyboard is animating, the bar-height
-                    // animation) dropped frames on iOS 17. A short
-                    // ease lands the same place deterministically.
-                    withAnimation(.easeInOut(duration: 0.25)) {
+                    // fighting the selection-pill morph dropped
+                    // frames on iOS 17. A short ease lands the
+                    // same place deterministically.
+                    //
+                    // While the keyboard is up the bar is collapsed
+                    // and invisible, so re-centre instantly instead:
+                    // an animated scrollTo there burned frames
+                    // nobody could see, and the old extra scrollTo
+                    // on keyboard-hide then animated the bar's
+                    // content offset in lockstep with the keyboard
+                    // dismissal — a second animation competing with
+                    // it. Instant re-centring here makes that
+                    // hide-time scroll unnecessary: the resident
+                    // bar's offset already points at the selected
+                    // account when it reappears.
+                    if KeyboardActivityCenter.shared.isVisible {
                         proxy.scrollTo(
                             "account-\(newID.uuidString)", anchor: .center
                         )
-                    }
-                }
-                .onChange(of: keyboardVisible) { _, keyboardUp in
-                    // The bar is resident now, so its scroll offset
-                    // survives the keyboard; still re-centre the
-                    // selected account when the bar reappears (the
-                    // selection may have changed while it was hidden).
-                    // Timed to the keyboard animation itself so the
-                    // scroll and the bar-height change are one
-                    // motion, not a spring chasing it.
-                    guard !keyboardUp,
-                          let selectedID = accountStore.selectedAccountID
-                    else { return }
-                    withAnimation(
-                        .easeInOut(duration: keyboardAnimationDuration)
-                    ) {
-                        proxy.scrollTo(
-                            "account-\(selectedID.uuidString)",
-                            anchor: .center
-                        )
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(
+                                "account-\(newID.uuidString)", anchor: .center
+                            )
+                        }
                     }
                 }
             }
@@ -877,8 +833,12 @@ struct ContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+        // Ease, not spring: the matched-geometry pill morph plus
+        // the scrollTo ease already move together; a spring added
+        // overshoot frames re-laying-out the glass capsule on
+        // iOS 17 for no visual gain.
         .animation(
-            .spring(response: 0.38, dampingFraction: 0.82),
+            .easeInOut(duration: 0.25),
             value: accountStore.selectedAccountID
         )
     }
@@ -1095,15 +1055,7 @@ struct ContentView: View {
         // probe/auto-approve targeting match what is on screen.
         webViewStore.selectedAccountID = accountStore.selectedAccount?.id
         webViewStore.taskBoardEnabled = accountStore.taskBoardEnabled
-    }
-
-    private func badgeColor(_ status: AccountTaskStatus) -> Color {
-        switch status {
-        case .waitingApproval: return .orange
-        case .running: return .blue
-        case .idle: return .green
-        case .unknown, .notActivated, .dormant: return .secondary
-        }
+        webViewStore.languageMode = accountStore.languageMode
     }
 
     private func openThread(account: Account, url: URL?) {
@@ -1136,12 +1088,12 @@ struct ContentView: View {
     private func probeIdentity(accountID: UUID) {
         let store = accountStore
         let webStore = webViewStore
+        // Serial, not parallel: identity and avatar probes both
+        // run heavy DOM scans in the same page (see onPageFinished).
         Task { @MainActor in
             await Self.probeAndApplyIdentity(
                 accountID: accountID, store: store, webStore: webStore
             )
-        }
-        Task { @MainActor in
             await Self.probeAndApplyAvatar(
                 accountID: accountID, store: store, webStore: webStore
             )
@@ -1161,7 +1113,7 @@ struct ContentView: View {
             return
         }
         let hasCachedImage = account.avatarImageFileName.map {
-            store.avatarImageData(fileName: $0) != nil
+            store.avatarImageFileExists(fileName: $0)
         } ?? false
         guard let fetched = await webStore.probeAssistantAvatar(
             account: account,
@@ -1341,6 +1293,150 @@ struct ContentView: View {
         Task {
             let info = await UpdateChecker.check()
             accountStore.noteUpdateCheck(info: info)
+        }
+    }
+}
+
+// MARK: - Isolated status subviews
+//
+// Each observes exactly one auxiliary store, so its publishes
+// redraw only itself -- not ContentView's whole tree (see
+// ContentAuxStores).
+
+/// Thin load-progress bar; the only observer of progress ticks.
+private struct NavigationProgressBar: View {
+    @ObservedObject var model: NavigationProgressModel
+
+    var body: some View {
+        if let value = model.value {
+            ProgressView(value: value)
+                .progressViewStyle(.linear)
+        }
+    }
+}
+
+private struct TaskBoardBadgeView: View {
+    @ObservedObject var taskBoard: TaskBoardStore
+
+    var body: some View {
+        if let badge = taskBoard.badgeStatus {
+            Circle()
+                .fill(color(for: badge))
+                .frame(width: 8, height: 8)
+                .offset(x: 6, y: -6)
+        }
+    }
+
+    private func color(for status: AccountTaskStatus) -> Color {
+        switch status {
+        case .waitingApproval: return .orange
+        case .running: return .blue
+        case .idle: return .green
+        case .unknown, .notActivated, .dormant: return .secondary
+        }
+    }
+}
+
+private struct WorkflowBadgeView: View {
+    @ObservedObject var workflowStore: WorkflowStore
+
+    var body: some View {
+        if workflowStore.activeRun?.status == .needsAttention
+            || workflowStore.activeRun?.status == .planReview {
+            Circle()
+                .fill(Color.orange)
+                .frame(width: 8, height: 8)
+                .offset(x: 6, y: -6)
+        } else if workflowStore.isEngineRunning {
+            Circle()
+                .fill(Color.blue)
+                .frame(width: 8, height: 8)
+                .offset(x: 6, y: -6)
+        }
+    }
+}
+
+/// Running-workflow banner: current step + account, pause/resume
+/// and cancel without leaving the page. Tapping opens the detail.
+/// Renders nothing when no run is active.
+private struct WorkflowBannerView: View {
+    @ObservedObject var workflowStore: WorkflowStore
+    /// Read imperatively for localization only; language changes
+    /// redraw ContentView, which rebuilds this view's value.
+    let accountStore: AccountStore
+    var onOpen: () -> Void
+
+    var body: some View {
+        if let run = workflowStore.activeRun, run.status.isActive {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.branch")
+                    .foregroundColor(.accentColor)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(run.title)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Text(run.currentStepText.isEmpty
+                        ? accountStore.t(run.status.localizationKey)
+                        : run.currentStepText)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { onOpen() }
+                Text(run.progressText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.secondary)
+                if run.status == .running || run.status == .planning {
+                    Button {
+                        workflowStore.pauseRun(id: run.id)
+                    } label: {
+                        Image(systemName: "pause.fill")
+                    }
+                    .accessibilityLabel(accountStore.t("workflow_pause"))
+                } else if run.status == .paused || run.status == .planReview {
+                    Button {
+                        onOpen()
+                    } label: {
+                        Image(systemName: "play.fill")
+                    }
+                    .accessibilityLabel(accountStore.t("workflow_resume"))
+                }
+                Button(role: .destructive) {
+                    workflowStore.cancelRun(id: run.id)
+                } label: {
+                    Image(systemName: "stop.fill")
+                }
+                .accessibilityLabel(accountStore.t("workflow_cancel_run"))
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .glassCapsule(tint: Color.accentColor.opacity(0.55))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+    }
+}
+
+private struct WorkflowSaveErrorAlert: ViewModifier {
+    @ObservedObject var workflowStore: WorkflowStore
+    let accountStore: AccountStore
+
+    func body(content: Content) -> some View {
+        content.alert(
+            accountStore.t("workflows"),
+            isPresented: Binding(
+                get: { workflowStore.saveError != nil },
+                set: { if !$0 { workflowStore.saveError = nil } }
+            )
+        ) {
+            Button(accountStore.t("ok"), role: .cancel) {
+                workflowStore.saveError = nil
+            }
+        } message: {
+            Text(accountStore.t(workflowStore.saveError ?? "save_failed"))
         }
     }
 }

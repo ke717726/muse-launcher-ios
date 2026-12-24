@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-struct WorkGroupAvatarView: View {
+struct WorkGroupAvatarView: View, Equatable {
     let group: WorkGroup
     var size: CGFloat = 44
     var circular: Bool = false
@@ -84,8 +84,16 @@ struct WorkGroupEditView: View {
                     .padding(.vertical, 4)
                 }
                 Section {
+                    // Owner lookup table built once per pass;
+                    // memberRow used to scan all groups per row.
+                    let ownerByAccountID = Dictionary(
+                        store.workGroups.flatMap { group in
+                            group.memberIDs.map { ($0, group) }
+                        },
+                        uniquingKeysWith: { first, _ in first }
+                    )
                     ForEach(store.accounts) { account in
-                        memberRow(account)
+                        memberRow(account, owner: ownerByAccountID[account.id])
                     }
                     Text(isNew ? store.t("group_members_hint_new")
                                : store.t("group_members_hint_edit"))
@@ -133,8 +141,7 @@ struct WorkGroupEditView: View {
         }
     }
 
-    private func memberRow(_ account: Account) -> some View {
-        let owner = store.group(forAccountID: account.id)
+    private func memberRow(_ account: Account, owner: WorkGroup?) -> some View {
         let belongsElsewhere = owner != nil && owner?.id != draft.id
         let isMember = draft.memberIDs.contains(account.id)
         return Button {
@@ -183,7 +190,9 @@ struct WorkGroupEditView: View {
 /// with recovery actions instead of silently disappearing.
 struct WorkGroupDetailView: View {
     @ObservedObject var store: AccountStore
-    @ObservedObject var webViewStore: WebViewStore
+    /// Plain reference (scan actions only): observing it
+    /// re-rendered this list on every navigation-state publish.
+    var webViewStore: WebViewStore
     let groupID: UUID
     var activatedIDs: Set<UUID>
     var onActivateMembers: ([Account]) -> Void
@@ -205,23 +214,44 @@ struct WorkGroupDetailView: View {
         return store.members(of: group)
     }
 
-    private var validThreads: [MergedThreadRecord] {
-        store.threads(for: groupID).filter {
-            store.effectiveInvalidReason(for: $0) == nil
-        }
-    }
-
-    private var invalidThreads: [MergedThreadRecord] {
-        store.threads(for: groupID).filter {
-            store.effectiveInvalidReason(for: $0) != nil
-        }
+    private struct InvalidThread: Identifiable {
+        var record: MergedThreadRecord
+        var reason: ThreadInvalidReason
+        var id: String { record.id }
     }
 
     var body: some View {
-        NavigationStack {
+        // One snapshot per pass: group/members/thread partition
+        // were computed properties re-run by body, toolbar,
+        // sheets and content -- threads(for:) filter+sort and
+        // effectiveInvalidReason (account/group scans) ran
+        // several times per record per pass, and scanning
+        // publishes a commit per member while this is open.
+        let currentGroup = group
+        let currentMembers = currentGroup.map { store.members(of: $0) } ?? []
+        var valid: [MergedThreadRecord] = []
+        var invalid: [InvalidThread] = []
+        for record in store.threads(for: groupID) {
+            if let reason = store.effectiveInvalidReason(for: record) {
+                invalid.append(InvalidThread(record: record, reason: reason))
+            } else {
+                valid.append(record)
+            }
+        }
+        let namesByID = Dictionary(
+            store.accounts.map { ($0.id, $0.displayName) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return NavigationStack {
             Group {
-                if let group {
-                    content(group: group)
+                if let currentGroup {
+                    content(
+                        group: currentGroup,
+                        members: currentMembers,
+                        valid: valid,
+                        invalid: invalid,
+                        namesByID: namesByID
+                    )
                 } else {
                     VStack(spacing: 12) {
                         Image(systemName: "person.2.slash")
@@ -233,7 +263,7 @@ struct WorkGroupDetailView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .navigationTitle(group?.name ?? store.t("work_groups"))
+            .navigationTitle(currentGroup?.name ?? store.t("work_groups"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -247,7 +277,7 @@ struct WorkGroupDetailView: View {
                             Image(systemName: "arrowshape.turn.up.right")
                         }
                         .accessibilityLabel(store.t("manual_continue"))
-                        .disabled(members.count < 2)
+                        .disabled(currentMembers.count < 2)
                         Button {
                             showingEdit = true
                         } label: {
@@ -258,17 +288,17 @@ struct WorkGroupDetailView: View {
                 }
             }
             .sheet(isPresented: $showingEdit) {
-                if let group {
-                    WorkGroupEditView(store: store, group: group)
+                if let currentGroup {
+                    WorkGroupEditView(store: store, group: currentGroup)
                 }
             }
             .sheet(isPresented: $showingManualContinue) {
-                if let source = manualSource {
+                if let source = manualSource(members: currentMembers) {
                     ManualContinuationView(
                         store: store,
                         webViewStore: webViewStore,
                         sourceAccount: source,
-                        candidates: members.filter { $0.id != source.id },
+                        candidates: currentMembers.filter { $0.id != source.id },
                         onSwitchTarget: { onSelectAccount($0) }
                     )
                 }
@@ -279,7 +309,7 @@ struct WorkGroupDetailView: View {
         }
     }
 
-    private var manualSource: Account? {
+    private func manualSource(members: [Account]) -> Account? {
         if let selected = store.selectedAccount,
            members.contains(where: { $0.id == selected.id }) {
             return selected
@@ -287,11 +317,17 @@ struct WorkGroupDetailView: View {
         return members.first
     }
 
-    private func content(group: WorkGroup) -> some View {
+    private func content(
+        group: WorkGroup,
+        members: [Account],
+        valid: [MergedThreadRecord],
+        invalid: [InvalidThread],
+        namesByID: [UUID: String]
+    ) -> some View {
         List {
             Section(store.t("group_members")) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
+                    LazyHStack(spacing: 14) {
                         ForEach(members) { account in
                             Button {
                                 onSelectAccount(account)
@@ -348,21 +384,22 @@ struct WorkGroupDetailView: View {
             }
 
             Section(store.t("group_threads")) {
-                if validThreads.isEmpty {
+                if valid.isEmpty {
                     Text(store.t("group_threads_empty"))
                         .foregroundColor(.secondary)
                 }
-                ForEach(validThreads) { record in
-                    threadRow(record, invalidReason: nil)
+                ForEach(valid) { record in
+                    threadRow(record, invalidReason: nil, namesByID: namesByID)
                 }
             }
 
-            if !invalidThreads.isEmpty {
+            if !invalid.isEmpty {
                 Section(store.t("group_threads_invalid")) {
-                    ForEach(invalidThreads) { record in
+                    ForEach(invalid) { item in
                         threadRow(
-                            record,
-                            invalidReason: store.effectiveInvalidReason(for: record)
+                            item.record,
+                            invalidReason: item.reason,
+                            namesByID: namesByID
                         )
                     }
                 }
@@ -372,7 +409,8 @@ struct WorkGroupDetailView: View {
 
     private func threadRow(
         _ record: MergedThreadRecord,
-        invalidReason: ThreadInvalidReason?
+        invalidReason: ThreadInvalidReason?,
+        namesByID: [UUID: String]
     ) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -381,7 +419,7 @@ struct WorkGroupDetailView: View {
                     .lineLimit(2)
                 // Prefer the live display name (identity may have been
                 // detected after the snapshot was recorded).
-                Text("\(store.accounts.first(where: { $0.id == record.accountID })?.displayName ?? record.accountName) · \(dateText(record.lastSeenAt))")
+                Text("\(namesByID[record.accountID] ?? record.accountName) · \(dateText(record.lastSeenAt))")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 if let invalidReason {
@@ -517,11 +555,16 @@ struct WorkGroupDetailView: View {
         }
     }
 
-    private func dateText(_ date: Date) -> String {
+    /// Shared formatter (was allocated per row per body pass).
+    private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .short
         formatter.timeStyle = .short
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private func dateText(_ date: Date) -> String {
+        Self.dateFormatter.string(from: date)
     }
 }
 
@@ -530,7 +573,9 @@ struct WorkGroupDetailView: View {
 /// automatically, and no quota state is consulted.
 struct ManualContinuationView: View {
     @ObservedObject var store: AccountStore
-    @ObservedObject var webViewStore: WebViewStore
+    /// Plain reference (page-info/fill actions only): observing
+    /// it re-rendered the text editor on navigation publishes.
+    var webViewStore: WebViewStore
     let sourceAccount: Account
     let candidates: [Account]
     var onSwitchTarget: (Account) -> Void

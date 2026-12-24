@@ -22,6 +22,15 @@ struct AccountEditView: View {
     @State private var diagnosticReport: String?
     @State private var showingDiagnostic = false
     @State private var diagnosticCopied = false
+    /// Existing-account proxy password loads off the main thread
+    /// (Keychain reads can stall sheet presentation). Save and
+    /// proxy test stay disabled until it lands, so an untouched
+    /// form can never persist an empty password over the stored
+    /// one; a password the user types/imports first is never
+    /// overwritten by the late load.
+    @State private var proxyPasswordLoaded: Bool
+    @State private var proxyPasswordEdited = false
+    @State private var applyingLoadedProxyPassword = false
 
     private let isNew: Bool
     private let accountID: UUID?
@@ -53,11 +62,15 @@ struct AccountEditView: View {
         self.webViewStore = webViewStore
         accountID = account?.id
         if let account {
-            var existing = AccountDraft(account: account)
-            existing.proxyPassword = ProxyCredentialStore.password(for: account.id)
-            _draft = State(initialValue: existing)
+            // No synchronous Keychain read here: init runs on the
+            // presenting tap, and a slow Keychain froze the sheet
+            // before it appeared. The password is loaded in .task
+            // below; proxyPasswordLoaded gates save/test meanwhile.
+            _draft = State(initialValue: AccountDraft(account: account))
+            _proxyPasswordLoaded = State(initialValue: false)
             isNew = false
         } else {
+            _proxyPasswordLoaded = State(initialValue: true)
             var fresh = AccountDraft()
             fresh.colorHex = AccountPalette.colors[
                 store.accounts.count % AccountPalette.colors.count
@@ -68,11 +81,14 @@ struct AccountEditView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // Resolved once per body pass (linear scan); the sections
+        // below used to each re-scan store.accounts.
+        let existing = existingAccount
+        return NavigationStack {
             Form {
                 Section {
                     HStack(spacing: 16) {
-                        avatarPreview
+                        avatarPreview(existing: existing)
                         VStack(alignment: .leading, spacing: 8) {
                             PhotosPicker(selection: $photoItem, matching: .images) {
                                 Label(store.t("pick_image"), systemImage: "photo")
@@ -111,7 +127,7 @@ struct AccountEditView: View {
                 }
 
                 Section {
-                    TextField(namePlaceholder, text: $draft.name)
+                    TextField(namePlaceholder(existing: existing), text: $draft.name)
                     if draft.trimmedName.count > 16 {
                         Text(store.t("name_too_long"))
                             .font(.footnote)
@@ -120,7 +136,7 @@ struct AccountEditView: View {
                     Text(store.t("name_auto_hint"))
                         .font(.footnote)
                         .foregroundColor(.secondary)
-                    if !draft.trimmedName.isEmpty, existingAccount?.identity != nil {
+                    if !draft.trimmedName.isEmpty, existing?.identity != nil {
                         Button(store.t("restore_auto_name")) {
                             draft.name = ""
                         }
@@ -137,9 +153,9 @@ struct AccountEditView: View {
                         HStack {
                             Image(systemName: "person.text.rectangle")
                                 .foregroundColor(.secondary)
-                            Text(identityDisplayText)
+                            Text(identityDisplayText(existing: existing))
                                 .foregroundColor(
-                                    existingAccount?.identity == nil ? .secondary : .primary
+                                    existing?.identity == nil ? .secondary : .primary
                                 )
                                 .textSelection(.enabled)
                         }
@@ -256,7 +272,7 @@ struct AccountEditView: View {
                                 }
                             }
                         }
-                        .disabled(isTestingProxy || !draft.proxyIsValid)
+                        .disabled(isTestingProxy || !draft.proxyIsValid || !proxyPasswordLoaded)
                         if let proxyTestMessage {
                             Text(proxyTestMessage)
                                 .font(.footnote)
@@ -279,15 +295,24 @@ struct AccountEditView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(store.t("save")) { save() }
-                        .disabled(!draft.isValid)
+                        .disabled(!draft.isValid || !proxyPasswordLoaded)
                 }
             }
             .onChange(of: photoItem) { _, newItem in
                 guard let newItem else { return }
                 Task {
-                    if let data = try? await newItem.loadTransferable(type: Data.self),
-                       let image = UIImage(data: data),
-                       let encoded = Self.encodeAvatar(image) {
+                    // Decode + downscale + JPEG-encode off the main
+                    // actor: a full-resolution photo here froze the
+                    // sheet (and keyboard) for the whole encode.
+                    guard let data = try? await newItem.loadTransferable(type: Data.self)
+                    else { return }
+                    let encoded = await Task.detached(priority: .userInitiated) {
+                        guard let image = UIImage(data: data) else {
+                            return Data?.none
+                        }
+                        return Self.encodeAvatar(image)
+                    }.value
+                    if let encoded {
                         pickedImage = UIImage(data: encoded)
                         draft.newAvatarImageData = encoded
                         draft.newAvatarImageExtension = "jpg"
@@ -298,6 +323,23 @@ struct AccountEditView: View {
             }
             .sheet(isPresented: $showingDiagnostic) {
                 diagnosticSheet
+            }
+            .task {
+                guard let accountID, !proxyPasswordLoaded else { return }
+                let password = await Task.detached(priority: .userInitiated) {
+                    ProxyCredentialStore.password(for: accountID)
+                }.value
+                if !proxyPasswordEdited {
+                    applyingLoadedProxyPassword = true
+                    draft.proxyPassword = password
+                    applyingLoadedProxyPassword = false
+                }
+                proxyPasswordLoaded = true
+            }
+            .onChange(of: draft.proxyPassword) { _, _ in
+                if !applyingLoadedProxyPassword {
+                    proxyPasswordEdited = true
+                }
             }
         }
     }
@@ -346,7 +388,7 @@ struct AccountEditView: View {
         }
     }
 
-    private var avatarPreview: some View {
+    private func avatarPreview(existing: Account?) -> some View {
         ZStack {
             if let pickedImage {
                 Image(uiImage: pickedImage)
@@ -356,14 +398,16 @@ struct AccountEditView: View {
                       !(draft.restoreAutoAvatar
                           && draft.existingAvatarImageSource == .custom),
                       let fileName = draft.existingAvatarImageFileName,
-                      let data = store.avatarImageData(fileName: fileName),
-                      let image = UIImage(data: data) {
+                      // Cached downsampled tile. This used to read
+                      // the file and full-decode it on EVERY body
+                      // pass -- i.e. every keystroke in any field.
+                      let image = store.avatarImage(fileName: fileName) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
             } else {
                 Color(hex: draft.colorHex)
-                Text(previewText)
+                Text(previewText(existing: existing))
                     .font(.title2.weight(.semibold))
                     .foregroundColor(.white)
             }
@@ -374,17 +418,17 @@ struct AccountEditView: View {
 
     /// Empty field = automatic display, so the placeholder shows what
     /// will be displayed: detected identity, else the default name.
-    private var namePlaceholder: String {
-        if let identity = existingAccount?.identity {
+    private func namePlaceholder(existing: Account?) -> String {
+        if let identity = existing?.identity {
             return identity
         }
-        if let existingAccount {
-            return existingAccount.displayName
+        if let existing {
+            return existing.displayName
         }
         return store.t("name_placeholder")
     }
 
-    private var previewText: String {
+    private func previewText(existing: Account?) -> String {
         let custom = draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty {
             return String(custom.prefix(2))
@@ -393,7 +437,7 @@ struct AccountEditView: View {
         if let first = name.first(where: { $0.isLetter || $0.isNumber }) {
             return String(first).uppercased()
         }
-        if let identity = existingAccount?.identity,
+        if let identity = existing?.identity,
            let first = identity.first(where: { $0.isLetter || $0.isNumber }) {
             return String(first).uppercased()
         }
@@ -402,8 +446,8 @@ struct AccountEditView: View {
 
     /// Distinguishes "not signed in" from "signed in but the probe
     /// has not found the email/phone yet".
-    private var identityDisplayText: String {
-        if let identity = existingAccount?.identity {
+    private func identityDisplayText(existing: Account?) -> String {
+        if let identity = existing?.identity {
             return identity
         }
         guard let accountID else {
@@ -533,6 +577,10 @@ struct AccountEditView: View {
     }
 
     private func save() {
+        // Belt and braces with the disabled button: never persist
+        // before the stored password has loaded (it would read as
+        // an intentional clear).
+        guard proxyPasswordLoaded else { return }
         if isNew {
             if store.addAccount(draft: draft) != nil {
                 dismiss()
@@ -585,7 +633,7 @@ struct AccountEditView: View {
 
     /// Downscales to at most 512x512 and re-encodes as JPEG so avatar
     /// files stay small enough for credential export limits.
-    private static func encodeAvatar(_ image: UIImage) -> Data? {
+    nonisolated private static func encodeAvatar(_ image: UIImage) -> Data? {
         let maxSide: CGFloat = 512
         let size = image.size
         guard size.width > 0, size.height > 0 else { return nil }
@@ -602,6 +650,12 @@ struct AccountEditView: View {
 /// Shared avatar tile used by the account bar and list. The
 /// account bar uses the circular form centred in its capsule;
 /// lists keep the rounded-square tile.
+///
+/// The outer view observes the store (login dot + avatar file can
+/// change under it), but the rendered tile is an Equatable inner
+/// view: an unrelated store publish (proxy revision, update info,
+/// another account's login state) re-evaluates only this cheap
+/// lookup, not every avatar's image/clip/overlay subtree.
 struct AccountAvatarView: View {
     @ObservedObject var store: AccountStore
     let account: Account
@@ -609,8 +663,37 @@ struct AccountAvatarView: View {
     var circular: Bool = false
 
     var body: some View {
+        AvatarTile(
+            image: store.avatarImage(for: account),
+            account: account,
+            loginState: store.loginStates[account.id] ?? .unknown,
+            size: size,
+            circular: circular
+        )
+        .equatable()
+    }
+}
+
+private struct AvatarTile: View, Equatable {
+    var image: UIImage?
+    var account: Account
+    var loginState: LoginState
+    var size: CGFloat
+    var circular: Bool
+
+    static func == (lhs: AvatarTile, rhs: AvatarTile) -> Bool {
+        // UIImage equality is identity: the store cache returns the
+        // same instance until the avatar file changes.
+        lhs.image === rhs.image
+            && lhs.account == rhs.account
+            && lhs.loginState == rhs.loginState
+            && lhs.size == rhs.size
+            && lhs.circular == rhs.circular
+    }
+
+    var body: some View {
         ZStack {
-            if let image = store.avatarImage(for: account) {
+            if let image {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -637,7 +720,7 @@ struct AccountAvatarView: View {
 
     @ViewBuilder
     private var loginDot: some View {
-        switch store.loginStates[account.id] ?? .unknown {
+        switch loginState {
         case .loggedIn:
             Circle()
                 .fill(Color(red: 0.20, green: 0.78, blue: 0.35))

@@ -42,6 +42,7 @@ private struct WorkflowSendState: Equatable {
     var baselineText: String = ""
     var baselineAccountID: UUID?
     var baselineFingerprint: String?
+    var conversationURL: String?
     var attemptedAt: Date?
     var sentAccountID: UUID?
     var sentAt: Date?
@@ -101,6 +102,7 @@ private extension WorkflowNode {
                 baselineText: baselineAssistantText,
                 baselineAccountID: baselineAccountID,
                 baselineFingerprint: baselineFingerprint,
+                conversationURL: baselineConversationURL,
                 attemptedAt: promptSendAttemptedAt,
                 sentAccountID: promptSentAccountID,
                 sentAt: promptSentAt,
@@ -112,6 +114,7 @@ private extension WorkflowNode {
             baselineAssistantText = newValue.baselineText
             baselineAccountID = newValue.baselineAccountID
             baselineFingerprint = newValue.baselineFingerprint
+            baselineConversationURL = newValue.conversationURL
             promptSendAttemptedAt = newValue.attemptedAt
             promptSentAccountID = newValue.sentAccountID
             promptSentAt = newValue.sentAt
@@ -128,6 +131,7 @@ private extension WorkflowRun {
                 baselineText: baselineAssistantText,
                 baselineAccountID: baselineAccountID,
                 baselineFingerprint: baselineFingerprint,
+                conversationURL: baselineConversationURL,
                 attemptedAt: promptSendAttemptedAt,
                 sentAccountID: promptSentAccountID,
                 sentAt: promptSentAt,
@@ -139,6 +143,7 @@ private extension WorkflowRun {
             baselineAssistantText = newValue.baselineText
             baselineAccountID = newValue.baselineAccountID
             baselineFingerprint = newValue.baselineFingerprint
+            baselineConversationURL = newValue.conversationURL
             promptSendAttemptedAt = newValue.attemptedAt
             promptSentAccountID = newValue.sentAccountID
             promptSentAt = newValue.sentAt
@@ -202,6 +207,13 @@ final class WorkflowStore: ObservableObject {
 
     static let maxTemplates = 50
     static let maxRuns = 50
+    /// Hard ceiling for workflows.json, shared by load and persist:
+    /// load refuses (quarantines) anything larger, so persist must
+    /// never write anything larger — otherwise one oversized write
+    /// locks the whole store out on next launch. 50 runs x 30
+    /// nodes x 60_000-char outputs can exceed this many times
+    /// over, hence the slimming pass in persist().
+    static let maxStoreFileBytes = 32 * 1024 * 1024
     static let stepTimeoutSeconds: TimeInterval = 600
     static let approvalWaitSeconds: TimeInterval = 90
     static let breakerCooldownSeconds: TimeInterval = 12 * 60 * 60
@@ -210,12 +222,18 @@ final class WorkflowStore: ObservableObject {
     static let maxReplans = 3
 
     private let fileManager = FileManager.default
+    /// Resolved once; was computed (search-path query +
+    /// createDirectory on every persist/load access).
+    private static var cachedFileURL: URL?
     private var fileURL: URL {
+        if let cached = Self.cachedFileURL { return cached }
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         let dir = base.appendingPathComponent("Workflows", isDirectory: true)
         try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("workflows.json")
+        let url = dir.appendingPathComponent("workflows.json")
+        Self.cachedFileURL = url
+        return url
     }
 
     init() {
@@ -283,6 +301,9 @@ final class WorkflowStore: ObservableObject {
     }
 
     func clearBreakers(accountID: UUID? = nil) {
+        if accountID == nil, breakers.isEmpty, consecutiveFailures.isEmpty {
+            return
+        }
         if let accountID {
             breakers.removeAll { $0.accountID == accountID }
             consecutiveFailures = consecutiveFailures.filter {
@@ -431,6 +452,7 @@ final class WorkflowStore: ObservableObject {
             mutateRun(id) { run in
                 run.status = .running
                 run.phase = .executing
+                run.attention = nil
                 if run.startedAt == nil { run.startedAt = Date() }
             }
         } else if run.status == .draft || run.status == .cancelled || run.status == .failed {
@@ -479,7 +501,13 @@ final class WorkflowStore: ObservableObject {
     }
 
     func resolveAttention(runID: UUID, resolution: WorkflowResolution) {
-        guard self.run(id: runID)?.attention != nil else { return }
+        guard let run = self.run(id: runID), run.attention != nil else { return }
+        // Resolving a stop must never double as plan
+        // confirmation; abort is the only action allowed from
+        // planReview, everything else waits for startRun.
+        if run.status == .planReview, resolution.action != .abort {
+            return
+        }
         pendingResolutions[runID] = resolution
         pauseRequestedRunIDs.remove(runID)
         if resolution.action == .abort {
@@ -635,7 +663,7 @@ final class WorkflowStore: ObservableObject {
     /// Decodes a store file, or nil when it is missing, oversized,
     /// undecodable, or from an unsupported format version.
     private static func decodeStoreFile(_ data: Data) -> StoreFile? {
-        guard data.count <= 32 * 1024 * 1024 else { return nil }
+        guard data.count <= maxStoreFileBytes else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let file = try? decoder.decode(StoreFile.self, from: data),
@@ -643,6 +671,24 @@ final class WorkflowStore: ObservableObject {
             return nil
         }
         return file
+    }
+
+    /// On-disk size via stat, without reading the file. Nil when
+    /// the attributes cannot be read (treated as corrupt by load).
+    private func fileSize(at url: URL) -> Int? {
+        let attributes = try? fileManager.attributesOfItem(atPath: url.path)
+        return (attributes?[.size] as? NSNumber)?.intValue
+    }
+
+    /// Whether `url` holds a decodable store file within the size
+    /// ceiling. Stats first so an oversized file is rejected
+    /// without being read into memory.
+    private func isValidStoreFile(at url: URL) -> Bool {
+        guard let size = fileSize(at: url), size <= Self.maxStoreFileBytes,
+              let data = try? Data(contentsOf: url) else {
+            return false
+        }
+        return Self.decodeStoreFile(data) != nil
     }
 
     private func load() {
@@ -655,7 +701,11 @@ final class WorkflowStore: ObservableObject {
         // blocked rather than destructive.
         func read(_ url: URL) -> StoreFile? {
             guard fileManager.fileExists(atPath: url.path) else { return nil }
-            if let data = try? Data(contentsOf: url),
+            // Size-check via stat BEFORE reading: an oversized
+            // file (legacy write, corruption) must be quarantined
+            // without first loading it whole into memory.
+            if let size = fileSize(at: url), size <= Self.maxStoreFileBytes,
+               let data = try? Data(contentsOf: url),
                let file = Self.decodeStoreFile(data) {
                 return file
             }
@@ -669,8 +719,7 @@ final class WorkflowStore: ObservableObject {
             // backup so it is preserved instead of being silently
             // overwritten by the next rotation.
             if fileManager.fileExists(atPath: backupURL.path),
-               (try? Data(contentsOf: backupURL))
-                   .flatMap({ Self.decodeStoreFile($0) }) == nil {
+               !isValidStoreFile(at: backupURL) {
                 // Best effort only: main is valid, so a failed
                 // quarantine must not block saving; rotation will
                 // replace the corrupt backup with the valid main.
@@ -684,6 +733,21 @@ final class WorkflowStore: ObservableObject {
         breakers = file.breakers.filter { $0.cooldownUntil > Date() }
         runs = Array(file.runs.prefix(Self.maxRuns)).map { run in
             var run = run
+            // Restore the size invariants current code writes
+            // under, for records saved before they existed: node
+            // output is stored capped at 60_000 chars and the
+            // summary is a bounded excerpt document. A legacy
+            // summary embedding every full output (or a legacy
+            // uncapped output) otherwise keeps the store bloated
+            // and the detail view rendering megabytes of text.
+            if run.summary.utf8.count > 200_000 {
+                run.summary = String(run.summary.prefix(200_000))
+            }
+            for index in run.nodes.indices
+            where run.nodes[index].output.utf8.count > 60_000 {
+                run.nodes[index].output =
+                    String(run.nodes[index].output.prefix(60_000))
+            }
             // A run that was mid-step when the app died resumes as
             // paused. No engine step survives relaunch, so every
             // running/verifying node is orphaned regardless of its
@@ -754,23 +818,265 @@ final class WorkflowStore: ObservableObject {
         }
     }
 
-    private func persist() {
-        guard !persistenceBlocked else {
-            saveError = "save_failed"
-            return
+    private var committedCache: (size: Int, modified: Date, data: Data)?
+    private var lastBackupData: Data?
+
+    private func diskStat() -> (size: Int, modified: Date)? {
+        let attributes = try? fileManager.attributesOfItem(atPath: fileURL.path)
+        guard let size = (attributes?[.size] as? NSNumber)?.intValue,
+              let modified = attributes?[.modificationDate] as? Date else {
+            return nil
         }
+        return (size: size, modified: modified)
+    }
+
+    private func encodeStore() -> Data? {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let file = StoreFile(
+        // Compact: persist() runs on the main actor at every
+        // engine transition; pretty-printing inflates serialize +
+        // fsync + the next decode. Parsers read either form.
+        encoder.outputFormatting = [.sortedKeys]
+        return try? encoder.encode(StoreFile(
             version: 1,
             templates: templates,
             runs: runs,
             breakers: breakers
-        )
-        guard let data = try? encoder.encode(file) else {
+        ))
+    }
+
+    /// Prefix cap that avoids scanning/copying short strings:
+    /// character count never exceeds UTF-8 byte count.
+    private static func capped(_ text: String, _ limit: Int) -> String {
+        text.utf8.count > limit ? String(text.prefix(limit)) : text
+    }
+
+    /// Rough encoded size of a run (large text fields + slack for
+    /// structure), used only to decide how much history a
+    /// slimming pass must shed. The caller re-encodes and
+    /// re-checks the real byte count, so an underestimate just
+    /// means another pass, never an oversized write.
+    private static func estimatedBytes(of run: WorkflowRun) -> Int {
+        var total = 1_024 + run.title.utf8.count + run.task.utf8.count
+            + run.summary.utf8.count + run.baselineAssistantText.utf8.count
+            + (run.attention?.rawText.utf8.count ?? 0)
+        for node in run.nodes {
+            total += 512 + node.title.utf8.count
+                + node.instructions.utf8.count + node.acceptance.utf8.count
+                + node.output.utf8.count + node.outputSummary.utf8.count
+                + node.reviewReason.utf8.count + node.reworkFeedback.utf8.count
+                + node.lastError.utf8.count + node.baselineAssistantText.utf8.count
+        }
+        return total
+    }
+
+    /// One slimming step toward fitting `maxStoreFileBytes`,
+    /// least destructive first. `stage` only advances when a
+    /// stage has nothing left to shed, so estimate-driven stages
+    /// (excerpt/drop oldest finished runs) repeat until the
+    /// encoded size actually fits. Mutates the in-memory state
+    /// so memory and disk stay identical; returns false when
+    /// nothing more can be shed.
+    private func slimStoreForPersist(excessBytes: Int, stage: inout Int) -> Bool {
+        while stage <= 10 {
+            if applySlimStage(stage, excessBytes: excessBytes) {
+                return true
+            }
+            stage += 1
+        }
+        return false
+    }
+
+    private func applySlimStage(_ stage: Int, excessBytes: Int) -> Bool {
+        func isTerminal(_ run: WorkflowRun) -> Bool {
+            run.status == .completed || run.status == .cancelled
+                || run.status == .failed
+        }
+        var newRuns = runs
+        var newTemplates = templates
+        var newBreakers = breakers
+        switch stage {
+        case 0:
+            // Finished/draft summaries duplicate node outputs.
+            for index in newRuns.indices where !newRuns[index].status.isActive {
+                newRuns[index].summary = Self.capped(newRuns[index].summary, 4_000)
+            }
+        case 1:
+            // Redundant text on finished runs: attention raw text,
+            // reply baselines (nothing resumes), long summaries.
+            for index in newRuns.indices where isTerminal(newRuns[index]) {
+                newRuns[index].attention?.rawText = Self.capped(
+                    newRuns[index].attention?.rawText ?? "", 2_000
+                )
+                newRuns[index].baselineAssistantText = ""
+                for nodeIndex in newRuns[index].nodes.indices {
+                    newRuns[index].nodes[nodeIndex].baselineAssistantText = ""
+                    newRuns[index].nodes[nodeIndex].outputSummary = Self.capped(
+                        newRuns[index].nodes[nodeIndex].outputSummary, 1_000
+                    )
+                }
+            }
+        case 2:
+            // Excerpt node outputs of the oldest finished runs,
+            // only as many as the excess requires.
+            var saved = 0
+            let oldestFirst = newRuns.indices
+                .filter { isTerminal(newRuns[$0]) }
+                .sorted { newRuns[$0].updatedAt < newRuns[$1].updatedAt }
+            for index in oldestFirst where saved < excessBytes {
+                for nodeIndex in newRuns[index].nodes.indices {
+                    let old = newRuns[index].nodes[nodeIndex].output
+                    let excerpt = Self.capped(old, 2_000)
+                    saved += max(0, old.utf8.count - excerpt.utf8.count)
+                    newRuns[index].nodes[nodeIndex].output = excerpt
+                }
+            }
+        case 3:
+            // Drop oldest finished runs outright.
+            var saved = 0
+            var drop = Set<UUID>()
+            let oldestFirst = newRuns
+                .filter { isTerminal($0) }
+                .sorted { $0.updatedAt < $1.updatedAt }
+            for run in oldestFirst where saved < excessBytes {
+                drop.insert(run.id)
+                saved += Self.estimatedBytes(of: run)
+            }
+            newRuns.removeAll { drop.contains($0.id) }
+        case 4:
+            // Active runs: cap only fields no prompt is built
+            // from. Task/instructions/acceptance/rework feedback
+            // feed prompt fingerprints, so truncating them here
+            // would make a resumed step rebuild a different
+            // prompt and re-send it; outputs and baselines are
+            // likewise resume-critical and untouched at this stage.
+            for index in newRuns.indices where newRuns[index].status.isActive {
+                newRuns[index].summary = Self.capped(newRuns[index].summary, 4_000)
+                newRuns[index].attention?.rawText = Self.capped(
+                    newRuns[index].attention?.rawText ?? "", 20_000
+                )
+                for nodeIndex in newRuns[index].nodes.indices {
+                    newRuns[index].nodes[nodeIndex].outputSummary = Self.capped(
+                        newRuns[index].nodes[nodeIndex].outputSummary, 1_000
+                    )
+                    newRuns[index].nodes[nodeIndex].reviewReason = Self.capped(
+                        newRuns[index].nodes[nodeIndex].reviewReason, 2_000
+                    )
+                }
+            }
+        case 5:
+            // Active outputs to the critic-prompt limit: review
+            // and downstream prompts see no less than before.
+            for index in newRuns.indices where newRuns[index].status.isActive {
+                for nodeIndex in newRuns[index].nodes.indices {
+                    newRuns[index].nodes[nodeIndex].output = Self.capped(
+                        newRuns[index].nodes[nodeIndex].output, 24_000
+                    )
+                }
+            }
+        case 6:
+            for index in newTemplates.indices {
+                newTemplates[index].task = Self.capped(newTemplates[index].task, 2_000)
+            }
+        case 7:
+            // Drop oldest never-started drafts.
+            var saved = 0
+            var drop = Set<UUID>()
+            let oldestFirst = newRuns
+                .filter { $0.status == .draft }
+                .sorted { $0.updatedAt < $1.updatedAt }
+            for run in oldestFirst where saved < excessBytes {
+                drop.insert(run.id)
+                saved += Self.estimatedBytes(of: run)
+            }
+            newRuns.removeAll { drop.contains($0.id) }
+        case 8:
+            // Active outputs to the upstream-prompt limit.
+            for index in newRuns.indices where newRuns[index].status.isActive {
+                for nodeIndex in newRuns[index].nodes.indices {
+                    newRuns[index].nodes[nodeIndex].output = Self.capped(
+                        newRuns[index].nodes[nodeIndex].output, 6_000
+                    )
+                }
+            }
+        case 9:
+            // Last active-run text: attention raw text excerpt,
+            // baselines to the snapshot tail limit, task excerpt.
+            for index in newRuns.indices where newRuns[index].status.isActive {
+                newRuns[index].task = Self.capped(newRuns[index].task, 2_000)
+                newRuns[index].attention?.rawText = Self.capped(
+                    newRuns[index].attention?.rawText ?? "", 2_000
+                )
+                if newRuns[index].baselineAssistantText.utf8.count > 80_000 {
+                    newRuns[index].baselineAssistantText =
+                        String(newRuns[index].baselineAssistantText.suffix(80_000))
+                }
+                for nodeIndex in newRuns[index].nodes.indices
+                where newRuns[index].nodes[nodeIndex]
+                    .baselineAssistantText.utf8.count > 80_000 {
+                    newRuns[index].nodes[nodeIndex].baselineAssistantText =
+                        String(newRuns[index].nodes[nodeIndex]
+                            .baselineAssistantText.suffix(80_000))
+                }
+            }
+        case 10:
+            // Breaker cooldowns are re-derivable; shed them before
+            // giving up on the write.
+            newBreakers = []
+        default:
+            return false
+        }
+        let changed = newRuns != runs || newTemplates != templates
+            || newBreakers != breakers
+        if changed {
+            runs = newRuns
+            templates = newTemplates
+            breakers = newBreakers
+        }
+        return changed
+    }
+
+    /// Persists the store; returns whether the current in-memory
+    /// state is durably on disk. Callers about to do something
+    /// irreversible (sending a prompt) must check this: a baseline
+    /// or attempt marker that only exists in memory does not
+    /// survive a relaunch, so sending anyway can duplicate.
+    @discardableResult
+    private func persist() -> Bool {
+        guard !persistenceBlocked else {
             saveError = "save_failed"
-            return
+            return false
+        }
+        guard var data = encodeStore() else {
+            saveError = "save_failed"
+            return false
+        }
+        // Never write a file load() would refuse: slim the
+        // in-memory state (oldest finished history first, active
+        // runs last) until it fits. If even that cannot fit it,
+        // fail without touching the last good file on disk —
+        // an unsaved transition is recoverable, an oversized
+        // workflows.json quarantined at next launch is not.
+        var slimStage = 0
+        while data.count > Self.maxStoreFileBytes {
+            guard slimStoreForPersist(
+                excessBytes: data.count - Self.maxStoreFileBytes,
+                stage: &slimStage
+            ), let slimmed = encodeStore() else {
+                saveError = "save_failed"
+                return false
+            }
+            data = slimmed
+        }
+        // Write dedupe: identical bytes already committed (stat
+        // proves the disk file is still that write) skip the
+        // .bak rotation and both fsyncs.
+        if let stat = diskStat(),
+           let cached = committedCache,
+           cached.size == stat.size, cached.modified == stat.modified,
+           cached.data == data {
+            if saveError != nil { saveError = nil }
+            return true
         }
         do {
             // Rotate the on-disk main into .bak only when it still
@@ -780,14 +1086,45 @@ final class WorkflowStore: ObservableObject {
             // failed write (or crash) destroyed both copies. A
             // corrupt/missing main now leaves .bak untouched and
             // the new state lands in main alone.
-            if let committed = try? Data(contentsOf: fileURL),
-               Self.decodeStoreFile(committed) != nil {
+            // Rotation source: the bytes we last committed, when
+            // stat proves the disk file is still that file. The
+            // old path re-read and fully decoded workflows.json
+            // (runs carry node outputs) on the main actor at
+            // every engine transition just to validate it.
+            let committed: Data?
+            if let stat = diskStat(),
+               let cached = committedCache,
+               cached.size == stat.size, cached.modified == stat.modified {
+                committed = cached.data
+            } else if let size = fileSize(at: fileURL),
+                      size <= Self.maxStoreFileBytes,
+                      let onDisk = try? Data(contentsOf: fileURL),
+                      Self.decodeStoreFile(onDisk) != nil {
+                // Stat first: never read an oversized main whole
+                // just to discover it cannot be rotated.
+                committed = onDisk
+            } else {
+                committed = nil
+            }
+            if let committed,
+               lastBackupData != committed
+                || !fileManager.fileExists(
+                    atPath: fileURL.appendingPathExtension("bak").path
+                ) {
                 try atomicWrite(committed, to: fileURL.appendingPathExtension("bak"))
+                lastBackupData = committed
             }
             try atomicWrite(data, to: fileURL)
-            saveError = nil
+            if let stat = diskStat(), stat.size == data.count {
+                committedCache = (size: stat.size, modified: stat.modified, data: data)
+            } else {
+                committedCache = nil
+            }
+            if saveError != nil { saveError = nil }
+            return true
         } catch {
             saveError = "save_failed"
+            return false
         }
     }
 
@@ -826,22 +1163,66 @@ final class WorkflowStore: ObservableObject {
 
     @discardableResult
     private func mutateRun(_ runID: UUID, _ change: (inout WorkflowRun) -> Void) -> WorkflowRun? {
-        guard let index = runs.firstIndex(where: { $0.id == runID }) else { return nil }
-        change(&runs[index])
-        runs[index].updatedAt = Date()
-        persist()
-        return runs[index]
+        mutateRunImpl(runID, forcePersist: false, change).run
     }
 
+    /// Like `mutateRun`, but also reports whether the resulting
+    /// state is durably persisted. A no-op mutation still runs
+    /// `persist()` (cheap when the committed bytes already match)
+    /// because "unchanged in memory" does not prove an earlier
+    /// failed write ever reached disk.
+    @discardableResult
+    private func mutateRunChecked(
+        _ runID: UUID,
+        _ change: (inout WorkflowRun) -> Void
+    ) -> (run: WorkflowRun?, persisted: Bool) {
+        mutateRunImpl(runID, forcePersist: true, change)
+    }
+
+    private func mutateRunImpl(
+        _ runID: UUID,
+        forcePersist: Bool,
+        _ change: (inout WorkflowRun) -> Void
+    ) -> (run: WorkflowRun?, persisted: Bool) {
+        guard let index = runs.firstIndex(where: { $0.id == runID }) else {
+            return (nil, false)
+        }
+        // Mutate a copy first: writing through the @Published
+        // subscript fires objectWillChange even for a no-op.
+        var run = runs[index]
+        change(&run)
+        // No-op mutation: do not bump updatedAt. Several engine
+        // paths re-assert a status the run is already in, and
+        // each used to pay a full serialize + .bak rotation + 2x
+        // fsync on the main actor (and republish `runs`,
+        // redrawing every workflow view). persist() itself
+        // dedupes identical committed bytes.
+        let changed = run != runs[index]
+        if changed {
+            run.updatedAt = Date()
+            runs[index] = run
+        }
+        // Unchecked no-op: skip persist entirely (old behaviour).
+        // Checked no-op: still verify durability via persist().
+        guard changed || forcePersist else { return (run, true) }
+        return (run, persist())
+    }
+
+    /// Returns whether the mutation is durably persisted (false
+    /// when the run/node is gone or the write failed).
+    @discardableResult
     private func mutateNode(
         runID: UUID,
         nodeID: String,
         _ change: (inout WorkflowNode) -> Void
-    ) {
-        mutateRun(runID) { run in
+    ) -> Bool {
+        var found = false
+        let result = mutateRunChecked(runID) { run in
             guard let index = run.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+            found = true
             change(&run.nodes[index])
         }
+        return found && result.persisted
     }
 }
 
@@ -857,6 +1238,13 @@ extension WorkflowStore {
     private func runLoop(runID: UUID, generation: Int) async {
         while !isCancelRequested(runID) {
             guard let run = self.run(id: runID), run.status.isActive else { return }
+            // Plan confirmation is a hard stop: only the user's
+            // explicit startRun from planReview may move to
+            // execution. Attention resolutions (skip/manual/
+            // retry/replan) that land back in planReview must
+            // stop here instead of falling through to executing
+            // an unconfirmed plan.
+            if run.status == .planReview { return }
             if !(await waitWhilePaused(runID: runID)) { break }
 
             // Attention gate: every stop is resolved here, including
@@ -1045,9 +1433,10 @@ extension WorkflowStore {
             stepKey: replanning ? "replan:\(problemNode?.id ?? "")" : "plan",
             initialState: run.sendState,
             saveState: { [weak self] state in
-                self?.mutateRun(runID) { run in
+                guard let self else { return false }
+                return self.mutateRunChecked(runID) { run in
                     run.sendState = state
-                }
+                }.persisted
             }
         )
         switch outcome {
@@ -1110,26 +1499,37 @@ extension WorkflowStore {
         // If this exact prompt was already sent (or a send attempt
         // ended unknown) on an account, resume on that account:
         // rotating to another worker here would re-send the prompt
-        // there or wait on a page that never received it. A user
-        // pin to a different account wins over the resume pin, as
-        // that is an explicit reassignment. Breakers do not block
-        // resuming: waiting for an already-sent prompt sends
-        // nothing new.
+        // there or wait on a page that never received it. An
+        // unknown-outcome attempt is never handed to another
+        // account -- not for a breaker, not for a user pin to a
+        // different account -- because the prompt may already
+        // have landed on the original account; only the evidence
+        // check on that account (or the user) can release it.
+        // Breakers do not block resuming either state: waiting /
+        // evidence-checking sends nothing new, and if the check
+        // proves nothing was sent, the re-send belongs on the
+        // same account for the same reason.
         let resumeID = node.sendState.resumeAccountID(fingerprint: fingerprint)
+        if let resumeID {
+            // Sent or unknown attempt: pin to the original
+            // account, or stop. Never fall through to an
+            // alternative, which would send the prompt again.
+            guard run.participantIDs.contains(resumeID), accountExists(resumeID),
+                  node.assignedAccountID == nil
+                    || node.assignedAccountID == resumeID else {
+                setAttention(runID: runID, attention: WorkflowAttention(
+                    kind: .sendFailed,
+                    nodeID: nodeID,
+                    accountID: resumeID,
+                    message: t("workflow_send_unconfirmed")
+                ))
+                return
+            }
+        }
         let alternativeID = chooseWorker(run: run, node: node)
         let pinnedID = resumeID.flatMap { id -> UUID? in
             guard run.participantIDs.contains(id), accountExists(id),
                   node.assignedAccountID == nil || node.assignedAccountID == id else {
-                return nil
-            }
-            // A confirmed-sent prompt is only waited on, so a
-            // breaker never blocks resuming it. An unknown attempt
-            // may turn into a real send after the evidence check,
-            // so it does not bypass a breaker when another worker
-            // can take the node instead.
-            if !node.sendState.isSent(accountID: id, fingerprint: fingerprint),
-               isBreakerActive(accountID: id, capability: node.capability),
-               let alternativeID, alternativeID != id {
                 return nil
             }
             return id
@@ -1174,7 +1574,8 @@ extension WorkflowStore {
             stepKey: stepKey,
             initialState: node.sendState,
             saveState: { [weak self] state in
-                self?.mutateNode(runID: runID, nodeID: nodeID) { node in
+                guard let self else { return false }
+                return self.mutateNode(runID: runID, nodeID: nodeID) { node in
                     node.sendState = state
                 }
             }
@@ -1206,7 +1607,21 @@ extension WorkflowStore {
         acceptedByUser: Bool
     ) async {
         let delivery = WorkflowPlanParser.parseDelivery(from: rawText)
-        let output = String((delivery?.result ?? rawText).prefix(60_000))
+        // Poison-check the untruncated candidate first: checking
+        // after prefix(60_000) made "oversized" unreachable, so a
+        // >60_000-char deliverable was silently truncated and sent
+        // to review instead of being isolated for the user. Only
+        // the stored copy is bounded; an oversized node keeps the
+        // first 60_000 chars for inspection/acceptance.
+        let candidate = delivery?.result ?? rawText
+        // Empty output is poison even when the user supplied or
+        // accepted the text: there is nothing to review, and a
+        // critic (or a skipped review) must never PASS it into a
+        // committed node downstream nodes then build on.
+        let poison = candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "empty"
+            : (acceptedByUser ? nil : WorkflowPrompts.poisonReason(output: candidate))
+        let output = String(candidate.prefix(60_000))
         let summary = delivery?.summary ?? String(output.prefix(200))
         mutateNode(runID: runID, nodeID: nodeID) { node in
             node.output = output
@@ -1217,13 +1632,6 @@ extension WorkflowStore {
             node.sendState = WorkflowSendState()
             node.leaseExpiresAt = Date().addingTimeInterval(Self.leaseSeconds)
         }
-        // Empty output is poison even when the user supplied or
-        // accepted the text: there is nothing to review, and a
-        // critic (or a skipped review) must never PASS it into a
-        // committed node downstream nodes then build on.
-        let poison = output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "empty"
-            : (acceptedByUser ? nil : WorkflowPrompts.poisonReason(output: output))
         if let reason = poison {
             mutateNode(runID: runID, nodeID: nodeID) { node in
                 node.poisoned = true
@@ -1273,19 +1681,25 @@ extension WorkflowStore {
         // account that got it, never re-sent to a newly chosen
         // critic or waited on the wrong page.
         let resumeID = node.sendState.resumeAccountID(fingerprint: fingerprint)
+        if let resumeID {
+            // Sent or unknown attempt, as in dispatch: pin to the
+            // original critic or stop; never send the same review
+            // prompt to another account on a breaker/alternative.
+            guard run.participantIDs.contains(resumeID), accountExists(resumeID),
+                  resumeID != node.executorAccountID else {
+                setAttention(runID: runID, attention: WorkflowAttention(
+                    kind: .sendFailed,
+                    nodeID: nodeID,
+                    accountID: resumeID,
+                    message: t("workflow_send_unconfirmed")
+                ))
+                return
+            }
+        }
         let alternativeID = chooseCritic(run: run, node: node)
         let pinnedID = resumeID.flatMap { id -> UUID? in
             guard run.participantIDs.contains(id), accountExists(id),
                   id != node.executorAccountID else {
-                return nil
-            }
-            // As in dispatch: waiting on a sent critic prompt
-            // bypasses breakers, an unknown attempt that may
-            // become a real send does not when another critic can
-            // take the review.
-            if !node.sendState.isSent(accountID: id, fingerprint: fingerprint),
-               isBreakerActive(accountID: id, capability: node.capability),
-               let alternativeID, alternativeID != id {
                 return nil
             }
             return id
@@ -1322,7 +1736,8 @@ extension WorkflowStore {
             stepKey: stepKey,
             initialState: node.sendState,
             saveState: { [weak self] state in
-                self?.mutateNode(runID: runID, nodeID: nodeID) { node in
+                guard let self else { return false }
+                return self.mutateNode(runID: runID, nodeID: nodeID) { node in
                     node.sendState = state
                 }
             }
@@ -1534,6 +1949,19 @@ extension WorkflowStore {
         let penalised: [WorkflowAttention.Kind] = [
             .sendFailed, .replyTimeout, .outputMissing, .stepFailed
         ]
+        // An unknown-outcome attempt on this node must never be
+        // penalised into the pool / a breaker switch: another
+        // account picking the node up could send the same prompt
+        // a second time. Stop for the user with the attempt (and
+        // its original account) intact; retry evidence-checks
+        // there. Definitive failures clear the attempt before
+        // reaching here, so they still rotate normally.
+        if let node = self.run(id: runID)?.node(id: nodeID),
+           node.sendState.attemptedAt != nil,
+           node.sendState.sentAt == nil {
+            setAttention(runID: runID, attention: attention)
+            return
+        }
         guard penalised.contains(attention.kind) else {
             setAttention(runID: runID, attention: attention)
             return
@@ -1668,6 +2096,60 @@ extension WorkflowStore {
                 && snapshot.assistantText != baselineText)
     }
 
+    /// Whether a snapshot is real page evidence at all. A failed
+    /// JS read comes back (via WebViewStore's empty fallback) as
+    /// status .unknown with no text/count on whatever URL the web
+    /// view holds; a genuinely empty fresh chat instead reports
+    /// a known status (idle, composer visible) from the probe,
+    /// and a page with history reports its text. So unknown +
+    /// empty -- or any non-Muse URL -- is "could not read", and
+    /// must never be read as "nothing sent / no reply / empty
+    /// baseline". (Scripts marks failures ok:false, but
+    /// WebViewStore does not propagate that flag yet; this is the
+    /// engine-side guard until it does.)
+    private static func isUsableSnapshot(
+        _ snapshot: WebViewStore.WorkflowPageSnapshot
+    ) -> Bool {
+        guard URLPolicy.isMuseHost(URL(string: snapshot.urlString)?.host) else {
+            return false
+        }
+        if snapshot.status != .unknown
+            && snapshot.status != .notActivated
+            && snapshot.status != .dormant {
+            return true
+        }
+        return snapshot.assistantCount > 0
+            || !snapshot.assistantText.isEmpty
+    }
+
+    /// Normalized conversation identity (host + path, no query)
+    /// for binding a step to the chat it was sent in. Root /
+    /// new-chat paths carry no conversation identity yet.
+    private static func conversationKey(_ urlString: String?) -> String? {
+        guard let urlString, let url = URL(string: urlString),
+              URLPolicy.isMuseHost(url.host) else {
+            return nil
+        }
+        var path = url.path
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        if path.isEmpty || path == "/" || path == "/chat"
+            || path == "/new" {
+            return nil
+        }
+        return "\(url.host?.lowercased() ?? "")\(path)"
+    }
+
+    /// True when a snapshot may belong to the bound conversation:
+    /// unbound (legacy/root baseline) accepts, a bound step only
+    /// accepts its own conversation.
+    private static func snapshotMatchesConversation(
+        _ snapshot: WebViewStore.WorkflowPageSnapshot,
+        boundURL: String?
+    ) -> Bool {
+        guard let bound = conversationKey(boundURL) else { return true }
+        return conversationKey(snapshot.urlString) == bound
+    }
+
     private enum AttemptRecovery {
         /// Page evidence shows the attempted prompt did land.
         case sentConfirmed
@@ -1707,7 +2189,17 @@ extension WorkflowStore {
             // Snapshot taken before a long pause is stale evidence;
             // take a fresh one instead of acting on it.
             if Date().timeIntervalSince(gateStart) > 0.5 { continue }
-            guard let snapshot else { continue }
+            guard let snapshot, Self.isUsableSnapshot(snapshot) else {
+                // Unreadable page is unknown, not "not sent":
+                // counting a failed/empty snapshot here used to
+                // conclude the click never landed and re-send.
+                continue
+            }
+            // Another conversation's activity/reply is not
+            // evidence this prompt landed.
+            guard Self.snapshotMatchesConversation(
+                snapshot, boundURL: state.conversationURL
+            ) else { continue }
             sawSnapshot = true
             if snapshot.status == .running
                 || snapshot.status == .waitingApproval
@@ -1736,7 +2228,7 @@ extension WorkflowStore {
         capability: WorkflowCapability,
         stepKey: String,
         initialState: WorkflowSendState,
-        saveState: @escaping (WorkflowSendState) -> Void
+        saveState: @escaping (WorkflowSendState) -> Bool
     ) async -> ReplyOutcome {
         guard let webViewStore else {
             return .attention(WorkflowAttention(
@@ -1763,6 +2255,31 @@ extension WorkflowStore {
         )
         var state = initialState
 
+        // Persistence failure at a critical marker is a blocked
+        // stop, never a reason to send anyway: without the marker
+        // on disk, a relaunch cannot tell this prompt was
+        // attempted/sent and would send it again.
+        func persistenceAttention() -> ReplyOutcome {
+            .attention(WorkflowAttention(
+                kind: .sendFailed, nodeID: nodeID, accountID: accountID,
+                message: t("save_failed")
+            ))
+        }
+
+        // Defence in depth against account switching: this exact
+        // prompt was sent, or attempted with unknown outcome, on
+        // a DIFFERENT account. Sending it here could duplicate it;
+        // only evidence on the original account (or the user) can
+        // release it. A different prompt's old state (fingerprint
+        // mismatch) does not block.
+        if let otherID = state.resumeAccountID(fingerprint: fingerprint),
+           otherID != accountID {
+            return .attention(WorkflowAttention(
+                kind: .sendFailed, nodeID: nodeID, accountID: otherID,
+                message: t("workflow_send_unconfirmed")
+            ))
+        }
+
         if !state.isSent(accountID: accountID, fingerprint: fingerprint) {
             if state.hasUnknownAttempt(accountID: accountID, fingerprint: fingerprint) {
                 // A previous attempt may or may not have landed.
@@ -1785,7 +2302,12 @@ extension WorkflowStore {
                     state.sentAccountID = accountID
                     state.sentAt = state.attemptedAt ?? Date()
                     state.sentFingerprint = fingerprint
-                    saveState(state)
+                    // The prompt did land; if that fact cannot be
+                    // persisted, stop blocked instead of advancing
+                    // to further sends a relaunch would duplicate.
+                    guard saveState(state) else {
+                        return persistenceAttention()
+                    }
                 case .notSent:
                     // Fall through to a fresh baseline + real send.
                     state = WorkflowSendState()
@@ -1808,11 +2330,13 @@ extension WorkflowStore {
             if !(await passSendGate(runID: runID)) {
                 return .cancelled
             }
-            guard let snapshot else {
-                // No page to baseline against: sending now would
-                // leave the wait comparing against a made-up empty
-                // baseline that any old reply satisfies. Stop for
-                // the user instead; retry re-enters here.
+            guard let snapshot, Self.isUsableSnapshot(snapshot) else {
+                // No readable page to baseline against (including
+                // a failed JS read disguised as an empty page):
+                // sending now would leave the wait comparing
+                // against a made-up empty baseline that any old
+                // reply satisfies. Stop for the user instead;
+                // retry re-enters here.
                 return .attention(WorkflowAttention(
                     kind: .sendFailed, nodeID: nodeID, accountID: accountID,
                     message: t("workflow_not_ready")
@@ -1822,9 +2346,15 @@ extension WorkflowStore {
                 baselineCount: snapshot.assistantCount,
                 baselineText: snapshot.assistantText,
                 baselineAccountID: accountID,
-                baselineFingerprint: fingerprint
+                baselineFingerprint: fingerprint,
+                conversationURL: snapshot.urlString
             )
-            saveState(state)
+            // Critical: an unpersisted baseline must not be sent
+            // against. Nothing has been filled/clicked yet, so
+            // aborting here is definitively not-sent.
+            guard saveState(state) else {
+                return persistenceAttention()
+            }
 
             // Last gate before the composer is filled and send is
             // clicked; nothing suspends between it and the call.
@@ -1841,23 +2371,33 @@ extension WorkflowStore {
             // next resume knows the outcome is unknown and checks
             // the page instead of guessing either way.
             state.attemptedAt = Date()
-            saveState(state)
+            // Critical: if the attempt marker cannot be persisted,
+            // do not fill/click at all. The in-memory attempt
+            // stays set, pinning any retry to this account's
+            // evidence check instead of another account.
+            guard saveState(state) else {
+                return persistenceAttention()
+            }
             let outcome = await webViewStore.workflowSend(
                 accountID: accountID, text: prompt
             ) { [weak self] in
                 guard let self else { return false }
                 return await self.passSendGate(runID: runID)
             }
+            var sentMarkerPersisted = true
             if outcome == .sent {
                 // Confirmed sent: persist the sent marker
                 // immediately, before any further await, so a
                 // cancel/pause/relaunch right after this cannot
                 // turn into a duplicate send on resume. Only a
-                // confirmed send ever sets this marker.
+                // confirmed send ever sets this marker. If the
+                // write fails, the persisted attempt still pins
+                // resume to this account's evidence check, but do
+                // not advance to further sends: stop blocked below.
                 state.sentAccountID = accountID
                 state.sentAt = Date()
                 state.sentFingerprint = fingerprint
-                saveState(state)
+                sentMarkerPersisted = saveState(state)
             }
             // A cancel/delete/pause that landed during the send
             // itself (including one the in-call gate already
@@ -1872,6 +2412,9 @@ extension WorkflowStore {
             }
             switch outcome {
             case .sent:
+                guard sentMarkerPersisted else {
+                    return persistenceAttention()
+                }
                 break
             case .cancelled:
                 return .cancelled
@@ -1880,7 +2423,7 @@ extension WorkflowStore {
                 // so retry captures a fresh baseline and sends,
                 // instead of evidence-checking a manual reply.
                 state.attemptedAt = nil
-                saveState(state)
+                _ = saveState(state)
                 return .attention(WorkflowAttention(
                     kind: .composerDraft, nodeID: nodeID, accountID: accountID,
                     message: t("workflow_composer_draft")
@@ -1889,7 +2432,7 @@ extension WorkflowStore {
                 // Definitive: the prompt never reached a composer
                 // send click on a Muse page.
                 state.attemptedAt = nil
-                saveState(state)
+                _ = saveState(state)
                 return .attention(WorkflowAttention(
                     kind: .sendFailed, nodeID: nodeID, accountID: accountID,
                     message: t(outcome == .notMusePage
@@ -1915,7 +2458,7 @@ extension WorkflowStore {
                 if !(await passSendGate(runID: runID)) {
                     return .cancelled
                 }
-                if let snapshot,
+                if let snapshot, Self.isUsableSnapshot(snapshot),
                    snapshot.status == .running
                     || snapshot.status == .waitingApproval
                     || Self.hasNewReply(
@@ -1926,7 +2469,9 @@ extension WorkflowStore {
                     state.sentAccountID = accountID
                     state.sentAt = state.attemptedAt ?? Date()
                     state.sentFingerprint = fingerprint
-                    saveState(state)
+                    guard saveState(state) else {
+                        return persistenceAttention()
+                    }
                     break
                 }
                 return .attention(WorkflowAttention(
@@ -1935,12 +2480,29 @@ extension WorkflowStore {
                 ))
             }
         }
+        // First send from a root/new-chat page creates the
+        // conversation URL only after sending; bind to it now so
+        // the wait below is conversation-bound like every other
+        // step instead of accepting any chat's reply.
+        if Self.conversationKey(state.conversationURL) == nil,
+           let snapshot = await webViewStore.workflowSnapshot(
+               accountID: accountID
+           ),
+           Self.isUsableSnapshot(snapshot),
+           Self.conversationKey(snapshot.urlString) != nil {
+            if !(await passSendGate(runID: runID)) {
+                return .cancelled
+            }
+            state.conversationURL = snapshot.urlString
+            _ = saveState(state)
+        }
         let reply = await waitForReply(
             runID: runID,
             accountID: accountID,
             nodeID: nodeID,
             baselineCount: state.baselineCount,
-            baselineText: state.baselineText
+            baselineText: state.baselineText,
+            boundConversationURL: state.conversationURL
         )
         // A cancel/delete/pause landing as the reply arrived must
         // not hand the reply to the caller, whose next step is
@@ -1956,7 +2518,8 @@ extension WorkflowStore {
         accountID: UUID,
         nodeID: String?,
         baselineCount: Int,
-        baselineText: String
+        baselineText: String,
+        boundConversationURL: String? = nil
     ) async -> ReplyOutcome {
         guard let webViewStore else {
             return .attention(WorkflowAttention(
@@ -2006,7 +2569,20 @@ extension WorkflowStore {
                 }
                 continue
             }
-            guard let snapshot else {
+            guard let snapshot, Self.isUsableSnapshot(snapshot) else {
+                // Unreadable/failed snapshot: unknown, not an idle
+                // empty page. It must not reset the stability
+                // clock, clear waitingApproval, or finish the step.
+                continue
+            }
+            // Bound to one conversation: a chat switch mid-wait
+            // must not let the other chat's reply (or its idle
+            // status) finish this step. Keep waiting; returning
+            // to the bound chat resumes acceptance, otherwise
+            // the step timeout stops for the user.
+            guard Self.snapshotMatchesConversation(
+                snapshot, boundURL: boundConversationURL
+            ) else {
                 continue
             }
             // Baseline is bound to this account + prompt by the
@@ -2062,6 +2638,10 @@ extension WorkflowStore {
             return .cancelled
         }
         if let snapshot = finalSnapshot,
+           Self.isUsableSnapshot(snapshot),
+           Self.snapshotMatchesConversation(
+               snapshot, boundURL: boundConversationURL
+           ),
            !snapshot.assistantText.isEmpty,
            snapshot.status != .running,
            snapshot.status != .waitingApproval,
@@ -2111,6 +2691,20 @@ extension WorkflowStore {
 
     private func handleAttention(runID: UUID, resolution: WorkflowResolution) async {
         guard let run = self.run(id: runID), let attention = run.attention else { return }
+        // During planning/replanning only retry, skip (to plan
+        // review), abort, replan, or manual plan text may
+        // proceed; verdict/accept-output resolutions would
+        // execute or commit nodes from an unconfirmed plan.
+        if run.phase == .planning || run.phase == .replanning {
+            switch resolution.action {
+            case .retry, .skip, .abort, .requestReplan:
+                break
+            case .manualText where attention.kind == .planParseFailed:
+                break
+            default:
+                return
+            }
+        }
         let nodeID = attention.nodeID ?? run.currentNodeID
         mutateRun(runID) { run in
             run.attention = nil
@@ -2162,6 +2756,23 @@ extension WorkflowStore {
         attention: WorkflowAttention,
         nodeID: String?
     ) async {
+        // Skipping any stop during planning/replanning skips to
+        // plan review (manual edit + explicit confirmation),
+        // never straight to executing nodes / skipping a node
+        // the plan has not confirmed yet.
+        if let phase = self.run(id: runID)?.phase,
+           phase == .planning || phase == .replanning {
+            mutateRun(runID) { run in
+                if phase == .planning, attention.kind == .planParseFailed {
+                    run.nodes = []
+                }
+                run.sendState = WorkflowSendState()
+                run.status = .planReview
+                run.phase = .executing
+                run.currentStepText = t("workflow_plan_review")
+            }
+            return
+        }
         switch attention.kind {
         case .planParseFailed:
             // Skip planning: empty graph for manual node editing.
@@ -2174,7 +2785,8 @@ extension WorkflowStore {
                 run.phase = .executing
                 run.currentStepText = t("workflow_plan_review")
             }
-        case .verdictParseFailed, .noEligibleAccount where self.run(id: runID)?.phase == .reviewing:
+        case .verdictParseFailed where self.run(id: runID)?.phase == .reviewing,
+             .noEligibleAccount where self.run(id: runID)?.phase == .reviewing:
             // Skipping review accepts the output as-is.
             if let nodeID {
                 await applyVerdict(
@@ -2286,7 +2898,8 @@ extension WorkflowStore {
                 accountID: accountID,
                 nodeID: nodeID,
                 baselineCount: state.baselineCount,
-                baselineText: state.baselineText
+                baselineText: state.baselineText,
+                boundConversationURL: state.conversationURL
             )
             await routeReplyOutcome(
                 runID: runID, nodeID: nodeID,

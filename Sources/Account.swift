@@ -227,7 +227,13 @@ struct Account: Identifiable, Codable, Equatable {
     }
 
     func matches(query: String) -> Bool {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        matches(normalizedQuery: query
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// Query already trimmed+lowercased by the caller, so a list
+    /// filter does not redo that work for every account.
+    func matches(normalizedQuery q: String) -> Bool {
         if q.isEmpty { return true }
         if name.lowercased().contains(q) { return true }
         if displayName.lowercased().contains(q) { return true }

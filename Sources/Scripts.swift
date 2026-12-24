@@ -20,6 +20,251 @@ enum InjectedScripts {
     })();
     """
 
+    /// Intercepts a[download] clicks whose href is blob: or
+    /// data: and streams the bytes to native code in base64
+    /// chunks (WKDownload cannot reliably save those URLs).
+    /// https download links are left alone so they go through
+    /// WKDownload with the account proxy/cookies; cleartext
+    /// http is upgraded to https by the navigation delegate
+    /// (ATS grants no exception -- see URLPolicy).
+    ///
+    /// Host boundary: muse.ai keeps the original behaviour,
+    /// including programmatic anchor.click() (the app itself
+    /// generates the blob after a tap elsewhere). External
+    /// https main frames are now covered too, but only for a
+    /// download the user actually asked for: a trusted click
+    /// on the anchor, or a programmatic click within 15 s of
+    /// a trusted pointer/key gesture (the common
+    /// tap-export -> generate-blob -> anchor.click() flow).
+    /// One external download consumes the gesture, so a page
+    /// cannot turn one tap into a stream of downloads; an
+    /// untrusted click with no recent gesture is blocked
+    /// outright instead of falling through to a native
+    /// WKDownload attempt. Subframes never install the hook
+    /// (forMainFrameOnly at injection, re-checked here), and
+    /// blob: URLs must belong to this page's own origin.
+    /// Native side enforces the same 32 MiB cap, accepts
+    /// messages only from an https main frame, and allows a
+    /// single concurrent external transfer.
+    ///
+    /// Failure handling: fetch() resolving is not success --
+    /// a revoked blob: URL answers !response.ok, and saving
+    /// that error body as the file would be silent
+    /// corruption, so !ok (and any fetch rejection) is
+    /// retried once, then reported to native code, which
+    /// shows a failure alert with a Retry button. Retry
+    /// re-runs the retained href/name exactly once via
+    /// window.__mlRetryFailedDownload (cleared on use and
+    /// after 2 minutes); it is the same user-initiated
+    /// download, so it needs no fresh page gesture.
+    static let downloadHookScript = """
+    (function () {
+      if (window.__mlDownloadHook) return;
+      if (window.top !== window.self) return;
+      var isMuseHost = /(^|\\.)muse\\.ai$/i.test(location.hostname);
+      if (!isMuseHost && location.protocol !== "https:") return;
+      window.__mlDownloadHook = true;
+      var MAX_SIZE = 32 * 1024 * 1024;
+      var CHUNK_SIZE = 384 * 1024;
+      var GESTURE_WINDOW_MS = 15 * 1000;
+      var RETRY_TTL_MS = 2 * 60 * 1000;
+      var lastTrustedGestureAt = 0;
+      var pendingRetry = null;
+      function handler() {
+        try { return window.webkit.messageHandlers.mlDownload; }
+        catch (e) { return null; }
+      }
+      function post(message) {
+        var h = handler();
+        if (h) h.postMessage(message);
+      }
+      function noteGesture(event) {
+        if (event && event.isTrusted) {
+          lastTrustedGestureAt = Date.now();
+        }
+      }
+      // Capture on document, registered at documentStart
+      // before page script: a tap/keypress is recorded even
+      // if the page later stops the event propagating.
+      document.addEventListener("pointerdown", noteGesture, true);
+      document.addEventListener("keydown", noteGesture, true);
+      document.addEventListener("click", noteGesture, true);
+      function hasRecentGesture() {
+        return lastTrustedGestureAt > 0
+          && Date.now() - lastTrustedGestureAt <= GESTURE_WINDOW_MS;
+      }
+      function toBase64(bytes) {
+        // Slice size must be a multiple of 3, or btoa pads each
+        // slice and the concatenated base64 is undecodable.
+        var out = "";
+        for (var i = 0; i < bytes.length; i += 32766) {
+          out += btoa(String.fromCharCode.apply(
+            null, bytes.subarray(i, i + 32766)));
+        }
+        return out;
+      }
+      function tooLargeError() {
+        var error = new Error("tooLarge");
+        error.code = "tooLarge";
+        return error;
+      }
+      async function fetchBlob(href) {
+        var lastError = null;
+        // Initial attempt plus one retry: a transient read
+        // failure should not lose the download, but a revoked
+        // blob / bad data: URL fails deterministically and
+        // must surface instead of looping.
+        for (var attempt = 0; attempt < 2; attempt++) {
+          try {
+            var response = await fetch(href);
+            if (!response.ok) {
+              var httpError = new Error(
+                "HTTP " + response.status);
+              httpError.code = "http" + response.status;
+              httpError.status = response.status;
+              throw httpError;
+            }
+            var declared = Number(
+              response.headers.get("content-length"));
+            if (declared > MAX_SIZE) throw tooLargeError();
+            var blob = await response.blob();
+            if (blob.size > MAX_SIZE) throw tooLargeError();
+            return blob;
+          } catch (e) {
+            if (e && e.code === "tooLarge") throw e;
+            lastError = e;
+            if (attempt === 0) {
+              await new Promise(function (resolve) {
+                setTimeout(resolve, 600);
+              });
+            }
+          }
+        }
+        throw lastError || new Error("fetchFailed");
+      }
+      async function send(href, name) {
+        var id = Date.now().toString(36) + "-"
+          + Math.random().toString(36).slice(2, 10);
+        var blob;
+        try {
+          blob = await fetchBlob(href);
+        } catch (e) {
+          if (e && e.code === "tooLarge") {
+            post({ type: "error", id: id, code: "tooLarge" });
+          } else {
+            pendingRetry = {
+              href: href, name: name || "",
+              expiresAt: Date.now() + RETRY_TTL_MS
+            };
+            post({
+              type: "error", id: id,
+              code: (e && e.code) || "fetchFailed",
+              status: (e && e.status) || 0
+            });
+          }
+          return;
+        }
+        pendingRetry = null;
+        try {
+          post({
+            type: "begin", id: id, name: name || "",
+            mime: blob.type || "", size: blob.size
+          });
+          var seq = 0;
+          for (var offset = 0; offset < blob.size; offset += CHUNK_SIZE) {
+            var buffer = await blob
+              .slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+            post({
+              type: "chunk", id: id, seq: seq,
+              data: toBase64(new Uint8Array(buffer))
+            });
+            seq += 1;
+          }
+          post({ type: "end", id: id });
+        } catch (e) {
+          // Begin may already have reached native code; the
+          // error aborts that partial transfer, and the
+          // retained retry starts a fresh one.
+          pendingRetry = {
+            href: href, name: name || "",
+            expiresAt: Date.now() + RETRY_TTL_MS
+          };
+          post({ type: "error", id: id, code: "fetchFailed" });
+        }
+      }
+      window.__mlRetryFailedDownload = function () {
+        var pending = pendingRetry;
+        pendingRetry = null;
+        if (!pending || Date.now() > pending.expiresAt) {
+          return false;
+        }
+        send(pending.href, pending.name);
+        return true;
+      };
+      // Returns "handled" (we took it), "blocked" (blob/data
+      // download with no user gesture behind it on an
+      // external host -- swallow it, do not fall through to
+      // native download), or "ignore" (not ours).
+      function maybeHandle(anchor, trustedDirectClick) {
+        if (!anchor || !anchor.hasAttribute
+            || !anchor.hasAttribute("download")) return "ignore";
+        var href = anchor.href || "";
+        var isBlob = href.indexOf("blob:") === 0;
+        var isData = href.indexOf("data:") === 0;
+        if (!isBlob && !isData) return "ignore";
+        if (isBlob && href.indexOf(
+              "blob:" + location.origin + "/") !== 0) {
+          // Another frame/origin's blob cannot be read from
+          // here; leave it to the native WKDownload attempt.
+          return "ignore";
+        }
+        if (!handler()) return "ignore";
+        if (!isMuseHost && !trustedDirectClick
+            && !hasRecentGesture()) {
+          return "blocked";
+        }
+        if (isBlob && href.length > 8192) return "blocked";
+        // One external download per gesture.
+        if (!isMuseHost) lastTrustedGestureAt = 0;
+        // Base64 data: expands 4/3; percent-encoded data:
+        // expands up to 3x, so its href may legitimately be
+        // longer for the same decoded size.
+        var dataLimit = /;base64,/i.test(href.substring(0, 128))
+          ? Math.ceil(MAX_SIZE * 4 / 3) + 1024
+          : MAX_SIZE * 3 + 1024;
+        if (isData && href.length > dataLimit) {
+          // Reject before fetch() materialises an oversized
+          // data: URL in memory.
+          post({
+            type: "error",
+            id: Date.now().toString(36) + "-"
+              + Math.random().toString(36).slice(2, 10),
+            code: "tooLarge"
+          });
+          return "handled";
+        }
+        send(href, anchor.getAttribute("download") || "");
+        return "handled";
+      }
+      document.addEventListener("click", function (event) {
+        var target = event.target;
+        var anchor = target && target.closest
+          ? target.closest("a[download]") : null;
+        if (!anchor) return;
+        var result = maybeHandle(
+          anchor, event.isTrusted === true);
+        if (result !== "ignore") {
+          event.preventDefault();
+        }
+      }, true);
+      var originalClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function () {
+        if (maybeHandle(this, false) !== "ignore") return;
+        return originalClick.apply(this, arguments);
+      };
+    })();
+    """
+
     /// Sets the page theme: updates the `theme` cookie on .muse.ai
     /// (preserving other JSON fields, changing only `mode`), toggles the
     /// dark/light class on <html> and sets CSS color-scheme. No reload.
@@ -57,10 +302,299 @@ enum InjectedScripts {
         """
     }
 
-    /// Auto-approve L1: watches the current page for Muse permission
-    /// approval cards and taps allow-type buttons. Behaviour rules:
-    /// priority permanent-allow > allow-with-menu > direct allow >
-    /// allow-once (after a 3s grace period) > banner review entry;
+    /// Repairs the centred header avatar on muse.ai when it
+    /// renders as a blank white disc (seen on iPhone 15 /
+    /// iOS 17.1.2: the ~60pt circle above the name plate stays
+    /// empty while the rest of the page, including the native
+    /// account-bar avatar, is fine). The size/position are the
+    /// page's own header design — nothing here shrinks a
+    /// healthy avatar. Only a strictly identified header
+    /// avatar (top of page, horizontally centred, square,
+    /// labelled muse/avatar, inside header/nav/banner, or
+    /// with a short name label directly underneath) is
+    /// touched, and only when it is actually broken:
+    /// loaded-but-invisible (a fade-in that never completed)
+    /// is forced visible; a failed load is retried once with
+    /// a cache-busting URL (srcset cleared so the retry is
+    /// not overridden); a still-broken avatar's empty
+    /// placeholder container is hidden so no white disc
+    /// covers the header, leaving the name plate alone.
+    /// A rendered size beyond any plausible header avatar
+    /// (>180px, i.e. unconstrained natural size) is capped.
+    /// Scans are debounced off DOM mutations, bounded to
+    /// header images plus the first images in DOM order, and
+    /// skipped while IME composition is active, so typing
+    /// and streaming never pay for layout reads. The direct
+    /// load/error repair path defers the same way and lets a
+    /// later scan pick the avatar up once editing ends.
+    static let headerAvatarRepairScript = """
+    (function () {
+      if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
+      if (window.__mlHeaderAvatarRepair) return;
+      window.__mlHeaderAvatarRepair = true;
+      var retried = new WeakSet();
+      var watched = new WeakSet();
+      var debounce = null;
+      var lastScanAt = 0;
+
+      function ownLabel(img) {
+        return ((img.getAttribute("alt") || "") + " "
+          + (img.getAttribute("aria-label") || "") + " "
+          + (img.getAttribute("title") || "")).toLowerCase();
+      }
+
+      function hasNameLabelBelow(img, rect) {
+        var host = img;
+        for (var up = 0; up < 3 && host.parentElement; up++) {
+          var siblings = host.parentElement.children || [];
+          for (var i = 0; i < siblings.length && i < 10; i++) {
+            var sib = siblings[i];
+            if (sib === host || sib === img) continue;
+            var text = (sib.textContent || "").trim();
+            if (!text || text.length > 24 || /\\s/.test(text)) continue;
+            var sibRect = sib.getBoundingClientRect();
+            var centerX = rect.left + rect.width / 2;
+            var sibCenterX = sibRect.left + sibRect.width / 2;
+            if (sibRect.top >= rect.bottom - 12
+                && sibRect.top <= rect.bottom + 64
+                && Math.abs(sibCenterX - centerX)
+                  <= Math.max(56, rect.width)) {
+              return true;
+            }
+          }
+          host = host.parentElement;
+        }
+        return false;
+      }
+
+      // Strict identity: geometry alone could match a message
+      // image scrolled to the top, so a muse/avatar label, a
+      // header/banner ancestor, or the name plate underneath
+      // must also agree.
+      function isHeaderAvatar(img) {
+        if (!img || img.tagName !== "IMG" || !img.isConnected) {
+          return false;
+        }
+        var rect = img.getBoundingClientRect();
+        var width = rect.width, height = rect.height;
+        if (width < 36 || height < 36) return false;
+        if (Math.max(width, height) / Math.min(width, height) > 1.4) {
+          return false;
+        }
+        if (rect.top < -20 || rect.top > 140) return false;
+        var viewportWidth = window.innerWidth || 0;
+        if (!viewportWidth) return false;
+        var centerX = rect.left + width / 2;
+        if (Math.abs(centerX - viewportWidth / 2)
+            > viewportWidth * 0.18) return false;
+        var label = ownLabel(img);
+        if (label.indexOf("muse") !== -1
+            || label.indexOf("avatar") !== -1) return true;
+        if (img.closest("header, nav, [role='banner']")) return true;
+        return hasNameLabelBelow(img, rect);
+      }
+
+      function hidePlaceholder(img) {
+        // Hide the highest empty, avatar-sized ancestor (the
+        // white disc), never an ancestor carrying text such
+        // as the name plate.
+        var rect = img.getBoundingClientRect();
+        var target = img;
+        var node = img.parentElement;
+        for (var depth = 0; node && depth < 4; depth++) {
+          var nodeRect = node.getBoundingClientRect();
+          var text = (node.textContent || "").trim();
+          if (text.length > 0) break;
+          if (nodeRect.width > rect.width * 1.7 + 16
+              || nodeRect.height > rect.height * 1.7 + 16) break;
+          target = node;
+          node = node.parentElement;
+        }
+        try {
+          target.style.setProperty("display", "none", "important");
+        } catch (e) {}
+      }
+
+      function retryLoad(img) {
+        retried.add(img);
+        var src = img.currentSrc || img.src || "";
+        if (src.indexOf("https:") !== 0) {
+          // blob:/data: cannot be re-fetched; a broken one
+          // stays broken, so drop the placeholder.
+          hidePlaceholder(img);
+          return;
+        }
+        try {
+          img.removeAttribute("srcset");
+          if (img.parentElement
+              && img.parentElement.tagName === "PICTURE") {
+            var sources = img.parentElement
+              .querySelectorAll("source[srcset]");
+            for (var i = 0; i < sources.length; i++) {
+              sources[i].removeAttribute("srcset");
+            }
+          }
+          var url = new URL(src, location.href);
+          url.searchParams.set("ml_avatar_retry", String(Date.now()));
+          img.src = url.href;
+        } catch (e) {
+          hidePlaceholder(img);
+          return;
+        }
+        setTimeout(function () { repair(img); }, 8000);
+      }
+
+      // Same editing guard scan() uses: IME composition, or a
+      // focused editable element (composer), means layout reads
+      // would stall the input session.
+      function editingActive() {
+        var ae = document.activeElement;
+        return !!((window.__mlIME && window.__mlIME.composing)
+            || (ae && (ae.isContentEditable
+                       || ae.tagName === "TEXTAREA"
+                       || ae.tagName === "INPUT")));
+      }
+
+      function repair(img) {
+        // Load/error events (and the retry/watch timers) call
+        // repair() directly, bypassing scan()'s guard: each call
+        // does several getBoundingClientRect reads, and a page
+        // streaming images while the user types fired them
+        // synchronously under the keyboard. Defer instead:
+        // schedule() re-runs scan(), which re-checks the guard
+        // and, once editing ends, collects header images first,
+        // so a deferred header avatar is still repaired.
+        if (editingActive()) {
+          schedule(2500);
+          return;
+        }
+        try {
+          if (!isHeaderAvatar(img)) return;
+          var rect = img.getBoundingClientRect();
+          if (rect.width > 180 || rect.height > 180) {
+            // Unconstrained natural size, not header design.
+            img.style.setProperty("max-width", "128px", "important");
+            img.style.setProperty("max-height", "128px", "important");
+            img.style.setProperty("object-fit", "cover", "important");
+          }
+          if (img.complete && img.naturalWidth > 0) {
+            // Loaded but blank: the page's fade-in never
+            // completed (onLoad raced hydration/cache).
+            var style = window.getComputedStyle(img);
+            if (parseFloat(style.opacity) < 0.99
+                || style.visibility === "hidden") {
+              img.style.setProperty("opacity", "1", "important");
+              img.style.setProperty(
+                "visibility", "visible", "important");
+            }
+            return;
+          }
+          if (img.complete && img.naturalWidth === 0
+              && (img.currentSrc || img.src)) {
+            if (retried.has(img)) hidePlaceholder(img);
+            else retryLoad(img);
+            return;
+          }
+          // Still loading: give a slow proxy time, then treat
+          // a never-completing load like a failed one.
+          if (!watched.has(img)) {
+            watched.add(img);
+            setTimeout(function () {
+              if (!img.isConnected) return;
+              if (img.complete && img.naturalWidth > 0) {
+                repair(img);
+              } else if (!retried.has(img)) {
+                retryLoad(img);
+              } else {
+                hidePlaceholder(img);
+              }
+            }, 15000);
+          }
+        } catch (e) {}
+      }
+
+      function scan() {
+        if (document.hidden) return;
+        // Min interval: streaming mutations used to re-run the
+        // layout-reading scan every 900ms for the page's whole
+        // life. The header avatar cannot change that fast; the
+        // load/error listeners still repair a late avatar at once.
+        var now = Date.now();
+        if (now - lastScanAt < 2500) {
+          schedule(2500 - (now - lastScanAt));
+          return;
+        }
+        if (editingActive()) {
+          schedule(2500);
+          return;
+        }
+        lastScanAt = now;
+        var seen = new Set();
+        var candidates = [];
+        function collect(list, cap) {
+          for (var i = 0; i < list.length
+               && candidates.length < cap; i++) {
+            if (!seen.has(list[i])) {
+              seen.add(list[i]);
+              candidates.push(list[i]);
+            }
+          }
+        }
+        collect(document.querySelectorAll(
+          "header img, nav img, [role='banner'] img"), 24);
+        collect(document.images || [], 24);
+        for (var i = 0; i < candidates.length; i++) {
+          repair(candidates[i]);
+        }
+      }
+
+      function schedule(delay) {
+        if (debounce) clearTimeout(debounce);
+        debounce = setTimeout(scan, delay || 900);
+      }
+
+      // A load finishing after a scan (slow avatar CDN) gets
+      // the loaded-but-invisible check immediately.
+      document.addEventListener("load", function (event) {
+        if (event.target && event.target.tagName === "IMG") {
+          repair(event.target);
+        }
+      }, true);
+      document.addEventListener("error", function (event) {
+        if (event.target && event.target.tagName === "IMG") {
+          repair(event.target);
+        }
+      }, true);
+      try {
+        var observer = new MutationObserver(function () {
+          schedule(2500);
+        });
+        observer.observe(document.documentElement, {
+          childList: true, subtree: true
+        });
+      } catch (e) {}
+      scan();
+      setTimeout(scan, 2600);
+      setTimeout(scan, 6000);
+    })();
+    """
+
+    /// Auto-approve: watches the current page for Muse permission
+    /// approval cards and taps allow-type buttons, risk-tiered by
+    /// the card's own copy (not just the button label). Only a
+    /// card that explicitly describes a low-risk read-only action
+    /// (read / view / list / search) is auto-granted; high-risk
+    /// cards (run a command, delete, send, write, network,
+    /// permanent/session grants, credentials, ...) and cards
+    /// whose risk cannot be determined from their text are left
+    /// for the user, however the button is labelled. Behaviour
+    /// rules: priority allow-once > allow-with-menu > direct
+    /// allow > banner review entry (review only opens details and
+    /// grants nothing, so it may be tapped on any card; the risk
+    /// tier recorded then governs the menu it opens); permanent /
+    /// always / session-wide grants are NEVER auto-tapped (a
+    /// standing permission is the user's own decision, not an
+    /// automation default);
     /// deny/negation-type buttons (Disallow, Don't allow, 不允许)
     /// are never tapped and take priority over allow patterns;
     /// allow/approve/review labels are only tapped inside a
@@ -86,9 +620,14 @@ enum InjectedScripts {
         debounce: null,
         lastTapAt: 0,
         allowMenuUntil: 0,
+        // Risk tier of the card whose review/menu button we last
+        // tapped; a portal menu loses the card text, so its items
+        // inherit this tier instead of qualifying on label alone.
+        menuRisk: "unknown",
         attempts: new WeakMap(),
         firstSeen: new WeakMap(),
         composing: false,
+        lastScanAt: 0,
         lastEditingScanAt: 0,
         lastInputAt: 0,
         labelCache: null,
@@ -104,7 +643,7 @@ enum InjectedScripts {
       // DENY is checked first, so negation always wins.
       var DENY = /(\\bdisallow\\w*\\b|\\bdisapprove\\w*\\b|\\bdeny\\b|\\bdenies\\b|\\breject\\w*\\b|\\bdecline\\w*\\b|\\brefuse\\w*\\b|\\bblock\\b|\\bcancel\\b|\\bdon'?t\\b|\\bdo not\\b|\\bnever allow\\b|\\bnot now\\b|\\bno thanks\\b|^no\\b|^否$|^不$|拒绝|不允许|不要允许|暂不允许|禁止|否决|驳回|取消|不同意|不批准|不授权|不要|暂不)/i;
       var STRONG_DENY = /(\\bdisallow\\w*\\b|\\bdisapprove\\w*\\b|\\bdeny\\b|\\breject\\w*\\b|\\bdecline\\w*\\b|\\brefuse\\w*\\b|\\bdon'?t allow\\b|\\bdo not allow\\b|\\bnever allow\\b|拒绝|不允许|不要允许|不同意|不批准|驳回)/i;
-      var PERMANENT = /(^.{0,12}?\\b(always allow|allow always|allow permanently|permanently allow|permanent allow|remember (this|my choice|my decision|and allow))\\b|永久允许|始终允许|总是允许|一直允许|以后都允许|记住选择|记住并允许)/i;
+      var PERMANENT = /(^.{0,16}?\\b(always allow|allow always|always approve|approve always|allow permanently|permanently allow|permanent allow|allow all|approve all|allow for (this|the) (session|conversation|chat)|for (this|the) (session|conversation|chat)|don'?t ask again|do not ask again|never ask|remember (this|my choice|my decision|and allow))\\b|永久允许|始终允许|总是允许|一直允许|以后都允许|全部允许|允许全部|本次会话|本会话|不要再问|不再询问|记住选择|记住并允许)/i;
       var ALLOW_ONCE = /(^.{0,12}?\\b(allow once|only once|just once|allow this time|this time only|allow for now)\\b|允许一次|只允许一次|只允许本次|仅一次|仅本次|本次允许)/i;
       var ALLOW = /(^.{0,12}?\\b(allow|approve|grant)\\b|^.{0,6}(确认允许|允许|批准|同意|授权))/i;
       var REVIEW = /(^.{0,12}?\\breview\\b|^.{0,6}(审核|查看请求|查看权限|查看申请|查看审批))/i;
@@ -115,7 +654,26 @@ enum InjectedScripts {
       // forms only (permission/approval/authorization, 权限/审批),
       // never the button verbs themselves, so a button cannot
       // supply its own context.
-      var CONTEXT_TEXT = /(\\bpermissions?\\b|\\bauthori[sz]ation\\b|\\bapproval\\b|\\brequesting (permission|approval|access|authorization)\\b|\\brequests? (permission|approval|access|authorization)\\b|\\basking for (permission|approval|access)\\b|\\bwants to (access|use|run|execute|open|read|write|send|connect|call|modify|delete|create)\\b|\\bneeds your (approval|permission)\\b|\\bawaiting (review|approval)\\b|\\bpending (approval|review)\\b|\\bapprove this\\b|权限|审批|批准请求|请求批准|需要批准|等待批准|待批准|授权请求|请求授权|申请授权|请求访问|申请访问)/i;
+      // Note: "wants to run/execute/send/delete/write/..." is
+      // deliberately NOT qualifying context. Those verbs describe
+      // the risky action itself; treating them as approval copy
+      // auto-granted exactly the cards that needed a human. Such
+      // a card can still qualify via permission nouns or a deny
+      // counterpart, and then the risk tier below blocks the tap.
+      var CONTEXT_TEXT = /(\\bpermissions?\\b|\\bauthori[sz]ation\\b|\\bapproval\\b|\\brequesting (permission|approval|access|authorization)\\b|\\brequests? (permission|approval|access|authorization)\\b|\\basking for (permission|approval|access)\\b|\\bwants to (access|use|open|read|view|list|search)\\b|\\bneeds your (approval|permission)\\b|\\bawaiting (review|approval)\\b|\\bpending (approval|review)\\b|\\bapprove this\\b|权限|审批|批准请求|请求批准|需要批准|等待批准|待批准|授权请求|请求授权|申请授权|请求访问|申请访问)/i;
+      // Risk tier from the card's own text (button labels already
+      // stripped by contextText). High risk wins over low: a card
+      // that mentions both reading and writing is a writing card.
+      // Anything not explicitly read-only is "unknown" and is
+      // never auto-granted either.
+      var HIGH_RISK = /(\\b(run|running|execute|executing|execution|command|shell|bash|terminal|delete|deleting|remove|removing|erase|destroy|send|sending|post|posting|publish|share|sharing|upload|download|write|writing|edit|editing|modify|create|creating|move|rename|install|connect|network|https?|api|pay|payment|purchase|password|credentials?|token|secret|permanent|permanently|always|session)\\b|执行|命令|终端|删除|移除|发送|发布|分享|上传|下载|写入|编辑|修改|创建|移动|重命名|安装|连接|网络|支付|购买|密码|凭据|令牌|密钥|永久|始终|会话)/i;
+      var LOW_RISK = /(\\b(read|reading|view|viewing|list|listing|search|searching|look up|lookup)\\b|只读|读取|查看|列出|搜索|检索)/i;
+      function riskOf(text) {
+        if (!text) return "unknown";
+        if (HIGH_RISK.test(text)) return "high";
+        if (LOW_RISK.test(text)) return "low";
+        return "unknown";
+      }
       // Cookie/notification/settings contexts never qualify, even
       // with an Allow/Deny pair or dialog semantics.
       var EXCLUDE_CONTEXT = /(\\bcookies?\\b|\\bnotifications?\\b|\\bsettings\\b|\\bpreferences\\b|\\bconsent\\b|\\bcamera\\b|\\bmicrophone\\b|\\blocation\\b|\\bcontacts\\b|\\bphotos\\b|\\banalytics\\b|\\btracking\\b|通知|设置|偏好|摄像头|麦克风|定位|通讯录|相册)/i;
@@ -207,46 +765,67 @@ enum InjectedScripts {
       // permission/approval copy or attributes, dialog semantics,
       // or a strong deny counterpart beside explanatory text. A
       // menu opened by our own context-verified tap also qualifies
-      // briefly, since portal menus lose the card context.
-      // Cookie/notification/settings contexts never qualify.
-      function inApprovalContext(el) {
+      // briefly, since portal menus lose the card context, but it
+      // inherits that card's risk tier. Cookie/notification/
+      // settings contexts never qualify.
+      // Returns { text, risk, viaMenu } or null. The text is the
+      // widest qualifying ancestor copy (bounded), because the
+      // first qualifying ancestor may be only a header ("Permission
+      // request") while the action description sits outside it;
+      // ancestor text is a superset, so widening can only add risk
+      // signals, and high risk wins in riskOf.
+      function approvalCard(el) {
         if (Date.now() < state.allowMenuUntil &&
             el.closest('[role="menu"], [data-radix-popper-content-wrapper]')) {
-          return true;
+          return { text: "", risk: state.menuRisk || "unknown", viaMenu: true };
         }
-        if (attrContext(el)) return true;
+        // The button's own attributes never qualify it: an
+        // aria-label like "Allow permission" would otherwise
+        // supply its own approval context anywhere on the page.
         var node = el.parentElement;
+        var best = null;
         for (var depth = 0; node && depth < 10; depth++) {
           var tag = node.tagName;
           if (tag === "BODY" || tag === "HTML" || tag === "MAIN" ||
               tag === "NAV" || tag === "HEADER" || tag === "FOOTER" ||
               tag === "ASIDE") break;
-          var isDialog = false;
-          try {
-            isDialog = node.matches('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
-          } catch (e) {}
           var text = contextText(node);
           if (text === null) {
-            // Too large to be one card: only dialog semantics or
-            // explicit permission attributes can still qualify it.
-            if (isDialog) {
+            // Too large to be one card: only explicit permission
+            // attributes plus permission copy in its head can
+            // still qualify it. Dialog semantics alone never
+            // qualify (any payment/settings dialog has them).
+            if (best !== null) break;
+            if (attrContext(node)) {
               var head = (node.textContent || "").substring(0, 2500);
-              return !EXCLUDE_CONTEXT.test(head);
+              if (CONTEXT_TEXT.test(head) &&
+                  !EXCLUDE_CONTEXT.test(head)) {
+                return { text: head, risk: riskOf(head), viaMenu: false };
+              }
             }
-            if (attrContext(node)) return true;
           } else {
             var excluded = EXCLUDE_CONTEXT.test(text);
             var hasContext = CONTEXT_TEXT.test(text);
             var hasPair = text.length >= 10 &&
                           hasStrongDenyCounterpart(node, el);
-            var qualifies = isDialog || hasContext || hasPair ||
-                            attrContext(node);
-            if (excluded && qualifies) return false;
-            if (qualifies) return true;
+            var qualifies = hasContext || hasPair ||
+                            (attrContext(node) && (hasContext || hasPair));
+            if (excluded && qualifies) {
+              // An excluded wider ancestor does not undo a card
+              // already found inside it; with no card yet, the
+              // excluded context wins outright.
+              if (best !== null) break;
+              return null;
+            }
+            if (qualifies) {
+              best = text;
+              if (text.length > 1000) break;
+            }
           }
           node = node.parentElement;
         }
-        return false;
+        if (best === null) return null;
+        return { text: best, risk: riskOf(best), viaMenu: false };
       }
 
       // Label-only category: no layout, no ancestor reads. This
@@ -258,14 +837,15 @@ enum InjectedScripts {
         // must never fall through to the allow patterns below.
         if (DENY.test(label)) return 0;
         if (EXCLUDE_LABEL.test(label)) return 0;
-        if (PERMANENT.test(label)) return 1;
-        if (ALLOW_ONCE.test(label)) return 4;
+        // Permanent/session-wide grants are never auto-tapped.
+        if (PERMANENT.test(label)) return 0;
+        if (ALLOW_ONCE.test(label)) return 1;
         if (ALLOW.test(label)) {
           var hasMenu = el.getAttribute("aria-haspopup") === "menu" ||
                         el.getAttribute("aria-haspopup") === "true";
           return hasMenu ? 2 : 3;
         }
-        if (REVIEW.test(label)) return 5;
+        if (REVIEW.test(label)) return 4;
         return 0;
       }
 
@@ -316,11 +896,30 @@ enum InjectedScripts {
           if (inRecordArea(el)) continue;
           if (!isVisible(el)) continue;
           // A matching label alone is not enough: arbitrary page
-          // Allow/Review buttons are never tapped.
-          if (!inApprovalContext(el)) continue;
-          result.push({ el: el, category: category });
+          // Allow/Review buttons are never tapped, and a grant
+          // (categories 1-3) additionally requires the card text
+          // to describe an explicitly low-risk read-only action.
+          // High-risk and unknown-risk cards are left for the
+          // user. Review (4) grants nothing by itself, so it may
+          // open any card's details; the recorded tier then
+          // governs whatever menu it opens.
+          var card = approvalCard(el);
+          if (!card) continue;
+          if (category !== 4 && card.risk !== "low") continue;
+          result.push({ el: el, category: category, risk: card.risk });
         }
         result.sort(function (a, b) { return a.category - b.category; });
+        // Allow-once wins outright: when a one-time grant is on
+        // offer, a plain (standing) Allow beside it is not a
+        // fallback if the one-time tap fails.
+        var hasOnce = result.some(function (item) {
+          return item.category === 1;
+        });
+        if (hasOnce) {
+          result = result.filter(function (item) {
+            return item.category === 1;
+          });
+        }
         return result;
       }
 
@@ -330,18 +929,27 @@ enum InjectedScripts {
         var attempts = state.attempts.get(el) || 0;
         if (attempts >= 3) return false;
         // Re-check right before tapping, same cheap-to-expensive
-        // order as candidates().
-        if (labelCategoryOf(el) === 0) return false;
+        // order as candidates(): negation/permanent labels first
+        // (labelCategoryOf), then the card's risk tier, so a card
+        // whose copy changed since the scan cannot slip a grant.
+        var category = labelCategoryOf(el);
+        if (category === 0) return false;
         if (inRecordArea(el)) return false;
         if (!isVisible(el)) return false;
-        if (!inApprovalContext(el)) return false;
+        var card = approvalCard(el);
+        if (!card) return false;
+        if (category !== 4 && card.risk !== "low") return false;
         state.attempts.set(el, attempts + 1);
         state.lastTapAt = now;
         // A menu this verified tap opens may render in a portal
-        // without the card context; let its items qualify briefly.
-        if (el.getAttribute("aria-haspopup") === "menu" ||
+        // without the card context; let its items qualify briefly,
+        // inheriting this card's risk tier (a high/unknown card's
+        // menu items still cannot auto-grant).
+        if (category === 4 ||
+            el.getAttribute("aria-haspopup") === "menu" ||
             el.getAttribute("aria-haspopup") === "true") {
           state.allowMenuUntil = now + 6000;
+          state.menuRisk = card.risk;
         }
         el.click();
         return true;
@@ -349,6 +957,12 @@ enum InjectedScripts {
 
       function scan() {
         if (!state.running || document.hidden) return;
+        // Global min interval coalesces the mutation debounce,
+        // the interval tick and the post-tap rescan, which could
+        // otherwise stack three full button scans back to back.
+        var scanNow = Date.now();
+        if (scanNow - state.lastScanAt < 700) return;
+        state.lastScanAt = scanNow;
         // Fully paused while the user is actively typing /
         // composing; the 2.5s interval (and the next mutation
         // debounce) retries once input settles, so an approval
@@ -365,16 +979,10 @@ enum InjectedScripts {
         var now = Date.now();
         for (var i = 0; i < list.length; i++) {
           var item = list[i];
-          if (item.category === 4) {
-            // Allow-once only after a grace period, so a better option
-            // (permanent/menu) has a chance to appear first.
-            var seen = state.firstSeen.get(item.el);
-            if (!seen) { state.firstSeen.set(item.el, now); continue; }
-            if (now - seen < 3000) continue;
-          }
           if (tap(item.el)) {
-            // After opening a menu, rescan shortly for its items.
-            setTimeout(scan, 450);
+            // After opening a menu, rescan shortly for its items
+            // (past the 700ms scan throttle above).
+            setTimeout(scan, 750);
             return;
           }
         }
@@ -384,13 +992,20 @@ enum InjectedScripts {
         if (state.debounce) clearTimeout(state.debounce);
         // Typing mutations land past the input-pause window
         // instead of waking a scan that would only bounce off it.
-        state.debounce = setTimeout(scan, inputPaused() ? 1700 : 800);
+        state.debounce = setTimeout(scan, inputPaused() ? 1700 : 1200);
       }
 
       state.observer = new MutationObserver(schedule);
       state.observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
-      state.timer = setInterval(scan, 2500);
-      scan();
+      // Mutation debounce is the primary trigger; the interval is
+      // only a backstop for cards that appear without a DOM
+      // mutation we observe, so it can run slower than 2.5s.
+      state.timer = setInterval(scan, 4000);
+      // First scan is deferred, not immediate: injection happens
+      // on selection/page-finish, exactly when the page (and
+      // possibly the keyboard) is busiest. A card already on
+      // screen is still picked up within ~1s.
+      state.debounce = setTimeout(scan, 900);
     })();
     """
 
@@ -517,19 +1132,17 @@ enum InjectedScripts {
       // No keydown listener: capture-phase JS keyboard listener makes
       // every keystroke a synchronous round trip (IME stutter, iOS 17).
       document.addEventListener("click", state.clickHandler, true);
-      try {
-        state.observer = new MutationObserver(function () {
-          if (state.debounce) clearTimeout(state.debounce);
-          state.debounce = setTimeout(touch, 1500);
-        });
-        state.observer.observe(document.documentElement, { childList: true, subtree: true });
-      } catch (e) {}
+      // No MutationObserver: it fired on every streaming DOM
+      // batch on every probed account just to stamp
+      // lastActivityAt, which no native consumer reads. Fetch /
+      // EventSource / send-click touches remain.
       window.__mlTaskProbeSnapshot = function () {
         try {
           var buttons = document.querySelectorAll('button, [role="button"]');
           var waiting = false;
           var runningMarker = false;
           for (var i = 0; i < buttons.length; i++) {
+            if (waiting && runningMarker) break;
             var button = buttons[i];
             var label = labelOf(button);
             if (!label || label.length > 80) continue;
@@ -2181,7 +2794,7 @@ enum InjectedScripts {
 
         try {
           var scriptNodes = document.querySelectorAll("script");
-          var totalBudget = 3000000;
+          var totalBudget = 1500000;
           var collected = 0;
           for (var s = 0; s < scriptNodes.length && collected < totalBudget; s++) {
             var raw = scriptNodes[s].textContent || "";
@@ -2198,7 +2811,7 @@ enum InjectedScripts {
           var html = document.documentElement
             ? (document.documentElement.outerHTML || "") : "";
           stats.htmlSize = html.length;
-          if (html.length > 4000000) html = html.substring(0, 4000000);
+          if (html.length > 1500000) html = html.substring(0, 1500000);
           scanSource(html, 1);
         } catch (e) {}
 
@@ -2958,6 +3571,7 @@ enum InjectedScripts {
     /// evaluateJavaScript payload modest for multi-MB files.
     static let feedBeginScript = """
     (function () {
+      if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "lost";
       window.__museFeedChunks = [];
       return "ready";
     })();
@@ -2967,6 +3581,7 @@ enum InjectedScripts {
         // Base64 alphabet needs no escaping inside a JS string.
         return """
         (function () {
+          if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "lost";
           if (!window.__museFeedChunks) return "lost";
           window.__museFeedChunks.push("\(base64Chunk)");
           return "ok";
@@ -2987,6 +3602,7 @@ enum InjectedScripts {
         (function () {
           var fileName = \(nameLiteral);
           var mimeType = \(mimeLiteral);
+          if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "notfound";
           try {
             var chunks = window.__museFeedChunks;
             if (!chunks || chunks.length === 0) return "notfound";
@@ -3094,6 +3710,7 @@ enum InjectedScripts {
 
     static let feedCleanupScript = """
     (function () {
+      if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "lost";
       window.__museFeedChunks = null;
       return "cleaned";
     })();
@@ -3113,6 +3730,7 @@ enum InjectedScripts {
         (function () {
           var text = \(literal);
           var marker = \(marker);
+          if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "notfound";
           try {
             var ime = window.__mlIME;
             if (ime && (ime.composing || Date.now() - ime.lastCompositionEndAt < 250)) return "busy";
@@ -3138,6 +3756,18 @@ enum InjectedScripts {
             if (existingTrimmed && existingTrimmed.indexOf(marker) !== 0) {
               return "draft";
             }
+            // Bind this dispatch to this exact composer element;
+            // the send script only clicks a send button in the
+            // same container while this composer still holds
+            // the workflow marker text.
+            try {
+              var tagged = document.querySelectorAll(
+                '[data-ml-workflow-composer="1"]');
+              for (var t = 0; t < tagged.length; t++) {
+                tagged[t].removeAttribute("data-ml-workflow-composer");
+              }
+              target.setAttribute("data-ml-workflow-composer", "1");
+            } catch (e) {}
             target.focus();
             if (target.tagName === "TEXTAREA" || target.tagName === "INPUT") {
               var prototype = target.tagName === "TEXTAREA"
@@ -3179,6 +3809,7 @@ enum InjectedScripts {
     /// "notfound".
     static let workflowSendScript = """
     (function () {
+      if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "notfound";
       try {
         var ime = window.__mlIME;
         if (ime && (ime.composing || Date.now() - ime.lastCompositionEndAt < 250)) return "busy";
@@ -3195,7 +3826,35 @@ enum InjectedScripts {
           var style = window.getComputedStyle(el);
           return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
         }
-        var buttons = document.querySelectorAll('button, [role="button"]');
+        // Only the composer the fill step tagged, still holding
+        // the workflow marker, may be sent from; only send
+        // buttons inside its container qualify. A global
+        // last-send-button search could submit a different
+        // composer/dialog than the one that was filled.
+        var composer = document.querySelector(
+          '[data-ml-workflow-composer="1"]');
+        if (!composer || !composer.isConnected) return "notfound";
+        var composerText = composer.tagName === "TEXTAREA" ||
+              composer.tagName === "INPUT"
+            ? (composer.value || "")
+            : (composer.innerText || composer.textContent || "");
+        if (composerText.indexOf("[ML-WORKFLOW]") === -1) {
+          return "notfound";
+        }
+        var scope = composer;
+        var buttons = [];
+        for (var up = 0; up < 8 && scope.parentElement; up++) {
+          scope = scope.parentElement;
+          buttons = scope.querySelectorAll('button, [role="button"]');
+          var hasSend = false;
+          for (var q = 0; q < buttons.length; q++) {
+            if (/^(send|send message|submit|发送|发送消息)$/i
+                  .test(labelOf(buttons[q]))) { hasSend = true; break; }
+          }
+          if (hasSend) break;
+          buttons = [];
+        }
+        if (!buttons.length) return "notfound";
         var disabledMatch = false;
         // Last matching button wins: the composer send control sits
         // after message-level action buttons in DOM order.
@@ -3222,18 +3881,26 @@ enum InjectedScripts {
     /// latest assistant message text. Assistant candidates come from
     /// role/testid-marked nodes first; the fallback is the last
     /// substantial block inside the conversation log region. Sidebar,
-    /// header, nav and composer content are excluded. Bounded and
-    /// fail-open; returns a JSON string.
+    /// header, nav and composer content are excluded. Bounded;
+    /// returns a JSON string. A failed read is marked
+    /// `ok: false` / `error: "snapshot_failed"` instead of
+    /// masquerading as a genuinely empty page (fresh chat), so
+    /// callers must treat it as unknown, never as evidence that
+    /// nothing was sent or that no reply exists.
     static let workflowSnapshotScript = """
     (function () {
       var result = {
-        status: "unknown", assistantText: "", assistantCount: 0,
+        ok: true,
+        status: "unknown", probeInstalled: false,
+        assistantText: "", assistantCount: 0,
         lastCodeText: "", composerLength: 0,
-        title: document.title || "", url: location.href
+        title: (document.title || "").substring(0, 160),
+        url: (location.href || "").substring(0, 2048)
       };
       try {
         try {
           if (typeof window.__mlTaskProbeSnapshot === "function") {
+            result.probeInstalled = true;
             var probe = JSON.parse(window.__mlTaskProbeSnapshot());
             if (probe && probe.status) result.status = probe.status;
           }
@@ -3254,67 +3921,109 @@ enum InjectedScripts {
           }
           return false;
         }
-        function collect(selector) {
+        // Candidate elements only, no text reads: this runs every
+        // ~3s while a workflow waits, and the old version read
+        // innerText (forced layout) of EVERY message node, capped
+        // at 80k chars each, just to keep the last one. Only the
+        // last candidate's text is read below; counting and the
+        // marker search use textContent (no layout) and stop at
+        // the marker, which sits near the end of the thread.
+        function candidates(nodes) {
+          var nodeSet = new Set();
+          for (var i = 0; i < nodes.length; i++) nodeSet.add(nodes[i]);
+          // Containers that merely wrap another candidate are
+          // dropped by marking candidate ancestors, O(n x depth)
+          // instead of the old O(n^2) contains() cross-check.
+          var wraps = new Set();
+          for (var i = 0; i < nodes.length; i++) {
+            var parent = nodes[i].parentElement;
+            while (parent) {
+              if (nodeSet.has(parent)) wraps.add(parent);
+              parent = parent.parentElement;
+            }
+          }
           var out = [];
-          var nodes = document.querySelectorAll(selector);
           for (var i = 0; i < nodes.length; i++) {
             var el = nodes[i];
-            if (inExcludedArea(el)) continue;
-            var text = clean(el.innerText || el.textContent || "", 80000);
-            if (text.length < 2) continue;
-            // Skip containers that merely wrap another candidate.
-            var wraps = false;
-            for (var j = 0; j < nodes.length; j++) {
-              if (j !== i && el.contains(nodes[j])) { wraps = true; break; }
-            }
-            if (wraps) continue;
-            out.push(text);
+            if (wraps.has(el) || inExcludedArea(el)) continue;
+            if ((el.textContent || "").trim().length < 2) continue;
+            out.push(el);
           }
           return out;
         }
-        var texts = collect(
+        // Index of the last candidate carrying the workflow
+        // prompt marker, scanning backwards so the common case
+        // (marker in the latest user turn) reads one or two
+        // nodes, not the whole thread.
+        function markerIndex(els) {
+          for (var m = els.length - 1; m >= 0; m--) {
+            if ((els[m].textContent || "").indexOf("[ML-WORKFLOW]") > -1) {
+              return m;
+            }
+          }
+          return -1;
+        }
+        var els = candidates(document.querySelectorAll(
           '[data-role="assistant"], [data-author="assistant"], ' +
           '[data-testid*="assistant" i], [class*="assistant-message" i]'
-        );
-        if (texts.length === 0) {
-          texts = collect('[data-message-item="true"], [data-testid*="message" i]');
+        ));
+        if (els.length > 0) {
+          // Assistant-only nodes never contain the user-turn
+          // marker, so slice by document order instead: replies
+          // at/before the last workflow prompt (e.g. a skipped
+          // node's late reply) are history, not this step's.
+          var markerEls = document.querySelectorAll(
+            '[data-message-item="true"], [data-testid*="message" i]');
+          var lastMarker = null;
+          for (var k = markerEls.length - 1; k >= 0; k--) {
+            if ((markerEls[k].textContent || "")
+                  .indexOf("[ML-WORKFLOW]") > -1) {
+              lastMarker = markerEls[k];
+              break;
+            }
+          }
+          if (lastMarker) {
+            els = els.filter(function (el) {
+              return !!(lastMarker.compareDocumentPosition(el) &
+                        Node.DOCUMENT_POSITION_FOLLOWING);
+            });
+          }
+        }
+        if (els.length === 0) {
+          els = candidates(document.querySelectorAll(
+            '[data-message-item="true"], [data-testid*="message" i]'
+          ));
           // Message items include the user's own turns; when the
           // workflow prompt marker is visible, everything up to and
           // including it is history, the reply is after it.
-          var markerIndex = -1;
-          for (var m = texts.length - 1; m >= 0; m--) {
-            if (texts[m].indexOf("[ML-WORKFLOW]") === 0 ||
-                texts[m].indexOf("[ML-WORKFLOW]") > -1) { markerIndex = m; break; }
-          }
-          if (markerIndex >= 0) {
-            texts = texts.slice(markerIndex + 1);
-          }
+          var mi = markerIndex(els);
+          if (mi >= 0) els = els.slice(mi + 1);
         }
-        if (texts.length === 0) {
+        if (els.length === 0) {
           var log = document.querySelector('[role="log"], main');
           if (log) {
-            var blocks = log.querySelectorAll('article, [class*="message" i]');
-            var fallback = [];
-            for (var b = 0; b < blocks.length; b++) {
-              if (inExcludedArea(blocks[b])) continue;
-              var blockText = clean(blocks[b].innerText || "", 80000);
-              if (blockText.length >= 2) fallback.push(blockText);
-            }
-            var lastMarker = -1;
-            for (var f = fallback.length - 1; f >= 0; f--) {
-              if (fallback[f].indexOf("[ML-WORKFLOW]") > -1) { lastMarker = f; break; }
-            }
-            texts = lastMarker >= 0 ? fallback.slice(lastMarker + 1) : fallback;
+            els = candidates(
+              log.querySelectorAll('article, [class*="message" i]')
+            );
+            var fm = markerIndex(els);
+            if (fm >= 0) els = els.slice(fm + 1);
           }
         }
-        result.assistantCount = texts.length;
-        if (texts.length > 0) {
-          result.assistantText = texts[texts.length - 1];
+        result.assistantCount = els.length;
+        if (els.length > 0) {
+          // The one innerText read: line breaks matter for the
+          // reply the engine parses, and it is a single node.
+          var last = els[els.length - 1];
+          result.assistantText = clean(
+            last.innerText || last.textContent || "", 80000
+          );
         }
         var codes = document.querySelectorAll('pre code, pre');
         for (var c = codes.length - 1; c >= 0; c--) {
           if (inExcludedArea(codes[c])) continue;
-          var codeText = clean(codes[c].innerText || codes[c].textContent || "", 80000);
+          // textContent, not innerText: <pre> preserves its
+          // formatting either way, without forcing layout.
+          var codeText = clean(codes[c].textContent || "", 80000);
           if (codeText.indexOf("{") > -1 || codeText.indexOf("[") > -1) {
             result.lastCodeText = codeText;
             break;
@@ -3326,10 +4035,21 @@ enum InjectedScripts {
         if (composer) {
           var value = composer.tagName === "TEXTAREA" || composer.tagName === "INPUT"
             ? (composer.value || "")
-            : (composer.innerText || "");
+            : (composer.textContent || "");
           result.composerLength = value.trim().length;
         }
-      } catch (e) {}
+      } catch (e) {
+        // Distinguishable failure, not an empty page: discard any
+        // partial reads so no caller can mistake this for a fresh
+        // chat / no-reply snapshot.
+        return JSON.stringify({
+          ok: false, error: "snapshot_failed",
+          status: "unknown", probeInstalled: result.probeInstalled,
+          assistantText: "", assistantCount: 0,
+          lastCodeText: "", composerLength: 0,
+          title: result.title, url: result.url
+        });
+      }
       return JSON.stringify(result);
     })();
     """

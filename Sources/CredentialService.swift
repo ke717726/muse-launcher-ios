@@ -280,8 +280,19 @@ enum CredentialService {
 
     /// Re-injects pending session cookies before the account's first
     /// navigation after import/relaunch, then clears the pending copy.
-    /// Returns false when pending data exists but could not be cleared;
-    /// the caller should not navigate in that case (replay protection).
+    ///
+    /// The pending copy is deleted only after the cookies are
+    /// provably in the data store: either they already are (exact
+    /// name/domain/path/value match on read-back, with a usable
+    /// session cookie when one is pending), or injection followed
+    /// by the same read-back verification succeeds. Every failure
+    /// — undecodable data, nothing usable to replay, a cookie that
+    /// cannot be constructed, a read-back mismatch, or the delete
+    /// itself failing — keeps the pending copy for the next retry
+    /// and returns false; the caller must not navigate then
+    /// (replay protection). Deleting on failure would silently
+    /// lose the imported login, which is the one thing pending
+    /// storage exists to prevent.
     /// @MainActor for the same WebKit threading reason as restoreCookies.
     @MainActor
     static func applyPendingCookies(for accountID: UUID) async -> Bool {
@@ -291,28 +302,106 @@ enum CredentialService {
         guard let decoded = try? JSONDecoder().decode(
             [CredentialArchive.ArchiveCookie].self, from: data
         ) else {
-            return KeychainHelper.delete(account: accountID.uuidString)
+            // Undecodable is not proof the login is gone: a
+            // future build may read what this one cannot. Keep
+            // the only copy and stay blocked rather than delete.
+            return false
         }
         // Replay only what pending storage is for: unexpired
         // session cookies on muse domains. Anything else found
         // here (older build stored every cookie, tampered item)
-        // is dropped, not injected.
+        // is not injected — but its presence means the pending
+        // copy cannot be verified as applied, so it is kept.
         let now = Date()
-        let cookies = Array(decoded.filter { cookie in
+        let filtered = decoded.filter { cookie in
             cookie.isSession
                 && CookieService.isMuseCookieDomain(cookie.domain)
                 && (cookie.expiresUnixSeconds.map {
                     Date(timeIntervalSince1970: $0) > now
                 } ?? true)
-        }.prefix(1000))
-        let existing = await CookieService.allCookies(for: accountID)
-        if !CookieService.hasUsableSessionCookie(existing) {
-            for archiveCookie in cookies {
-                if let cookie = httpCookie(from: archiveCookie) {
-                    await CookieService.setCookie(cookie, for: accountID)
+        }
+        // Dedupe by identity, last copy wins (the store keeps
+        // one cookie per identity, so verifying against a
+        // duplicate set could never pass).
+        var byIdentity: [String: CredentialArchive.ArchiveCookie] = [:]
+        for cookie in filtered {
+            byIdentity[
+                cookie.domain.lowercased() + "\u{1}" + cookie.path
+                    + "\u{1}" + cookie.name
+            ] = cookie
+        }
+        let cookies = Array(byIdentity.values)
+        guard !cookies.isEmpty, cookies.count <= 1000 else {
+            // Nothing verifiable to replay (empty, all expired /
+            // off-domain, or over the importer's own cap). An
+            // already-usable session in the store is the one
+            // proof that makes the pending copy redundant;
+            // without it, keep pending and stay blocked.
+            let existing = await CookieService.allCookies(for: accountID)
+            guard CookieService.hasUsableSessionCookie(existing) else {
+                return false
+            }
+            return KeychainHelper.delete(account: accountID.uuidString)
+        }
+
+        func isVerified(in storeCookies: [HTTPCookie]) -> Bool {
+            let allPresent = cookies.allSatisfy { expected in
+                storeCookies.contains {
+                    $0.name == expected.name
+                        && $0.domain.lowercased() == expected.domain.lowercased()
+                        && $0.path == expected.path
+                        && $0.value == expected.value
                 }
             }
+            guard allPresent else { return false }
+            // When the session cookie itself is pending, it must
+            // also be usable (right domain, unexpired), not
+            // merely present.
+            if cookies.contains(where: {
+                $0.name == CookieService.sessionCookieName
+            }) {
+                return CookieService.hasUsableSessionCookie(storeCookies)
+            }
+            return true
         }
+
+        // Already applied (the persistent store kept the imported
+        // session across relaunch): verified by exact read-back,
+        // so the pending copy may go without re-injecting. An
+        // existing session that does not match pending exactly is
+        // NOT treated as proof — pending is injected below and
+        // verified, so a different/stale login never causes the
+        // imported copy to be discarded unapplied.
+        let existing = await CookieService.allCookies(for: accountID)
+        if isVerified(in: existing) {
+            return KeychainHelper.delete(account: accountID.uuidString)
+        }
+
+        // Construct every cookie before injecting any: a cookie
+        // that cannot be built fails the whole replay with
+        // pending kept, instead of silently skipping it and
+        // deleting the copy anyway.
+        var httpCookies: [HTTPCookie] = []
+        httpCookies.reserveCapacity(cookies.count)
+        for archiveCookie in cookies {
+            guard let cookie = httpCookie(from: archiveCookie) else {
+                return false
+            }
+            httpCookies.append(cookie)
+        }
+        for cookie in httpCookies {
+            await CookieService.setCookie(cookie, for: accountID)
+        }
+        let readBack = await CookieService.allCookies(for: accountID)
+        guard isVerified(in: readBack) else {
+            // Injection did not land (store dropped/rejected a
+            // cookie): keep pending for the retry rebuild.
+            return false
+        }
+        // Verified in the store; only now may pending be deleted.
+        // A failed delete keeps it and returns false, so the
+        // caller stays blocked and the retry re-verifies (exact
+        // match above) and retries the delete.
         return KeychainHelper.delete(account: accountID.uuidString)
     }
 

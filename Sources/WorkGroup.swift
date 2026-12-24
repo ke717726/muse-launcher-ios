@@ -25,7 +25,14 @@ struct WorkGroup: Identifiable, Codable, Equatable {
     }
 
     func matches(query: String, memberNames: [String]) -> Bool {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        matches(
+            normalizedQuery: query
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            memberNames: memberNames
+        )
+    }
+
+    func matches(normalizedQuery q: String, memberNames: [String]) -> Bool {
         if q.isEmpty { return true }
         if name.lowercased().contains(q) { return true }
         if tags.contains(where: { $0.lowercased().contains(q) }) { return true }

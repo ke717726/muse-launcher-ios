@@ -4,6 +4,20 @@ import Foundation
 import UIKit
 import WebKit
 
+/// Load progress for the selected account, isolated in its own
+/// observable: progress ticks arrive up to ~10x/sec while loading,
+/// and publishing them through WebViewStore redrew the whole
+/// ContentView (toolbar, account bar, every BrowserWebView
+/// representable) per tick. Only the thin progress-bar view
+/// observes this; nil hides the bar.
+@MainActor
+final class NavigationProgressModel: ObservableObject {
+    @Published private(set) var value: Double?
+    func update(_ newValue: Double?) {
+        if value != newValue { value = newValue }
+    }
+}
+
 struct BrowserNavigationState: Equatable {
     var canGoBack = false
     var canGoForward = false
@@ -27,7 +41,12 @@ final class WebViewStore: ObservableObject {
     /// the selected account's state is published below; other
     /// accounts remain readable via navigationState(for:).
     private var navigationStates: [UUID: BrowserNavigationState] = [:]
+    /// Selected account's navigation state WITHOUT live progress:
+    /// `progress` in the published copy is pinned to 0 and the
+    /// real value flows through `progressModel`, so a progress-only
+    /// tick never republishes this (and never redraws ContentView).
     @Published private(set) var selectedNavigationState = BrowserNavigationState()
+    let progressModel = NavigationProgressModel()
     @Published private(set) var terminatedAccountIDs: Set<UUID> = []
     /// Why an account's first load was withheld (fail-closed proxy
     /// / pending-cookie cleanup failure). Set in makeWebView,
@@ -74,10 +93,22 @@ final class WebViewStore: ObservableObject {
     /// Hash of the proxy settings+password each live web view was built
     /// with; a mismatch forces a rebuild so the new proxy takes effect.
     private var appliedProxyFingerprints: [UUID: String] = [:]
+    /// Latest proxy fingerprint this store has been told about
+    /// per account (via invalidateStaleProxyWebViews / webView /
+    /// makeWebView), as opposed to the fingerprint a live page
+    /// was built with above. The hidden Meta probe re-checks
+    /// both against the fingerprint it started under, so a
+    /// configuration change that has not rebuilt the source page
+    /// yet still aborts the probe instead of letting it keep
+    /// loading under the old configuration.
+    private var latestKnownProxyFingerprints: [UUID: String] = [:]
     /// Incremented by explicit loads so a pending initial navigation
     /// cannot overwrite a conversation the user just opened.
     private var loadGenerations: [UUID: Int] = [:]
     private var taskProbeDeferred = false
+    private var autoApproveDeferred = false
+    private var autoApprovePendingRestartID: UUID?
+    private var keyboardVisibilityCancellable: AnyCancellable?
     /// Account whose page currently has auto-approve / task probe
     /// started by applyAutoApprove/applyTaskProbe, so applying
     /// only ever touches the selected account plus the previously
@@ -101,20 +132,65 @@ final class WebViewStore: ObservableObject {
             guard oldValue != selectedAccountID else { return }
             if let old = oldValue, let previous = webViews[old] {
                 previous.resignTextInputIfNeeded()
+                // A hidden page must not keep playing media (the
+                // second live web view otherwise decodes audio/
+                // video invisibly). JS is deliberately NOT paused:
+                // task-board/workflow probes run on the background
+                // account by design.
+                previous.pauseAllMediaPlayback(completionHandler: nil)
             }
             publishSelectedNavigationState()
             applyAutoApprove(); applyTaskProbe()
         }
     }
 
+    init() {
+        // Stop an already-injected auto-approve scanner the
+        // moment the keyboard comes up (its interval/mutation
+        // scans otherwise keep running under typing, only
+        // throttled), and restart it once the keyboard is gone.
+        // KeyboardActivityCenter is MainActor-isolated and emits
+        // synchronously from setVisible on the main thread, so
+        // the stop lands in the same turn as willShow. The
+        // emitted value is passed through explicitly: @Published
+        // subscribers run before the stored value flips.
+        keyboardVisibilityCancellable = KeyboardActivityCenter.shared
+            .$isVisible
+            .dropFirst()
+            .sink { [weak self] visible in
+                MainActor.assumeIsolated {
+                    self?.handleKeyboardVisibilityChange(visible)
+                }
+            }
+    }
+
     /// Republishes the selected account's stored navigation state
     /// (empty when nothing is selected / it has no state yet).
     private func publishSelectedNavigationState() {
-        let state = selectedAccountID.flatMap { navigationStates[$0] }
+        var state = selectedAccountID.flatMap { navigationStates[$0] }
             ?? BrowserNavigationState()
+        // Progress goes to the isolated model; the published
+        // state only changes on back/forward/loading/URL flips.
+        let progress = state.progress
+        state.progress = 0
         if selectedNavigationState != state {
             selectedNavigationState = state
         }
+        progressModel.update(
+            state.isLoading && progress < 1
+                ? min(1, max(0, progress.isFinite ? progress : 0))
+                : nil
+        )
+    }
+
+    /// Pauses media in every live page (app backgrounding). JS
+    /// timers are left alone; iOS suspends the process anyway.
+    func pauseAllMedia() {
+        for webView in webViews.values {
+            webView.pauseAllMediaPlayback(completionHandler: nil)
+        }
+        hiddenMetaReservation?.webView
+            .pauseAllMediaPlayback(completionHandler: nil)
     }
 
     private func setLoadBlockedReason(_ reason: LoadBlockedReason?, for accountID: UUID) {
@@ -124,9 +200,26 @@ final class WebViewStore: ObservableObject {
         // Mirror onto the delegate so its termination/refresh
         // recovery paths fail closed too, not just load().
         delegates[accountID]?.loadBlocked = reason != nil
+        // A newly blocked account must not keep a hidden Meta
+        // probe loading: its data store proxy configuration is
+        // being torn down (or was never usable), so continuing
+        // could go direct. The probe's own re-checks are the
+        // backstop; this stops the in-flight load now.
+        if reason != nil {
+            cancelHiddenMeta(accountID: accountID, reason: "load-blocked")
+        }
     }
     var taskBoardEnabled: Bool = false {
         didSet { if oldValue != taskBoardEnabled { applyTaskProbe() } }
+    }
+    /// App language, mirrored onto delegates for download alerts.
+    var languageMode: LanguageMode = .system {
+        didSet {
+            guard oldValue != languageMode else { return }
+            for delegate in delegates.values {
+                delegate.languageMode = languageMode
+            }
+        }
     }
     /// Called after a page finishes loading (login-state refresh etc.).
     var onPageFinished: ((UUID) -> Void)?
@@ -136,15 +229,23 @@ final class WebViewStore: ObservableObject {
 
     func webView(for account: Account) -> WKWebView {
         touch(account.id)
+        let currentFingerprint = proxyFingerprint(for: account)
+        latestKnownProxyFingerprints[account.id] = currentFingerprint
         if let existingWebView = webViews[account.id] {
-            if appliedProxyFingerprints[account.id] == proxyFingerprint(for: account) {
+            if appliedProxyFingerprints[account.id] == currentFingerprint {
                 return existingWebView
             }
             // Proxy changed: rebuild so the new configuration is set on
             // the data store before the replacement web view loads.
+            // removeWebView cancels a running hidden Meta probe for
+            // this account first: it shares the source data store,
+            // so it must not keep loading (old proxy, new proxy, or
+            // direct while blocked) across the change.
             let resumeURL = existingWebView.url
                 ?? queuedLoadURLs[account.id] ?? resumeURLs[account.id]
-            removeWebView(for: account.id)
+            removeWebView(
+                for: account.id, hiddenMetaCancelReason: "proxy-changed"
+            )
             return makeWebView(for: account, initialURL: resumeURL ?? Self.homeURL)
         }
         return makeWebView(for: account, initialURL: resumeURLs[account.id] ?? Self.homeURL)
@@ -161,6 +262,30 @@ final class WebViewStore: ObservableObject {
     /// the new configuration on the same page. Evicted accounts
     /// have no live view and need nothing.
     func invalidateStaleProxyWebViews(accounts: [Account]) {
+        // Record every account's current fingerprint and cancel
+        // a running hidden Meta probe whose account's proxy
+        // configuration changed (or whose account is gone),
+        // including the selected account: its visible page is
+        // rebuilt by webView(for:) right after this, but the
+        // hidden probe shares the data store and must stop
+        // before that rebuild rewrites its proxy configuration,
+        // not whenever its next poll happens to notice.
+        for account in accounts {
+            latestKnownProxyFingerprints[account.id] =
+                proxyFingerprint(for: account)
+        }
+        if let reservation = hiddenMetaReservation {
+            if let account = accounts.first(where: {
+                $0.id == reservation.accountID
+            }) {
+                if reservation.proxyFingerprint
+                    != latestKnownProxyFingerprints[account.id] {
+                    cancelHiddenMeta(reason: "proxy-changed")
+                }
+            } else {
+                cancelHiddenMeta(reason: "account-removed")
+            }
+        }
         for account in accounts where account.id != selectedAccountID {
             guard let webView = webViews[account.id],
                   appliedProxyFingerprints[account.id]
@@ -168,7 +293,9 @@ final class WebViewStore: ObservableObject {
                 continue
             }
             if let url = webView.url { resumeURLs[account.id] = url }
-            removeWebView(for: account.id)
+            removeWebView(
+                for: account.id, hiddenMetaCancelReason: "proxy-changed"
+            )
             recentAccountIDs.removeAll { $0 == account.id }
         }
     }
@@ -239,7 +366,15 @@ final class WebViewStore: ObservableObject {
         // blocked) instead of dropping the user back home.
         let resumeURL = webViews[account.id]?.url
             ?? queuedLoadURLs[account.id] ?? resumeURLs[account.id]
-        removeWebView(for: account.id)
+        // A rebuild rewrites the shared data store's proxy
+        // configuration; a hidden probe running under the old
+        // one is cancelled by removeWebView/makeWebView rather
+        // than carried across.
+        latestKnownProxyFingerprints[account.id] =
+            proxyFingerprint(for: account)
+        removeWebView(
+            for: account.id, hiddenMetaCancelReason: "proxy-changed"
+        )
         return makeWebView(for: account, initialURL: resumeURL ?? Self.homeURL)
     }
 
@@ -255,6 +390,19 @@ final class WebViewStore: ObservableObject {
     }
 
     private func makeWebView(for account: Account, initialURL: URL) -> WKWebView {
+        // Final guard before this account's data-store proxy
+        // configuration is rewritten below: a hidden Meta probe
+        // shares that store, so one running under a different
+        // fingerprint is cancelled here even if a rebuild path
+        // forgot to cancel it first. (Same-fingerprint rebuilds
+        // still cancel via removeWebView's source-removed path.)
+        let currentFingerprint = proxyFingerprint(for: account)
+        latestKnownProxyFingerprints[account.id] = currentFingerprint
+        if let reservation = hiddenMetaReservation,
+           reservation.accountID == account.id,
+           reservation.proxyFingerprint != currentFingerprint {
+            cancelHiddenMeta(reason: "proxy-changed")
+        }
         if memoryWarningObserver == nil {
             memoryWarningObserver = NotificationCenter.default.addObserver(
                 forName: UIApplication.didReceiveMemoryWarningNotification,
@@ -308,10 +456,14 @@ final class WebViewStore: ObservableObject {
         } else {
             dataStore.proxyConfigurations = []
         }
-        appliedProxyFingerprints[account.id] = proxyFingerprint(for: account)
+        appliedProxyFingerprints[account.id] = currentFingerprint
         configuration.websiteDataStore = dataStore
         configuration.allowsInlineMediaPlayback = true
-        configuration.mediaTypesRequiringUserActionForPlayback = []
+        // No autoplay: [] let any page start audio/video (and its
+        // decoder) unprompted, including in the hidden second web
+        // view. A tap on the page's own play control still counts
+        // as the required user action.
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         installUserScripts(on: configuration.userContentController)
@@ -345,6 +497,15 @@ final class WebViewStore: ObservableObject {
             }
         )
         delegate.onTerminated = { [weak self] id in Task { @MainActor in self?.terminatedAccountIDs.insert(id) } }
+        delegate.languageMode = languageMode
+        // blob:/data: download hook posts here; registered before
+        // the initial-load task navigates, removed in
+        // removeWebView. The user script itself is (re)installed
+        // by installUserScripts, including on theme changes.
+        webView.configuration.userContentController.add(
+            delegate,
+            name: BrowserWebViewDelegate.downloadMessageHandlerName
+        )
         // Block may already be set (unusable proxy) before the
         // delegate exists; later changes sync via the setter.
         // Until the initial-load task below issues the first
@@ -412,13 +573,32 @@ final class WebViewStore: ObservableObject {
         navigationStates[accountID] ?? BrowserNavigationState()
     }
 
-    func removeWebView(for accountID: UUID) {
+    func removeWebView(
+        for accountID: UUID,
+        hiddenMetaCancelReason: String = "source-removed"
+    ) {
+        // The hidden Meta probe is bound to this account's live
+        // page and data store: tearing the source down (proxy
+        // rebuild, eviction, deletion) abandons the probe now
+        // instead of leaving it loading under a configuration
+        // that is being replaced. Its poll loops observe the
+        // cancellation and tear the hidden page down.
+        cancelHiddenMeta(
+            accountID: accountID, reason: hiddenMetaCancelReason
+        )
         if let webView = webViews.removeValue(forKey: accountID) {
             webView.stopLoading()
             webView.evaluateJavaScript(InjectedScripts.autoApproveStopScript, completionHandler: nil)
             webView.evaluateJavaScript(InjectedScripts.taskProbeStopScript, completionHandler: nil)
             webView.navigationDelegate = nil
             webView.uiDelegate = nil
+            // The controller retains the message handler; drop it
+            // so the delegate dies with this web view and a dying
+            // page cannot start a download transfer.
+            webView.configuration.userContentController
+                .removeScriptMessageHandler(
+                    forName: BrowserWebViewDelegate.downloadMessageHandlerName
+                )
             webView.removeFromSuperview()
         }
         delegates.removeValue(forKey: accountID)
@@ -438,6 +618,9 @@ final class WebViewStore: ObservableObject {
         if taskProbePendingRestartID == accountID {
             taskProbePendingRestartID = nil
         }
+        if autoApprovePendingRestartID == accountID {
+            autoApprovePendingRestartID = nil
+        }
         // The pending initial-load task for the removed view
         // aborts on its generation/identity guard; a queued load
         // survives as the resume target for the next creation.
@@ -456,7 +639,10 @@ final class WebViewStore: ObservableObject {
         if hiddenMetaReservation?.accountID == accountID {
             cancelHiddenMeta(reason: "account-removed")
         }
-        removeWebView(for: accountID)
+        removeWebView(
+            for: accountID, hiddenMetaCancelReason: "account-removed"
+        )
+        latestKnownProxyFingerprints.removeValue(forKey: accountID)
         resumeURLs.removeValue(forKey: accountID)
         queuedLoadURLs.removeValue(forKey: accountID)
         initialLoadPending.remove(accountID)
@@ -529,9 +715,26 @@ final class WebViewStore: ObservableObject {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         ))
+        // blob:/data: a[download] hook; must be reinstalled here
+        // because removeAllUserScripts above wipes it on every
+        // theme change. Click-only, no input observers.
+        controller.addUserScript(WKUserScript(
+            source: InjectedScripts.downloadHookScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
         // Apply the current theme as early as possible on each document.
         controller.addUserScript(WKUserScript(
             source: InjectedScripts.themeScript(dark: themeDark),
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
+        // Blank header-avatar repair; must be reinstalled here
+        // because removeAllUserScripts above wipes it on every
+        // theme change. Muse-host only, debounced scans, no
+        // input observers (see InjectedScripts).
+        controller.addUserScript(WKUserScript(
+            source: InjectedScripts.headerAvatarRepairScript,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
@@ -551,14 +754,65 @@ final class WebViewStore: ObservableObject {
         }
     }
 
+    /// Keyboard show stops the injected auto-approve scanner
+    /// (see applyAutoApprove); keyboard hide schedules its
+    /// restart through the idle wait instead of re-injecting
+    /// the large start script inside the hide animation. A
+    /// switch/off/remove in between clears the pending restart,
+    /// so nothing restarts for an account no longer desired.
+    private func handleKeyboardVisibilityChange(_ visible: Bool) {
+        if visible {
+            applyAutoApprove(keyboardVisible: true)
+        } else if autoApprovePendingRestartID != nil {
+            scheduleAutoApproveDeferred()
+        }
+    }
+
+    /// One deferred auto-approve replay at a time: waits for
+    /// the keyboard to go idle (30s cap, then re-defers via
+    /// applyAutoApprove if it is still up) and re-derives the
+    /// desired account, so a switch/off in between wins.
+    private func scheduleAutoApproveDeferred() {
+        if autoApproveDeferred { return }
+        autoApproveDeferred = true
+        Task { @MainActor [weak self] in
+            await KeyboardActivityCenter.shared.waitUntilIdle(timeout: 30)
+            guard let self else { return }
+            self.autoApproveDeferred = false
+            let pending = self.autoApprovePendingRestartID
+            self.autoApprovePendingRestartID = nil
+            self.applyAutoApprove(restarting: pending)
+        }
+    }
+
     /// L1 runs only on the currently selected (foreground)
     /// account. Touches at most two web views: stops the
     /// previously applied account when it is no longer desired,
     /// starts the selected one when newly desired or when its
     /// page just finished (restarting: navigation wiped the
     /// injected script). All other web views are left alone.
-    private func applyAutoApprove(restarting restartedID: UUID? = nil) {
+    ///
+    /// While the keyboard is visible the scanner does not run
+    /// at all: an already-injected instance is stopped with
+    /// the (small) stop script -- the start script's own
+    /// input pause only throttles its interval/mutation scans,
+    /// which still competed with typing on iOS 17 -- and a
+    /// restart is pending until the keyboard hides. Trade-off
+    /// of stopping instead of pausing in-page (which would
+    /// need Scripts cooperation): the restart re-injects the
+    /// start script, resetting its per-element attempt counts
+    /// and menu state, and an approval card that appears while
+    /// typing is only tapped after the keyboard goes away.
+    /// `keyboardVisible` is the value emitted by
+    /// KeyboardActivityCenter's publisher, whose subscribers
+    /// run before the stored flag flips; nil reads the flag.
+    private func applyAutoApprove(
+        restarting restartedID: UUID? = nil,
+        keyboardVisible: Bool? = nil
+    ) {
         let desiredID = autoApproveLevel >= 1 ? selectedAccountID : nil
+        // Stopping is never deferred (turning L1 off / switching
+        // away must take effect at once); only STARTING is, below.
         if let appliedID = autoApproveAppliedAccountID, appliedID != desiredID {
             webViews[appliedID]?.evaluateJavaScript(
                 InjectedScripts.autoApproveStopScript,
@@ -567,16 +821,42 @@ final class WebViewStore: ObservableObject {
             autoApproveAppliedAccountID = nil
         }
         guard let desiredID, let webView = webViews[desiredID] else {
-            if desiredID == nil { autoApproveAppliedAccountID = nil }
+            if desiredID == nil {
+                autoApproveAppliedAccountID = nil
+                autoApprovePendingRestartID = nil
+            }
             return
         }
-        if autoApproveAppliedAccountID != desiredID || restartedID == desiredID {
-            webView.evaluateJavaScript(
-                InjectedScripts.autoApproveStartScript,
-                completionHandler: nil
-            )
-            autoApproveAppliedAccountID = desiredID
+        if keyboardVisible ?? KeyboardActivityCenter.shared.isVisible {
+            // Stop the running instance now (also covers a
+            // page-finish restart landing mid-typing: the stop
+            // is a no-op on the fresh document) and remember
+            // to restart once the keyboard hides. Evaluating
+            // the large start script is deferred, mirroring
+            // applyTaskProbe.
+            if autoApproveAppliedAccountID == desiredID
+                || restartedID == desiredID {
+                webView.evaluateJavaScript(
+                    InjectedScripts.autoApproveStopScript,
+                    completionHandler: nil
+                )
+                autoApproveAppliedAccountID = nil
+            }
+            autoApprovePendingRestartID = desiredID
+            scheduleAutoApproveDeferred()
+            return
         }
+        guard autoApproveAppliedAccountID != desiredID
+                || restartedID == desiredID
+                || autoApprovePendingRestartID == desiredID else {
+            return
+        }
+        autoApprovePendingRestartID = nil
+        webView.evaluateJavaScript(
+            InjectedScripts.autoApproveStartScript,
+            completionHandler: nil
+        )
+        autoApproveAppliedAccountID = desiredID
     }
 
     /// Same targeted shape as applyAutoApprove: probe runs on
@@ -585,7 +865,19 @@ final class WebViewStore: ObservableObject {
     /// (TaskBoard/workflow snapshot probes start the probe on
     /// their own accounts directly and are unaffected.)
     private func applyTaskProbe(restarting restartedID: UUID? = nil) {
-        if KeyboardActivityCenter.shared.isVisible, taskBoardEnabled {
+        // K4: no taskBoardEnabled condition on the deferral.
+        // With it, toggling the board OFF (or a page finish /
+        // account switch) while typing fell through and
+        // evaluated the stop script in every live page under
+        // the input session; deferring unconditionally lets
+        // the wake-up re-derive the then-current enabled state
+        // and desired account, so an off-toggle still stops
+        // every copy -- just after the keyboard goes idle
+        // (30s cap, re-deferred while it stays up) instead of
+        // mid-keystroke. The already-running probe wrappers
+        // stay in place during that wait; they were running
+        // before the toggle either way.
+        if KeyboardActivityCenter.shared.isVisible {
             if let restartedID { taskProbePendingRestartID = restartedID }
             if taskProbeDeferred { return }
             taskProbeDeferred = true
@@ -602,6 +894,22 @@ final class WebViewStore: ObservableObject {
         taskProbeDeferred = false
         taskProbePendingRestartID = nil
         let desiredID = taskBoardEnabled ? selectedAccountID : nil
+        if !taskBoardEnabled {
+            // Board off: recycle the probe everywhere, not just on
+            // the selected account. TaskBoard.refresh installs it
+            // on non-selected live pages too, and those copies
+            // (fetch/EventSource wrappers) otherwise lived on
+            // indefinitely after the feature was turned off.
+            // At most maxLiveWebViews pages, and only on toggle.
+            for webView in webViews.values {
+                webView.evaluateJavaScript(
+                    InjectedScripts.taskProbeStopScript,
+                    completionHandler: nil
+                )
+            }
+            taskProbeAppliedAccountID = nil
+            return
+        }
         if let appliedID = taskProbeAppliedAccountID, appliedID != desiredID {
             webViews[appliedID]?.evaluateJavaScript(
                 InjectedScripts.taskProbeStopScript,
@@ -687,6 +995,12 @@ final class WebViewStore: ObservableObject {
     func fillComposer(accountID: UUID, text: String) async -> Bool {
         guard let webView = webViews[accountID] else { return false }
         for attempt in 0..<12 {
+            // Never inject text into an external page the user
+            // navigated to while this was retrying.
+            guard webViews[accountID] === webView,
+                  URLPolicy.isMuseHost(webView.url?.host) else {
+                return false
+            }
             if attempt > 0 {
                 try? await Task.sleep(nanoseconds: 700_000_000)
             }
@@ -722,6 +1036,14 @@ final class WebViewStore: ObservableObject {
         // Raw chunk size is a multiple of 3 so base64 chunks join
         // without padding in the middle.
         let chunkSize = 384 * 1024
+        // Bound to the exact page the transfer starts on: any
+        // navigation (especially to an external site) aborts
+        // instead of streaming file chunks into that page.
+        func stillBoundPage(_ boundURL: URL?) -> Bool {
+            webViews[accountID] === webView
+                && URLPolicy.isMuseHost(webView.url?.host)
+                && webView.url == boundURL
+        }
         for round in 0..<3 {
             if round > 0 {
                 try? await Task.sleep(nanoseconds: 900_000_000)
@@ -731,6 +1053,7 @@ final class WebViewStore: ObservableObject {
                   URLPolicy.isMuseHost(host) else {
                 continue
             }
+            let boundURL = webView.url
             let began = try? await webView.evaluateJavaScript(
                 InjectedScripts.feedBeginScript
             )
@@ -740,6 +1063,10 @@ final class WebViewStore: ObservableObject {
             while offset < data.count {
                 while KeyboardActivityCenter.shared.isVisible, !Task.isCancelled {
                     await KeyboardActivityCenter.shared.waitUntilIdle(timeout: 5)
+                }
+                guard stillBoundPage(boundURL) else {
+                    sent = false
+                    break
                 }
                 let end = min(offset + chunkSize, data.count)
                 let chunk = data.subdata(in: offset..<end)
@@ -759,7 +1086,7 @@ final class WebViewStore: ObservableObject {
                 if attempt > 0 {
                     try? await Task.sleep(nanoseconds: 700_000_000)
                 }
-                guard webViews[accountID] === webView else { break }
+                guard stillBoundPage(boundURL) else { break }
                 let verdict = try? await webView.evaluateJavaScript(
                     InjectedScripts.feedAssembleScript(
                         fileName: fileName,
@@ -781,7 +1108,12 @@ final class WebViewStore: ObservableObject {
                 }
             }
         }
-        _ = try? await webView.evaluateJavaScript(InjectedScripts.feedCleanupScript)
+        if webViews[accountID] === webView,
+           URLPolicy.isMuseHost(webView.url?.host) {
+            _ = try? await webView.evaluateJavaScript(
+                InjectedScripts.feedCleanupScript
+            )
+        }
         return nil
     }
 
@@ -794,6 +1126,46 @@ final class WebViewStore: ObservableObject {
         var lastCodeText: String = ""
         var composerLength: Int = 0
         var urlString: String = ""
+        /// True only when the page script actually read the
+        /// page (`ok: true`, no error marker, well-typed core
+        /// fields, still on a Muse host). A failed JS read,
+        /// unparseable result or non-Muse page yields an
+        /// invalid snapshot whose evidence fields stay at
+        /// their empty defaults: composerLength 0 / count 0 /
+        /// empty text there mean "could not read", never
+        /// "composer cleared / nothing sent / no reply".
+        /// Callers must check this before treating any field
+        /// as evidence (WorkflowEngine's isUsableSnapshot
+        /// heuristic remains as a second guard).
+        var isValid: Bool = false
+    }
+
+    /// Per-field cap for the two snapshot text fields. The
+    /// page script returns up to 80k chars of each; keeping
+    /// all of it meant every ~3s workflow poll retained,
+    /// compared (baseline / last-text stability) and finally
+    /// handed the engine up to 160k chars. 20k per field is
+    /// far beyond a normal reply while bounding that cost.
+    /// The TAIL is kept: streaming appends at the end, so
+    /// change/stability detection and the latest verdict text
+    /// survive truncation. Trade-offs: the head of a >20k
+    /// reply/code block is lost (a leading PASS/REWORK keyword
+    /// or the opening of a >20k JSON block may be cut, making
+    /// it unparseable), edits confined to the dropped head
+    /// are invisible to the comparison, and a baseline
+    /// persisted by an older build (80k prefix) compares
+    /// unequal once after upgrade. Note this bounds only the
+    /// native side: the script still returns 80k per field
+    /// across the JS bridge, and its own cap keeps the head,
+    /// so for a >80k message this tail is not the message's
+    /// true end -- fixing that needs the script to slice
+    /// before returning (Scripts.swift, not changed here).
+    private static let workflowSnapshotTextLimit = 20_000
+
+    private static func workflowSnapshotTail(_ text: String) -> String {
+        text.count <= workflowSnapshotTextLimit
+            ? text
+            : String(text.suffix(workflowSnapshotTextLimit))
     }
 
     enum WorkflowSendOutcome: Equatable {
@@ -811,28 +1183,140 @@ final class WebViewStore: ObservableObject {
     }
 
     /// Installs the task probe (idempotent) and reads one workflow
-    /// snapshot. Returns nil when the account has no live web view.
+    /// snapshot. Returns nil when the account has no live web view,
+    /// and never runs the snapshot script while the keyboard is
+    /// up -- on ANY account, selected included: the script scans
+    /// message candidates and reads the last assistant node's
+    /// innerText (forced layout), and running that on every ~3s
+    /// workflow poll stalls the input session, worst of all on
+    /// the selected page the user is actually typing in. Nil is
+    /// the deferral signal, never an empty page: every caller
+    /// already treats nil as "could not read" -- the reply/recovery
+    /// polls skip the round and retry on the next one, baseline
+    /// capture stops for the user instead of baselining against a
+    /// fabricated empty page, send verification keeps polling and
+    /// otherwise reports sendNotConfirmed, and a nil baseline in
+    /// `workflowSend` only disables count-growth evidence.
+    ///
+    /// Selected visible page + keyboard up is the one case that
+    /// waits instead of returning nil at once (bounded, 30s --
+    /// the same keyboard budget as `workflowSend`'s fill/click
+    /// and the probe deferrals): `waitForPageReady`'s settle
+    /// deadline and the baseline capture that follows it would
+    /// otherwise both read nil while the user is mid-message on
+    /// the workflow's own page and stop the step as not-ready,
+    /// even though the page is live. Waiting here gives those
+    /// callers the real snapshot the moment typing ends; if the
+    /// keyboard is still up at the cap (or the task is
+    /// cancelled, or the page was replaced during the wait) the
+    /// result is nil and the callers' existing nil handling
+    /// decides. Non-selected / hidden pages return nil
+    /// immediately, so a background workflow poll never parks
+    /// behind typing on another account. Note the wait does not
+    /// extend WorkflowEngine's wall-clock step deadline -- a
+    /// reply wait that spends the cap typing still counts that
+    /// time; it only stops the heavy read and the false
+    /// not-ready stop. A live page that could not be read
+    /// (non-Muse host, JS failure marker, unparseable/malformed
+    /// result) returns an invalid snapshot (`isValid == false`,
+    /// empty evidence fields, URL only) instead of masquerading
+    /// as an empty page.
     func workflowSnapshot(accountID: UUID) async -> WorkflowPageSnapshot? {
         guard let webView = webViews[accountID] else { return nil }
-        _ = try? await webView.evaluateJavaScript(InjectedScripts.taskProbeStartScript)
-        guard webViews[accountID] === webView,
-              let raw = try? await webView.evaluateJavaScript(
-                  InjectedScripts.workflowSnapshotScript
-              ),
-              let json = raw as? String,
-              let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return WorkflowPageSnapshot(urlString: webView.url?.absoluteString ?? "")
+        if KeyboardActivityCenter.shared.isVisible {
+            guard accountID == selectedAccountID, !webView.isHidden
+            else { return nil }
+            await KeyboardActivityCenter.shared.waitUntilIdle(timeout: 30)
+            // Still typing at the cap, cancelled, or the page
+            // was rebuilt/evicted during the wait: defer (nil),
+            // never read the stale page or run under typing.
+            guard !KeyboardActivityCenter.shared.isVisible,
+                  !Task.isCancelled,
+                  webViews[accountID] === webView else {
+                return nil
+            }
+        }
+        // An external page's text/status must never be read as
+        // a workflow reply; report only its URL so the engine's
+        // conversation binding rejects it.
+        guard URLPolicy.isMuseHost(webView.url?.host) else {
+            return WorkflowPageSnapshot(
+                urlString: webView.url?.absoluteString ?? ""
+            )
+        }
+        // Snapshot first; install the task probe only when the
+        // page does not have it yet (probeInstalled == false).
+        // The old order re-evaluated the full probe start script
+        // -- parse included -- on every ~3s workflow poll even
+        // though it early-returns when already running.
+        func readSnapshot() async -> [String: Any]? {
+            guard webViews[accountID] === webView,
+                  let raw = try? await webView.evaluateJavaScript(
+                      InjectedScripts.workflowSnapshotScript
+                  ),
+                  let json = raw as? String,
+                  let data = json.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(
+                      with: data
+                  ) as? [String: Any]
+            else { return nil }
+            return object
+        }
+        var object = await readSnapshot()
+        // Keyboard rose during the read: return the snapshot
+        // as-is (status may stay unknown without the probe)
+        // rather than evaluating the large probe start script
+        // under typing; the next poll installs it.
+        if let current = object,
+           (current["probeInstalled"] as? Bool) != true,
+           !KeyboardActivityCenter.shared.isVisible {
+            _ = try? await webView.evaluateJavaScript(
+                InjectedScripts.taskProbeStartScript
+            )
+            if let refreshed = await readSnapshot() {
+                object = refreshed
+            }
+        }
+        // Validity gate: the script's ok/error marker, the
+        // core fields' presence and types, and the page still
+        // being this account's live Muse page after the
+        // awaits. Anything else is an invalid snapshot with
+        // empty evidence fields (URL only, for conversation
+        // binding) -- never a fabricated empty page whose
+        // composerLength 0 could pass as "send confirmed".
+        let hasErrorMarker: Bool = {
+            guard let error = object?["error"], !(error is NSNull) else {
+                return false
+            }
+            return (error as? String)?.isEmpty != true
+        }()
+        guard let object,
+              (object["ok"] as? Bool) == true,
+              !hasErrorMarker,
+              let statusRaw = object["status"] as? String,
+              let assistantTextRaw = object["assistantText"] as? String,
+              let assistantCountRaw = object["assistantCount"] as? NSNumber,
+              let lastCodeTextRaw = object["lastCodeText"] as? String,
+              let composerLengthRaw = object["composerLength"] as? NSNumber,
+              let urlRaw = object["url"] as? String,
+              URLPolicy.isMuseHost(URL(string: urlRaw)?.host),
+              webViews[accountID] === webView,
+              URLPolicy.isMuseHost(webView.url?.host) else {
+            return WorkflowPageSnapshot(
+                urlString: String(
+                    (webView.url?.absoluteString ?? "").prefix(2_048)
+                )
+            )
         }
         var snapshot = WorkflowPageSnapshot()
-        snapshot.status = AccountTaskStatus(rawValue: object["status"] as? String ?? "")
+        snapshot.isValid = true
+        snapshot.status = AccountTaskStatus(rawValue: statusRaw)
             ?? .unknown
-        snapshot.assistantText = String((object["assistantText"] as? String ?? "").prefix(80_000))
-        snapshot.assistantCount = (object["assistantCount"] as? NSNumber)?.intValue ?? 0
-        snapshot.lastCodeText = String((object["lastCodeText"] as? String ?? "").prefix(80_000))
-        snapshot.composerLength = (object["composerLength"] as? NSNumber)?.intValue ?? 0
-        snapshot.urlString = String((object["url"] as? String ?? "").prefix(2_048))
+        snapshot.assistantText = Self.workflowSnapshotTail(assistantTextRaw)
+        snapshot.assistantCount = max(0, assistantCountRaw.intValue)
+        snapshot.lastCodeText = Self.workflowSnapshotTail(lastCodeTextRaw)
+        snapshot.composerLength = max(0, composerLengthRaw.intValue)
+        snapshot.urlString = String(urlRaw.prefix(2_048))
         return snapshot
     }
 
@@ -847,7 +1331,12 @@ final class WebViewStore: ObservableObject {
     /// anywhere inside this call (not just before it) aborts with
     /// `.cancelled` before the next fill/click; a pause blocks
     /// inside the gate until it lifts. The default gate always
-    /// passes, for callers with no run to cancel.
+    /// passes, for callers with no run to cancel. Fill and click
+    /// attempts additionally wait for the keyboard to go down
+    /// under one shared 30s budget; on timeout they fail as
+    /// `.composerNotFound` (fill phase, nothing clicked yet) or
+    /// `.sendNotConfirmed` (click phase) instead of running JS
+    /// under typing or waiting indefinitely.
     func workflowSend(
         accountID: UUID,
         text: String,
@@ -858,7 +1347,44 @@ final class WebViewStore: ObservableObject {
         guard let host = webView.url?.host, URLPolicy.isMuseHost(host) else {
             return .notMusePage
         }
+        // The whole fill->click sequence is bound to this page;
+        // a navigation mid-send aborts instead of filling or
+        // submitting whatever composer replaced it.
+        let boundURL = webView.url
+        func stillBoundPage() -> Bool {
+            webViews[accountID] === webView
+                && URLPolicy.isMuseHost(webView.url?.host)
+                && webView.url == boundURL
+        }
         let baseline = await workflowSnapshot(accountID: accountID)
+        // Count-growth evidence needs a real baseline: an
+        // invalid baseline's count 0 would let any pre-existing
+        // message pass as proof this send landed.
+        let baselineCount = baseline.flatMap {
+            $0.isValid ? $0.assistantCount : nil
+        }
+        // Fill/click JS must not run under an active input
+        // session (same rule as fillComposer and the verify loop
+        // below), but the wait is bounded by one budget shared
+        // across both loops: a keyboard that stays up -- user
+        // composing a draft, or a stale-visible state the
+        // centre's self-heal somehow misses -- must fail this
+        // send for retry instead of parking it forever. On
+        // timeout the caller reports the phase's failure outcome
+        // without running the fill/click script under typing.
+        let keyboardWaitDeadline = Date().addingTimeInterval(30)
+        func waitForKeyboard() async -> Bool {
+            while KeyboardActivityCenter.shared.isVisible,
+                  !Task.isCancelled {
+                let remaining = keyboardWaitDeadline
+                    .timeIntervalSinceNow
+                guard remaining > 0 else { return false }
+                await KeyboardActivityCenter.shared.waitUntilIdle(
+                    timeout: min(5, remaining)
+                )
+            }
+            return !KeyboardActivityCenter.shared.isVisible
+        }
         var filled = false
         for attempt in 0..<14 {
             if attempt > 0 {
@@ -867,7 +1393,18 @@ final class WebViewStore: ObservableObject {
             // Gate after the baseline/sleep await, immediately
             // before this fill attempt touches the composer.
             guard await sendGate() else { return .cancelled }
-            guard webViews[accountID] === webView else { return .notActivated }
+            // No click has happened yet in this phase, so a
+            // keyboard timeout is definitively not-sent:
+            // composerNotFound makes the engine clear the
+            // attempt and stop for retry, like a composer that
+            // never became fillable.
+            guard await waitForKeyboard() else {
+                return .composerNotFound
+            }
+            // Gate again after the keyboard wait: a cancel/pause
+            // landing during it must still win over the fill.
+            guard await sendGate() else { return .cancelled }
+            guard stillBoundPage() else { return .notMusePage }
             let raw = try? await webView.evaluateJavaScript(
                 InjectedScripts.workflowFillScript(text: text)
             )
@@ -894,7 +1431,16 @@ final class WebViewStore: ObservableObject {
             // Gate after the fill/sleep await, immediately before
             // this click attempt can send the message.
             guard await sendGate() else { return .cancelled }
-            guard webViews[accountID] === webView else { return .notActivated }
+            // Unlike the fill phase, an earlier click attempt may
+            // already have landed without reporting "clicked", so
+            // a keyboard timeout here is sendNotConfirmed: the
+            // engine keeps the attempt marker and evidence-checks
+            // the page before any re-send.
+            guard await waitForKeyboard() else {
+                return .sendNotConfirmed
+            }
+            guard await sendGate() else { return .cancelled }
+            guard stillBoundPage() else { return .notMusePage }
             let raw = try? await webView.evaluateJavaScript(
                 InjectedScripts.workflowSendScript
             )
@@ -919,17 +1465,22 @@ final class WebViewStore: ObservableObject {
             }
             guard await sendGate() else { return .cancelled }
             guard webViews[accountID] === webView else { return .notActivated }
-            guard let snapshot = await workflowSnapshot(accountID: accountID) else {
-                continue
-            }
+            let snapshot = await workflowSnapshot(accountID: accountID)
             // Gate after the snapshot await before reporting
             // `.sent`. A pause waited out here cannot unsend a
             // click the snapshot already confirmed.
             guard await sendGate() else { return .cancelled }
+            // Only a valid snapshot is evidence: an invalid
+            // one's composerLength is always 0, which used to
+            // confirm sends that never landed. Keep polling;
+            // exhausting the loop reports sendNotConfirmed.
+            guard let snapshot, snapshot.isValid else { continue }
             if snapshot.composerLength == 0
                 || snapshot.status == .running
                 || snapshot.status == .waitingApproval
-                || snapshot.assistantCount > (baseline?.assistantCount ?? 0) {
+                || (baselineCount.map {
+                    snapshot.assistantCount > $0
+                } ?? false) {
                 return .sent
             }
         }
@@ -1426,7 +1977,7 @@ final class WebViewStore: ObservableObject {
                 return .pageNotReady
             }
             // The hidden fallback is the longest source (up to
-            // 30s of page loads/scans): never start it under the
+            // 20s of page loads/scans): never start it under the
             // keyboard, and it re-checks per candidate/poll.
             if !force, KeyboardActivityCenter.shared.isVisible {
                 scheduleIdentityRetry(accountID: accountID, delay: 16)
@@ -1452,7 +2003,7 @@ final class WebViewStore: ObservableObject {
             case .skipped(let reason):
                 identityMetaFallbackDoneThisLaunch.remove(accountID)
                 if reason == "hidden-busy" {
-                    scheduleIdentityRetry(accountID: accountID, delay: 35)
+                    scheduleIdentityRetry(accountID: accountID, delay: 25)
                 }
             case .cancelled(let reason):
                 identityMetaFallbackDoneThisLaunch.remove(accountID)
@@ -1499,8 +2050,13 @@ final class WebViewStore: ObservableObject {
     /// live cap (see liveWebViewCount / evictExcessWebViews)
     /// instead of becoming an uncounted extra WebContent
     /// process when the user switches accounts mid-probe.
+    /// `proxyFingerprint` is the configuration the probe
+    /// started under; any later mismatch (applied or latest
+    /// known) aborts it, because the hidden page shares the
+    /// source account's data store and its proxy settings.
     private var hiddenMetaReservation: (
-        accountID: UUID, generation: Int, webView: WKWebView
+        accountID: UUID, generation: Int, webView: WKWebView,
+        proxyFingerprint: String
     )?
     private var hiddenMetaNextGeneration = 0
     private var hiddenMetaCancelReasons: [Int: String] = [:]
@@ -1508,10 +2064,61 @@ final class WebViewStore: ObservableObject {
     /// Abandons the running hidden probe: stops its load now;
     /// its poll loops observe the cancellation and tear down
     /// (the reservation clears when the probe function exits).
+    /// The first reason wins, so a proxy-change cancellation
+    /// is not overwritten by the source teardown that follows.
     private func cancelHiddenMeta(reason: String) {
         guard let reservation = hiddenMetaReservation else { return }
-        hiddenMetaCancelReasons[reservation.generation] = reason
+        if hiddenMetaCancelReasons[reservation.generation] == nil {
+            hiddenMetaCancelReasons[reservation.generation] = reason
+        }
         reservation.webView.stopLoading()
+    }
+
+    /// Cancels the running hidden probe only if it belongs to
+    /// this account (proxy rebuild / block / removal paths).
+    private func cancelHiddenMeta(accountID: UUID, reason: String) {
+        guard hiddenMetaReservation?.accountID == accountID else {
+            return
+        }
+        cancelHiddenMeta(reason: reason)
+    }
+
+    /// Why the running hidden probe must abort, or nil while
+    /// it may continue. Re-checked at every candidate, load
+    /// wait, poll, scan adoption and entry click, and by the
+    /// navigation delegate before any (redirect/click)
+    /// navigation is allowed: proactive cancellation on proxy
+    /// change is the fast path, this is the backstop for a
+    /// change that landed during an await. Fail-closed on
+    /// every axis: a set cancel reason, a load block, the
+    /// pending-cookie gate, a replaced/removed source page,
+    /// or either proxy fingerprint (the one the live page was
+    /// built with, or the latest configuration this store was
+    /// told about) differing from the probe's starting one.
+    private func hiddenMetaAbortReason(
+        accountID: UUID, sourceWebView: WKWebView,
+        generation: Int, proxyFingerprint: String
+    ) -> String? {
+        if let reason = hiddenMetaCancelReason(generation: generation) {
+            return reason
+        }
+        guard hiddenMetaReservation?.generation == generation,
+              hiddenMetaReservation?.accountID == accountID else {
+            return "source-removed"
+        }
+        if loadBlockedReasons[accountID] != nil
+            || initialLoadPending.contains(accountID) {
+            return "load-blocked"
+        }
+        if webViews[accountID] !== sourceWebView {
+            return "source-removed"
+        }
+        if appliedProxyFingerprints[accountID] != proxyFingerprint
+            || (latestKnownProxyFingerprints[accountID]
+                .map { $0 != proxyFingerprint } ?? false) {
+            return "proxy-changed"
+        }
+        return nil
     }
 
     private func hiddenMetaCancelReason(generation: Int) -> String? {
@@ -1522,14 +2129,14 @@ final class WebViewStore: ObservableObject {
     /// sharing the account's exact data store (so it carries the
     /// same sign-in state and proxy configuration) and deep-scans
     /// each for the account email/phone: visible DOM plus script
-    /// text and whole HTML, polled every 1.25s for up to 7s per
+    /// text and whole HTML, polled every 1.5s for up to 5s per
     /// candidate because hydration can lag the load event well
     /// past a brief rescan (verified on device: the plain DOM
     /// scan missed on the locale-redirected accounts-center page
     /// where the email is displayed). If a landing page shows
     /// only entry cards, one cautious account-entry click is
     /// attempted mid-poll. MainActor throughout, overall
-    /// time-boxed to 30s, silent on failure; the hidden web view
+    /// time-boxed to 20s, silent on failure; the hidden web view
     /// is always torn down. Only one hidden probe runs at a time
     /// across all accounts, it is registered against the live
     /// cap for its whole run, and a memory warning abandons it.
@@ -1540,6 +2147,34 @@ final class WebViewStore: ObservableObject {
     private func hiddenMetaAccountIdentity(
         accountID: UUID, sourceWebView: WKWebView, force: Bool = false
     ) async -> HiddenMetaOutcome {
+        // Fail closed exactly like the visible page: when the
+        // account's load is blocked (unusable proxy / forceProxy
+        // with no proxy / cookie cleanup) its data store has NO
+        // proxy configuration, so a hidden load here would go
+        // direct and expose the real IP. Same while the first
+        // navigation is still behind the pending-cookie gate,
+        // and if the source page was already replaced.
+        guard loadBlockedReasons[accountID] == nil,
+              !initialLoadPending.contains(accountID),
+              webViews[accountID] === sourceWebView else {
+            identityMetaFallbackResults[accountID] =
+                "skipped:load-blocked"
+            return .skipped("load-blocked")
+        }
+        // Bind the probe to the proxy fingerprint the source
+        // page was built with. Unknown fingerprint, or a newer
+        // configuration already known to this store that the
+        // source page has not been rebuilt with yet, means the
+        // hidden page would load under a stale configuration:
+        // skip (not a failure) and let the rebuild's probe run.
+        guard let startProxyFingerprint =
+                appliedProxyFingerprints[accountID],
+              latestKnownProxyFingerprints[accountID]
+                .map({ $0 == startProxyFingerprint }) ?? true else {
+            identityMetaFallbackResults[accountID] =
+                "skipped:proxy-changed"
+            return .skipped("proxy-changed")
+        }
         // Single-flight across accounts: a second hidden web
         // view would be another unbudgeted WebContent process.
         // Skip (not a failure) so a later probe can retry.
@@ -1594,26 +2229,53 @@ final class WebViewStore: ObservableObject {
         configuration.websiteDataStore =
             sourceWebView.configuration.websiteDataStore
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.allowsInlineMediaPlayback = false
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        // Phone width (responsive layout / entry cards match the
+        // visible page) but a shorter viewport: less layout and
+        // paint for a page nobody sees. The deep scan reads DOM/
+        // HTML, not pixels, so height does not affect detection.
         let hidden = WKWebView(
-            frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            frame: CGRect(x: 0, y: 0, width: 390, height: 600),
             configuration: configuration
         )
         hidden.customUserAgent = Self.safariUserAgent
         hidden.isHidden = true
+        // Restrict every navigation (redirects, window.open,
+        // entry clicks) to Meta identity hosts over https;
+        // without a delegate an off-host redirect would load
+        // unchecked in this hidden page. The gate additionally
+        // re-checks load-blocked / proxy fingerprint at
+        // navigation-decision time, so a redirect or entry
+        // click landing after a proxy change is refused even
+        // if it was triggered before the change.
+        hiddenMetaNextGeneration += 1
+        let generation = hiddenMetaNextGeneration
+        let hiddenDelegate = HiddenMetaNavigationDelegate()
+        hiddenDelegate.navigationGate = { [weak self, weak sourceWebView] in
+            guard let self, let sourceWebView else { return false }
+            return self.hiddenMetaAbortReason(
+                accountID: accountID, sourceWebView: sourceWebView,
+                generation: generation,
+                proxyFingerprint: startProxyFingerprint
+            ) == nil
+        }
+        hidden.navigationDelegate = hiddenDelegate
+        hidden.uiDelegate = hiddenDelegate
         // Register before the first await: from here until the
         // defer runs, account switches count this process
         // against the cap and evict/cancel instead of exceeding
         // it. No await between the single-flight guard above and
         // this registration, so it cannot race another probe.
-        hiddenMetaNextGeneration += 1
-        let generation = hiddenMetaNextGeneration
         hiddenMetaReservation = (
-            accountID: accountID, generation: generation, webView: hidden
+            accountID: accountID, generation: generation,
+            webView: hidden, proxyFingerprint: startProxyFingerprint
         )
         defer {
             hidden.stopLoading()
             hidden.navigationDelegate = nil
             hidden.uiDelegate = nil
+            _ = hiddenDelegate
             hidden.removeFromSuperview()
             if hiddenMetaReservation?.generation == generation {
                 hiddenMetaReservation = nil
@@ -1621,8 +2283,23 @@ final class WebViewStore: ObservableObject {
             hiddenMetaCancelReasons[generation] = nil
         }
 
-        let deadline = Date().addingTimeInterval(30)
+        let deadline = Date().addingTimeInterval(20)
         var attempts: [String] = []
+        // Single abort path for every re-check below: records
+        // the reason (stopping the hidden load) and returns
+        // the cancelled outcome to propagate, or nil to go on.
+        func abortIfNeeded() -> HiddenMetaOutcome? {
+            guard let reason = hiddenMetaAbortReason(
+                accountID: accountID, sourceWebView: sourceWebView,
+                generation: generation,
+                proxyFingerprint: startProxyFingerprint
+            ) else { return nil }
+            cancelHiddenMeta(reason: reason)
+            attempts.append("cancelled:\(reason)")
+            identityMetaFallbackResults[accountID] =
+                attempts.joined(separator: "; ")
+            return .cancelled(reason)
+        }
         for candidate in candidates {
             let label = (candidate.host ?? "?") + candidate.path
             // Per-candidate keyboard re-check: a hidden page load
@@ -1633,12 +2310,9 @@ final class WebViewStore: ObservableObject {
                     attempts.joined(separator: "; ")
                 return .cancelled("keyboard")
             }
-            if let reason = hiddenMetaCancelReason(generation: generation) {
-                attempts.append("cancelled:\(reason)")
-                identityMetaFallbackResults[accountID] =
-                    attempts.joined(separator: "; ")
-                return .cancelled(reason)
-            }
+            // Per-candidate load-blocked / proxy-fingerprint
+            // re-check, immediately before this candidate loads.
+            if let outcome = abortIfNeeded() { return outcome }
             if Date() > deadline {
                 attempts.append("\(label):timeout")
                 break
@@ -1648,23 +2322,17 @@ final class WebViewStore: ObservableObject {
             // then poll anyway: a still-loading page may already
             // hold the email in source, and polling covers the rest.
             let loadDeadline = min(
-                Date().addingTimeInterval(5), deadline
+                Date().addingTimeInterval(4), deadline
             )
             while Date() < loadDeadline {
-                if hiddenMetaCancelReason(generation: generation) != nil {
-                    break
-                }
+                if let outcome = abortIfNeeded() { return outcome }
                 try? await Task.sleep(nanoseconds: 400_000_000)
+                if let outcome = abortIfNeeded() { return outcome }
                 if !hidden.isLoading, hidden.url != nil {
                     break
                 }
             }
-            if let reason = hiddenMetaCancelReason(generation: generation) {
-                attempts.append("cancelled:\(reason)")
-                identityMetaFallbackResults[accountID] =
-                    attempts.joined(separator: "; ")
-                return .cancelled(reason)
-            }
+            if let outcome = abortIfNeeded() { return outcome }
             guard URLPolicy.isMetaIdentityHost(hidden.url?.host) else {
                 let finalHost = hidden.url?.host ?? "?"
                 let finalPath = hidden.url?.path ?? ""
@@ -1674,9 +2342,12 @@ final class WebViewStore: ObservableObject {
                 )
                 continue
             }
-            // Poll the deep scan every 1.25s for up to 7s.
+            // Poll the deep scan every 1.5s for up to 5s. A miss
+            // is not fatal: the source gate backs off and a later
+            // probe retries, so the hidden page should not burn
+            // a full 20s of WebContent CPU per round.
             let pollDeadline = min(
-                Date().addingTimeInterval(7), deadline
+                Date().addingTimeInterval(5), deadline
             )
             var polls = 0
             var htmlSize = 0
@@ -1684,9 +2355,9 @@ final class WebViewStore: ObservableObject {
             var clicked = false
             var identity: String?
             while true {
-                if hiddenMetaCancelReason(generation: generation) != nil {
-                    break
-                }
+                // Per-poll load-blocked / proxy-fingerprint
+                // re-check before each deep scan.
+                if let outcome = abortIfNeeded() { return outcome }
                 // Per-poll keyboard re-check before each deep scan;
                 // a keyboard cancellation, not a failure.
                 if !force, KeyboardActivityCenter.shared.isVisible {
@@ -1700,6 +2371,11 @@ final class WebViewStore: ObservableObject {
                 ) else { break }
                 polls += 1
                 let scan = await runMetaDeepScan(webView: hidden)
+                // The scan awaited: a proxy change / load block
+                // landing during it discards the result instead
+                // of adopting an identity read under a
+                // configuration that is being replaced.
+                if let outcome = abortIfNeeded() { return outcome }
                 htmlSize = scan.htmlSize
                 emailHits = scan.emailHits
                 if let found = scan.identity {
@@ -1711,18 +2387,28 @@ final class WebViewStore: ObservableObject {
                 // couple of misses, open the obvious account entry
                 // once and keep polling on the page it leads to.
                 if !clicked, polls >= 2 {
+                    // Re-check immediately before the click: it
+                    // can navigate the hidden page, so it must
+                    // not fire after a proxy change / load block.
+                    // (The navigation delegate re-checks again
+                    // when that navigation is decided.)
+                    if let outcome = abortIfNeeded() { return outcome }
                     clicked = await runMetaEntryClick(webView: hidden)
+                    if let outcome = abortIfNeeded() { return outcome }
                     if clicked {
                         let settleDeadline = min(
                             Date().addingTimeInterval(2), pollDeadline
                         )
                         while Date() < settleDeadline, hidden.isLoading {
-                            if hiddenMetaCancelReason(
-                                generation: generation
-                            ) != nil { break }
+                            if let outcome = abortIfNeeded() {
+                                return outcome
+                            }
                             try? await Task.sleep(
                                 nanoseconds: 300_000_000
                             )
+                            if let outcome = abortIfNeeded() {
+                                return outcome
+                            }
                         }
                         if Date() >= pollDeadline { break }
                         continue
@@ -1731,9 +2417,13 @@ final class WebViewStore: ObservableObject {
                 let remaining = pollDeadline.timeIntervalSinceNow
                 if remaining <= 0 { break }
                 try? await Task.sleep(
-                    nanoseconds: UInt64(min(1.25, remaining) * 1_000_000_000)
+                    nanoseconds: UInt64(min(1.5, remaining) * 1_000_000_000)
                 )
             }
+            // Final re-check before adopting a hit or recording
+            // a miss: a change landing during the last poll /
+            // click settle cancels instead of either.
+            if let outcome = abortIfNeeded() { return outcome }
             let finalHost = hidden.url?.host ?? "?"
             let finalPath = hidden.url?.path ?? ""
             let detail = "polls=\(polls) html=\(htmlSize)B "
@@ -1750,12 +2440,6 @@ final class WebViewStore: ObservableObject {
                 return .detected(identity)
             }
             attempts.append("\(label):miss \(detail)")
-            if let reason = hiddenMetaCancelReason(generation: generation) {
-                attempts.append("cancelled:\(reason)")
-                identityMetaFallbackResults[accountID] =
-                    attempts.joined(separator: "; ")
-                return .cancelled(reason)
-            }
         }
         identityMetaFallbackResults[accountID] =
             attempts.isEmpty ? "not-run" : attempts.joined(separator: "; ")
@@ -1880,10 +2564,20 @@ final class WebViewStore: ObservableObject {
         var sourceURLHash: String
     }
 
-    private struct AssistantAvatarCandidate {
+    private struct AssistantAvatarCandidate: Sendable {
         var src: String
         var score: Int
         var reasons: String
+    }
+
+    /// Output of the off-main avatar normalisation (see
+    /// normalizedAvatarImage): encoded bytes plus their
+    /// SHA-256, computed in the same detached task so the
+    /// MainActor never hashes image data either.
+    private struct NormalizedAvatarImage: Sendable {
+        var data: Data
+        var fileExtension: String
+        var sha256Hex: String
     }
 
     /// Adoption threshold for the page-side scoring (see
@@ -1985,6 +2679,29 @@ final class WebViewStore: ObservableObject {
         assistantAvatarInFlight.insert(accountID)
         defer { assistantAvatarInFlight.remove(accountID) }
 
+        // First round deferred (non-force): page finish /
+        // account switch / foreground are exactly when the
+        // page is hydrating and the user may start typing, so
+        // the first DOM scan waits 1.5s instead of competing
+        // with that. In-flight is already claimed above, so
+        // duplicate triggers cannot stack behind the delay.
+        // Manual re-detect (force) scans at once -- the user
+        // is watching for the result. An abort here clears
+        // the rate-limit stamp: no scan ran, so the next
+        // trigger must not wait out the 20s/30min interval.
+        if !force {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled,
+                  !KeyboardActivityCenter.shared.isVisible,
+                  avatarProbeCurrentAccount(
+                      accountID: accountID, webView: webView,
+                      currentAccount: currentAccount
+                  ) != nil else {
+                assistantAvatarLastProbeAt.removeValue(forKey: accountID)
+                return nil
+            }
+        }
+
         var candidate: AssistantAvatarCandidate?
         let attempts = force ? 4 : 3
         for attempt in 0..<attempts {
@@ -2031,16 +2748,23 @@ final class WebViewStore: ObservableObject {
         let label = Self.avatarSourceLabel(candidate.src)
 
         // data: source: decode in place (size-capped by the script
-        // and re-checked here).
+        // and re-checked in the detached task). Base64 decoding
+        // of a multi-MB string plus image decode/redraw/encode
+        // all run off the MainActor (normalizedAvatarImage).
         if candidate.src.hasPrefix("data:image/") {
-            guard let comma = candidate.src.firstIndex(of: ","),
-                  candidate.src[..<comma].contains(";base64"),
-                  let data = Data(
-                      base64Encoded: String(candidate.src[candidate.src.index(after: comma)...])
-                  ),
-                  let normalized = Self.normalizedAvatarImage(data) else {
+            guard let normalized = await Self.normalizedAvatarImage(
+                      dataURLString: candidate.src
+                  ) else {
                 assistantAvatarSummaries[accountID] =
                     "miss data-decode score=\(candidate.score)"
+                return nil
+            }
+            // Background decode awaited: re-validate latest
+            // account/proxy state before adopting, as below.
+            guard avatarProbeCurrentAccount(
+                accountID: accountID, webView: webView,
+                currentAccount: currentAccount
+            ) != nil else {
                 return nil
             }
             assistantAvatarSummaries[accountID] =
@@ -2048,7 +2772,7 @@ final class WebViewStore: ObservableObject {
             return AssistantAvatarFetch(
                 imageData: normalized.data,
                 imageExtension: normalized.fileExtension,
-                sourceURLHash: Self.sha256Hex(normalized.data)
+                sourceURLHash: normalized.sha256Hex
             )
         }
 
@@ -2113,18 +2837,33 @@ final class WebViewStore: ObservableObject {
            ) == nil {
             return nil
         }
-        guard let downloaded,
-              let normalized = Self.normalizedAvatarImage(downloaded) else {
+        guard let downloaded else {
             // Keyboard skipped the page fetch: not a download
             // failure — clear the stamp so a later trigger retries.
-            if downloaded == nil,
-               KeyboardActivityCenter.shared.isVisible {
+            if KeyboardActivityCenter.shared.isVisible {
                 assistantAvatarLastProbeAt.removeValue(forKey: accountID)
                 return nil
             }
             assistantAvatarSummaries[accountID] =
                 "miss download-failed \(label) score=\(candidate.score)"
                     + " reasons=\(candidate.reasons)"
+            return nil
+        }
+        // Decode/redraw/encode off the MainActor; that await
+        // is a new suspension point, so re-validate the
+        // latest account/proxy state before adopting the
+        // result, exactly like after the download itself.
+        guard let normalized = await Self.normalizedAvatarImage(downloaded)
+        else {
+            assistantAvatarSummaries[accountID] =
+                "miss download-failed \(label) score=\(candidate.score)"
+                    + " reasons=\(candidate.reasons)"
+            return nil
+        }
+        guard avatarProbeCurrentAccount(
+            accountID: accountID, webView: webView,
+            currentAccount: currentAccount
+        ) != nil else {
             return nil
         }
         // Self-heal: a different adopted source replaces whatever
@@ -2140,7 +2879,7 @@ final class WebViewStore: ObservableObject {
             imageData: normalized.data,
             imageExtension: normalized.fileExtension,
             sourceURLHash: url.scheme == "https"
-                ? urlHash : Self.sha256Hex(normalized.data)
+                ? urlHash : normalized.sha256Hex
         )
     }
 
@@ -2150,8 +2889,19 @@ final class WebViewStore: ObservableObject {
         let raw = try? await webView.evaluateJavaScript(
             InjectedScripts.assistantAvatarProbeScript
         )
-        guard let json = raw as? String,
-              let data = json.data(using: .utf8),
+        guard let json = raw as? String else { return [] }
+        // Parse off the MainActor: a data: candidate makes
+        // this JSON multi-MB, and parsing/copying it on the
+        // main thread was a typing-visible stall.
+        return await Task.detached(priority: .utility) {
+            Self.parseAssistantAvatarCandidates(json)
+        }.value
+    }
+
+    nonisolated private static func parseAssistantAvatarCandidates(
+        _ json: String
+    ) -> [AssistantAvatarCandidate] {
+        guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any],
               let items = object["candidates"] as? [[String: Any]] else {
@@ -2211,7 +2961,7 @@ final class WebViewStore: ObservableObject {
         return host + url.path
     }
 
-    private static func sha256Hex(_ data: Data) -> String {
+    nonisolated private static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data)
             .map { String(format: "%02x", $0) }.joined()
     }
@@ -2286,8 +3036,18 @@ final class WebViewStore: ObservableObject {
             InjectedScripts.assistantAvatarFetchScript(urlString: urlString),
             arguments: [:], in: nil, contentWorld: .page
         )
-        guard let json = raw as? String,
-              let data = json.data(using: .utf8),
+        guard let json = raw as? String else { return nil }
+        // JSON parse + base64 decode off the MainActor: the
+        // payload is up to ~7M characters.
+        return await Task.detached(priority: .utility) {
+            Self.decodeAvatarFetchJSON(json)
+        }.value
+    }
+
+    nonisolated private static func decodeAvatarFetchJSON(
+        _ json: String
+    ) -> Data? {
+        guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any],
               let base64 = object["base64"] as? String,
@@ -2302,49 +3062,96 @@ final class WebViewStore: ObservableObject {
 
     /// Validates and normalises a downloaded avatar: real image,
     /// sane dimensions, centre-cropped square, at most 512px,
-    /// PNG (JPEG when PNG would be oversized).
-    private static func normalizedAvatarImage(
+    /// PNG (JPEG when PNG would be oversized). NONISOLATED and
+    /// detached: decode + redraw + encode of a multi-MB image
+    /// on the MainActor was a typing-visible stall (P1-6), so
+    /// the whole pipeline -- including the result hash --
+    /// runs at utility priority off-main and only the small
+    /// encoded bytes come back. Callers must re-validate
+    /// account/proxy state after the await, like after any
+    /// other suspension in the probe. The PNG cap is 512KB
+    /// (was 2MB): the caller (AccountStore.applyAutoAvatar,
+    /// MainActor) still re-validates, hashes and atomically
+    /// writes these bytes on the main thread, so handing it
+    /// a multi-MB PNG just moved the stall there; a 512px
+    /// avatar that PNGs larger than that JPEGs at 0.88 with
+    /// no visible tile difference.
+    nonisolated private static func normalizedAvatarImage(
         _ data: Data
-    ) -> (data: Data, fileExtension: String)? {
-        guard data.count <= 5 * 1024 * 1024,
-              let image = UIImage(data: data) else {
-            return nil
-        }
-        let size = image.size
-        guard size.width >= 16, size.height >= 16,
-              size.width <= 4096, size.height <= 4096 else {
-            return nil
-        }
-        let side = min(size.width, size.height)
-        guard max(size.width, size.height) / side <= 2 else {
-            return nil
-        }
-        let targetSide = min(512, side)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = false
-        let renderer = UIGraphicsImageRenderer(
-            size: CGSize(width: targetSide, height: targetSide),
-            format: format
-        )
-        let square = renderer.image { _ in
-            let scale = targetSide / side
-            let drawSize = CGSize(
-                width: size.width * scale, height: size.height * scale
+    ) async -> NormalizedAvatarImage? {
+        await Task.detached(priority: .utility) {
+            Self.normalizedAvatarImageSync(data)
+        }.value
+    }
+
+    /// data:-URL variant: base64 decode joins the same
+    /// detached task instead of running on the MainActor.
+    nonisolated private static func normalizedAvatarImage(
+        dataURLString: String
+    ) async -> NormalizedAvatarImage? {
+        await Task.detached(priority: .utility) {
+            guard let comma = dataURLString.firstIndex(of: ","),
+                  dataURLString[..<comma].contains(";base64"),
+                  let data = Data(base64Encoded: String(
+                      dataURLString[dataURLString.index(after: comma)...]
+                  )) else {
+                return nil
+            }
+            return Self.normalizedAvatarImageSync(data)
+        }.value
+    }
+
+    nonisolated private static func normalizedAvatarImageSync(
+        _ data: Data
+    ) -> NormalizedAvatarImage? {
+        autoreleasepool {
+            guard data.count <= 5 * 1024 * 1024,
+                  let image = UIImage(data: data) else {
+                return nil
+            }
+            let size = image.size
+            guard size.width >= 16, size.height >= 16,
+                  size.width <= 4096, size.height <= 4096 else {
+                return nil
+            }
+            let side = min(size.width, size.height)
+            guard max(size.width, size.height) / side <= 2 else {
+                return nil
+            }
+            let targetSide = min(512, side)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = false
+            let renderer = UIGraphicsImageRenderer(
+                size: CGSize(width: targetSide, height: targetSide),
+                format: format
             )
-            image.draw(in: CGRect(
-                x: (targetSide - drawSize.width) / 2,
-                y: (targetSide - drawSize.height) / 2,
-                width: drawSize.width, height: drawSize.height
-            ))
+            let square = renderer.image { _ in
+                let scale = targetSide / side
+                let drawSize = CGSize(
+                    width: size.width * scale, height: size.height * scale
+                )
+                image.draw(in: CGRect(
+                    x: (targetSide - drawSize.width) / 2,
+                    y: (targetSide - drawSize.height) / 2,
+                    width: drawSize.width, height: drawSize.height
+                ))
+            }
+            if let png = square.pngData(), png.count <= 512 * 1024 {
+                return NormalizedAvatarImage(
+                    data: png, fileExtension: "png",
+                    sha256Hex: Self.sha256Hex(png)
+                )
+            }
+            guard let jpeg = square.jpegData(compressionQuality: 0.88)
+            else {
+                return nil
+            }
+            return NormalizedAvatarImage(
+                data: jpeg, fileExtension: "jpg",
+                sha256Hex: Self.sha256Hex(jpeg)
+            )
         }
-        if let png = square.pngData(), png.count <= 2 * 1024 * 1024 {
-            return (png, "png")
-        }
-        guard let jpeg = square.jpegData(compressionQuality: 0.88) else {
-            return nil
-        }
-        return (jpeg, "jpg")
     }
 
     // MARK: - Identity diagnostics
@@ -2723,5 +3530,70 @@ final class WebViewStore: ObservableObject {
 
     private func diagStringArray(_ dict: [String: Any], _ key: String) -> [String] {
         diagArray(dict, key).compactMap { $0 as? String }
+    }
+}
+
+
+/// Navigation policy for the hidden Meta identity probe: https
+/// Meta identity hosts only, no downloads, no external-app
+/// schemes, no popups loading elsewhere. `navigationGate`
+/// additionally refuses every navigation once the probe must
+/// abort (load blocked / proxy fingerprint changed / source
+/// removed), so a redirect or entry click triggered before
+/// the change cannot load after it. Delegate callbacks arrive
+/// on the main thread, hence the assumeIsolated gate call.
+private final class HiddenMetaNavigationDelegate: NSObject,
+    WKNavigationDelegate, WKUIDelegate {
+    var navigationGate: (@MainActor () -> Bool)?
+
+    private var gateAllowsNavigation: Bool {
+        MainActor.assumeIsolated { navigationGate?() ?? false }
+    }
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard gateAllowsNavigation,
+              let url = navigationAction.request.url,
+              url.scheme?.lowercased() == "https",
+              URLPolicy.isMetaIdentityHost(url.host),
+              !navigationAction.shouldPerformDownload else {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        guard gateAllowsNavigation,
+              let url = navigationResponse.response.url,
+              url.scheme?.lowercased() == "https",
+              URLPolicy.isMetaIdentityHost(url.host),
+              navigationResponse.canShowMIMEType else {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if gateAllowsNavigation,
+           let url = navigationAction.request.url,
+           url.scheme?.lowercased() == "https",
+           URLPolicy.isMetaIdentityHost(url.host),
+           !navigationAction.shouldPerformDownload {
+            webView.load(navigationAction.request)
+        }
+        return nil
     }
 }

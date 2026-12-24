@@ -157,6 +157,11 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
     /// against this account's page.
     var baselineAccountID: UUID?
     var baselineFingerprint: String?
+    /// Conversation (host+path) the baseline was captured in.
+    /// Replies are only accepted from this conversation, so
+    /// switching chats mid-step cannot pass another chat's
+    /// reply as this step's. Optional: older records decode nil.
+    var baselineConversationURL: String?
     /// Set (and persisted) immediately before the fill/click send
     /// is attempted, cleared only on a definitive not-sent outcome.
     /// Non-nil with no `promptSentAt` means the send outcome is
@@ -232,6 +237,11 @@ struct WorkflowRun: Identifiable, Codable, Equatable {
     var baselineAssistantText: String = ""
     var baselineAccountID: UUID?
     var baselineFingerprint: String?
+    /// Conversation (host+path) the baseline was captured in.
+    /// Replies are only accepted from this conversation, so
+    /// switching chats mid-step cannot pass another chat's
+    /// reply as this step's. Optional: older records decode nil.
+    var baselineConversationURL: String?
     var promptSendAttemptedAt: Date?
     var promptSentAccountID: UUID?
     var promptSentAt: Date?
@@ -513,10 +523,12 @@ enum WorkflowPlanParser {
                 let prerequisiteKeys = ["from", "source", "parent", "prerequisite"]
                 let dependentKeys = ["to", "target", "child", "dependent"]
                 if let fromKey = prerequisiteKeys.first(where: { object[$0] != nil }),
-                   let toKey = dependentKeys.first(where: { object[$0] != nil }) {
-                    guard let from = dependencyIDs(from: object[fromKey]!),
+                   let toKey = dependentKeys.first(where: { object[$0] != nil }),
+                   let fromValue = object[fromKey],
+                   let toValue = object[toKey] {
+                    guard let from = dependencyIDs(from: fromValue),
                           from.count == 1,
-                          let to = dependencyIDs(from: object[toKey]!),
+                          let to = dependencyIDs(from: toValue),
                           to.count == 1,
                           addDependency(from[0], toNode: to[0]) else {
                         return false
@@ -718,9 +730,14 @@ enum WorkflowPlanParser {
             }
             return nil
         }
+        // `result` is deliberately NOT truncated here: the caller
+        // must run the poison check on the full candidate first
+        // (truncating to 60_000 here made the "oversized" branch
+        // unreachable) and only then bound what it stores. The
+        // candidate stays bounded by extractJSONText's input cap.
         return Delivery(
             summary: String((summary ?? "").prefix(1_000)),
-            result: String((result ?? summary ?? "").prefix(60_000))
+            result: result ?? summary ?? ""
         )
     }
 
@@ -1001,14 +1018,34 @@ enum WorkflowPrompts {
     }
 
     /// Local summary document (no extra model call).
+    ///
+    /// Bounded by design: the summary is persisted on the run
+    /// alongside every node's full `output`, so embedding each
+    /// output verbatim stored every deliverable twice (30 nodes x
+    /// 60_000 chars x 2 per run) and could push workflows.json
+    /// past the loader's size limit, locking the whole store out.
+    /// Each node contributes an excerpt instead; the full output
+    /// remains on the node itself (node detail view). Worst case
+    /// is ~30 x (excerpt + summary + reason) + task excerpt,
+    /// roughly 110k characters regardless of output size.
     static func summaryText(run: WorkflowRun, accountName: (UUID?) -> String, chinese: Bool) -> String {
+        let outputExcerptLimit = 2_000
         var lines: [String] = []
-        lines.append(chinese ? "# 工作流汇总：\(run.title)" : "# Workflow summary: \(run.title)")
+        lines.append(chinese
+            ? "# 工作流汇总：\(String(run.title.prefix(200)))"
+            : "# Workflow summary: \(String(run.title.prefix(200)))")
         lines.append("")
-        lines.append(chinese ? "总任务：\(run.task)" : "Overall task: \(run.task)")
+        let taskExcerpt = String(run.task.prefix(2_000))
+        let taskNote = run.task.count > 2_000
+            ? (chinese ? "（总任务共 \(run.task.count) 字，汇总仅节录）"
+                       : " (task is \(run.task.count) characters; excerpt only)")
+            : ""
+        lines.append(chinese
+            ? "总任务：\(taskExcerpt)\(taskNote)"
+            : "Overall task: \(taskExcerpt)\(taskNote)")
         lines.append("")
         for node in run.nodes {
-            lines.append("## \(node.title)（\(node.id)）")
+            lines.append("## \(String(node.title.prefix(200)))（\(node.id)）")
             let executor = accountName(node.executorAccountID)
             let critic = accountName(node.criticAccountID)
             if chinese {
@@ -1017,20 +1054,28 @@ enum WorkflowPrompts {
                 lines.append("- Status: \(node.status.rawValue); executor: \(executor); reviewer: \(critic); attempts: \(node.attempts)")
             }
             if let verdict = node.reviewVerdict {
+                let reason = String(node.reviewReason.prefix(500))
                 lines.append(chinese
-                    ? "- 审查结论：\(verdict.rawValue.uppercased())\(node.reviewReason.isEmpty ? "" : " — \(node.reviewReason)")"
-                    : "- Review: \(verdict.rawValue.uppercased())\(node.reviewReason.isEmpty ? "" : " — \(node.reviewReason)")")
+                    ? "- 审查结论：\(verdict.rawValue.uppercased())\(reason.isEmpty ? "" : " — \(reason)")"
+                    : "- Review: \(verdict.rawValue.uppercased())\(reason.isEmpty ? "" : " — \(reason)")")
             }
             if node.status == .skipped {
                 lines.append(chinese ? "- 已跳过，无产出。" : "- Skipped; no deliverable.")
             }
             if !node.outputSummary.isEmpty {
                 lines.append("")
-                lines.append(chinese ? "摘要：\(node.outputSummary)" : "Summary: \(node.outputSummary)")
+                lines.append(chinese
+                    ? "摘要：\(String(node.outputSummary.prefix(1_000)))"
+                    : "Summary: \(String(node.outputSummary.prefix(1_000)))")
             }
             if !node.output.isEmpty {
                 lines.append("")
-                lines.append(node.output)
+                lines.append(String(node.output.prefix(outputExcerptLimit)))
+                if node.output.count > outputExcerptLimit {
+                    lines.append(chinese
+                        ? "（产出共 \(node.output.count) 字，汇总仅节录前 \(outputExcerptLimit) 字，完整产出见节点详情）"
+                        : "(deliverable is \(node.output.count) characters; summary shows the first \(outputExcerptLimit), full text is in the node detail)")
+                }
             }
             lines.append("")
         }

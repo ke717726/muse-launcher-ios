@@ -19,21 +19,41 @@ struct AccountListView: View {
     var onDelete: (Account) -> Void
     var onOpenGroup: (WorkGroup) -> Void = { _ in }
 
-    private var filteredGroups: [WorkGroup] {
-        store.workGroups.filter { group in
-            group.matches(
-                query: query,
-                memberNames: store.members(of: group).map(\.displayName)
-            )
-        }
+    /// Filtered groups/accounts plus each group's joined member
+    /// names, computed in ONE pass per body evaluation. The old
+    /// pair of computed properties recomputed filteredGroups for
+    /// every non-matching account (and each group re-scanned all
+    /// accounts for its members), and body then re-ran both
+    /// properties several more times -- quadratic work on every
+    /// search keystroke and every store publish.
+    private struct Filtered {
+        var groups: [WorkGroup] = []
+        var accounts: [Account] = []
+        var memberNames: [UUID: String] = [:]
     }
 
-    private var filteredAccounts: [Account] {
-        store.accounts.filter { account in
-            if account.matches(query: query) { return true }
-            // Searching a group name/tag also surfaces its members.
-            return filteredGroups.contains { $0.memberIDs.contains(account.id) }
+    private var filtered: Filtered {
+        let normalizedQuery = query
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let byID = Dictionary(
+            store.accounts.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var result = Filtered()
+        var matchedMemberIDs: Set<UUID> = []
+        for group in store.workGroups {
+            let names = group.memberIDs.compactMap { byID[$0]?.displayName }
+            result.memberNames[group.id] = names.joined(separator: " · ")
+            if group.matches(normalizedQuery: normalizedQuery, memberNames: names) {
+                result.groups.append(group)
+                matchedMemberIDs.formUnion(group.memberIDs)
+            }
         }
+        result.accounts = store.accounts.filter { account in
+            // Searching a group name/tag also surfaces its members.
+            account.matches(normalizedQuery: normalizedQuery) || matchedMemberIDs.contains(account.id)
+        }
+        return result
     }
 
     private var isSearching: Bool {
@@ -41,9 +61,10 @@ struct AccountListView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let filteredSnapshot = filtered
+        return NavigationStack {
             Group {
-                if filteredAccounts.isEmpty && filteredGroups.isEmpty {
+                if filteredSnapshot.accounts.isEmpty && filteredSnapshot.groups.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "person.crop.circle.badge.questionmark")
                             .font(.largeTitle)
@@ -54,16 +75,42 @@ struct AccountListView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
-                        if !filteredGroups.isEmpty {
+                        if !filteredSnapshot.groups.isEmpty {
                             Section(store.t("work_groups")) {
-                                ForEach(filteredGroups) { group in
-                                    groupRow(for: group)
+                                ForEach(filteredSnapshot.groups) { group in
+                                    GroupListRow(
+                                        group: group,
+                                        memberNames: filteredSnapshot.memberNames[group.id] ?? "",
+                                        editText: store.t("group_edit"),
+                                        onOpen: {
+                                            onOpenGroup(group)
+                                            dismiss()
+                                        },
+                                        onEdit: { editingGroup = group }
+                                    )
+                                    .equatable()
                                 }
                             }
                         }
                         Section(store.t("account_list")) {
-                            ForEach(filteredAccounts) { account in
-                                row(for: account)
+                            ForEach(filteredSnapshot.accounts) { account in
+                                AccountListRow(
+                                    store: store,
+                                    account: account,
+                                    isSelected: account.id == store.selectedAccountID,
+                                    loginStateText: loginStateText(for: account),
+                                    deleteText: store.t("delete"),
+                                    editText: store.t("edit"),
+                                    editAccountText: store.t("edit_account"),
+                                    deleteAccountText: store.t("delete_account"),
+                                    onSelect: {
+                                        onSelect(account)
+                                        dismiss()
+                                    },
+                                    onEdit: { editingAccount = account },
+                                    onDelete: { deletingAccount = account }
+                                )
+                                .equatable()
                             }
                             .onMove { offsets, destination in
                                 // Reordering is only meaningful on the full list.
@@ -72,7 +119,7 @@ struct AccountListView: View {
                             }
                             .onDelete { offsets in
                                 for index in offsets {
-                                    deletingAccount = filteredAccounts[index]
+                                    deletingAccount = filteredSnapshot.accounts[index]
                                 }
                             }
                         }
@@ -157,10 +204,35 @@ struct AccountListView: View {
         }
     }
 
-    private func groupRow(for group: WorkGroup) -> some View {
+    private func loginStateText(for account: Account) -> String {
+        switch store.loginStates[account.id] ?? .unknown {
+        case .loggedIn: return store.t("logged_in")
+        case .loggedOut: return store.t("logged_out")
+        case .unknown: return store.t("login_unknown")
+        }
+    }
+}
+
+/// One group row. Equatable so a store publish that does not
+/// change this group (another account's login state, selection,
+/// proxy revision) does not re-render every row in the list.
+/// Closures are excluded from equality: they capture the same
+/// group value the equality check already compared.
+private struct GroupListRow: View, Equatable {
+    var group: WorkGroup
+    var memberNames: String
+    var editText: String
+    var onOpen: () -> Void
+    var onEdit: () -> Void
+
+    static func == (lhs: GroupListRow, rhs: GroupListRow) -> Bool {
+        lhs.group == rhs.group && lhs.memberNames == rhs.memberNames
+            && lhs.editText == rhs.editText
+    }
+
+    var body: some View {
         Button {
-            onOpenGroup(group)
-            dismiss()
+            onOpen()
         } label: {
             HStack(spacing: 12) {
                 WorkGroupAvatarView(group: group, size: 42)
@@ -169,7 +241,7 @@ struct AccountListView: View {
                         .font(.body.weight(.semibold))
                         .foregroundColor(.primary)
                         .lineLimit(1)
-                    Text(store.members(of: group).map(\.displayName).joined(separator: " · "))
+                    Text(memberNames)
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -184,18 +256,43 @@ struct AccountListView: View {
         .buttonStyle(.plain)
         .contextMenu {
             Button {
-                editingGroup = group
+                onEdit()
             } label: {
-                Label(store.t("group_edit"), systemImage: "pencil")
+                Label(editText, systemImage: "pencil")
             }
         }
     }
+}
 
-    private func row(for account: Account) -> some View {
-        let isSelected = account.id == store.selectedAccountID
-        return Button {
-            onSelect(account)
-            dismiss()
+/// One account row; same Equatable isolation as GroupListRow.
+/// The avatar subview still observes the store itself, so login
+/// dots and avatar images stay live even when the row is skipped.
+private struct AccountListRow: View, Equatable {
+    var store: AccountStore
+    var account: Account
+    var isSelected: Bool
+    var loginStateText: String
+    var deleteText: String
+    var editText: String
+    var editAccountText: String
+    var deleteAccountText: String
+    var onSelect: () -> Void
+    var onEdit: () -> Void
+    var onDelete: () -> Void
+
+    static func == (lhs: AccountListRow, rhs: AccountListRow) -> Bool {
+        lhs.account == rhs.account
+            && lhs.isSelected == rhs.isSelected
+            && lhs.loginStateText == rhs.loginStateText
+            && lhs.deleteText == rhs.deleteText
+            && lhs.editText == rhs.editText
+            && lhs.editAccountText == rhs.editAccountText
+            && lhs.deleteAccountText == rhs.deleteAccountText
+    }
+
+    var body: some View {
+        Button {
+            onSelect()
         } label: {
             HStack(spacing: 12) {
                 AccountAvatarView(store: store, account: account, size: 42)
@@ -217,7 +314,7 @@ struct AccountListView: View {
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                     }
-                    Text(loginStateText(for: account))
+                    Text(loginStateText)
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -232,36 +329,28 @@ struct AccountListView: View {
         .buttonStyle(.plain)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
-                deletingAccount = account
+                onDelete()
             } label: {
-                Label(store.t("delete"), systemImage: "trash")
+                Label(deleteText, systemImage: "trash")
             }
             Button {
-                editingAccount = account
+                onEdit()
             } label: {
-                Label(store.t("edit"), systemImage: "pencil")
+                Label(editText, systemImage: "pencil")
             }
             .tint(.blue)
         }
         .contextMenu {
             Button {
-                editingAccount = account
+                onEdit()
             } label: {
-                Label(store.t("edit_account"), systemImage: "pencil")
+                Label(editAccountText, systemImage: "pencil")
             }
             Button(role: .destructive) {
-                deletingAccount = account
+                onDelete()
             } label: {
-                Label(store.t("delete_account"), systemImage: "trash")
+                Label(deleteAccountText, systemImage: "trash")
             }
-        }
-    }
-
-    private func loginStateText(for account: Account) -> String {
-        switch store.loginStates[account.id] ?? .unknown {
-        case .loggedIn: return store.t("logged_in")
-        case .loggedOut: return store.t("logged_out")
-        case .unknown: return store.t("login_unknown")
         }
     }
 }

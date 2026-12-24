@@ -153,7 +153,10 @@ struct WorkflowListView: View {
 
 struct WorkflowCreateView: View {
     @ObservedObject var store: AccountStore
-    @ObservedObject var workflowStore: WorkflowStore
+    /// Plain reference (start action only): observing the engine
+    /// store re-rendered this form on every run transition while
+    /// typing the task.
+    var workflowStore: WorkflowStore
     var template: WorkflowTemplate?
     var onStarted: (UUID) -> Void
 
@@ -331,17 +334,21 @@ struct WorkflowDetailView: View {
     }
 
     var body: some View {
-        Group {
-            if let run {
-                detail(run)
+        // Resolved once: `run` is a linear scan, and body/title/
+        // onChange/sheets each used to re-run it per pass (the
+        // engine publishes on every transition while this is open).
+        let currentRun = run
+        return Group {
+            if let currentRun {
+                detail(currentRun)
             } else {
                 Text(store.t("workflow_no_runs"))
                     .foregroundColor(.secondary)
             }
         }
-        .navigationTitle(run?.title ?? store.t("workflows"))
+        .navigationTitle(currentRun?.title ?? store.t("workflows"))
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: run?.attention?.createdAt) { _, createdAt in
+        .onChange(of: currentRun?.attention?.createdAt) { _, createdAt in
             // Prefill the manual editor with the raw reply for parse
             // failures; leave it blank for manual output entry.
             if manualAttentionID != createdAt {
@@ -369,7 +376,7 @@ struct WorkflowDetailView: View {
             WorkflowNodeEditView(
                 store: store,
                 node: node,
-                participants: participants(of: run),
+                participants: participants(of: currentRun),
                 isNew: false
             ) { edited, deleted in
                 applyNodeEdit(edited, deleted: deleted)
@@ -379,7 +386,7 @@ struct WorkflowDetailView: View {
             WorkflowNodeEditView(
                 store: store,
                 node: newNodeDraft(),
-                participants: participants(of: run),
+                participants: participants(of: currentRun),
                 isNew: true
             ) { edited, _ in
                 applyNodeEdit(edited, deleted: false)
@@ -389,11 +396,18 @@ struct WorkflowDetailView: View {
 
     private func participants(of run: WorkflowRun?) -> [Account] {
         guard let run else { return [] }
-        return store.accounts.filter { run.participantIDs.contains($0.id) }
+        let ids = Set(run.participantIDs)
+        return store.accounts.filter { ids.contains($0.id) }
     }
 
     @ViewBuilder
     private func detail(_ run: WorkflowRun) -> some View {
+        // Name lookup table for node/breaker rows: accountName(_:)
+        // linear-scans accounts, twice per node row per pass.
+        let namesByID = Dictionary(
+            store.accounts.map { ($0.id, $0.displayName) },
+            uniquingKeysWith: { first, _ in first }
+        )
         List {
             Section {
                 VStack(alignment: .leading, spacing: 6) {
@@ -440,7 +454,7 @@ struct WorkflowDetailView: View {
                         .foregroundColor(.secondary)
                 }
                 ForEach(run.nodes) { node in
-                    nodeRow(run: run, node: node)
+                    nodeRow(run: run, node: node, namesByID: namesByID)
                 }
                 if editable {
                     Button {
@@ -460,7 +474,7 @@ struct WorkflowDetailView: View {
                 Section(store.t("workflow_breakers")) {
                     ForEach(Array(workflowStore.breakers.enumerated()), id: \.offset) { _, breaker in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(workflowStore.accountName(breaker.accountID)) · \(store.t(breaker.capability.localizationKey))")
+                            Text("\(namesByID[breaker.accountID] ?? "—") · \(store.t(breaker.capability.localizationKey))")
                                 .font(.subheadline)
                             Text(breaker.cooldownUntil, style: .relative)
                                 .font(.caption)
@@ -693,7 +707,11 @@ struct WorkflowDetailView: View {
     // MARK: Node rows
 
     @ViewBuilder
-    private func nodeRow(run: WorkflowRun, node: WorkflowNode) -> some View {
+    private func nodeRow(
+        run: WorkflowRun,
+        node: WorkflowNode,
+        namesByID: [UUID: String]
+    ) -> some View {
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 6) {
                 Text(node.instructions)
@@ -709,8 +727,8 @@ struct WorkflowDetailView: View {
                         .foregroundColor(.secondary)
                 }
                 HStack(spacing: 12) {
-                    Text("\(store.t("workflow_executor"))：\(workflowStore.accountName(node.executorAccountID))")
-                    Text("\(store.t("workflow_critic"))：\(workflowStore.accountName(node.criticAccountID))")
+                    Text("\(store.t("workflow_executor"))：\(node.executorAccountID.flatMap { namesByID[$0] } ?? "—")")
+                    Text("\(store.t("workflow_critic"))：\(node.criticAccountID.flatMap { namesByID[$0] } ?? "—")")
                     Text(String(format: store.t("workflow_attempts"), node.attempts))
                 }
                 .font(.caption2)
@@ -819,7 +837,10 @@ struct WorkflowDetailView: View {
 // MARK: - Node editor
 
 struct WorkflowNodeEditView: View {
-    @ObservedObject var store: AccountStore
+    /// Plain reference (localized strings only): observing the
+    /// account store re-rendered this editor on every unrelated
+    /// publish while typing.
+    var store: AccountStore
     var node: WorkflowNode
     var participants: [Account]
     var isNew: Bool

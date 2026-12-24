@@ -4,7 +4,11 @@ import SwiftUI
 /// import/export, update check and about.
 struct SettingsView: View {
     @ObservedObject var store: AccountStore
-    @ObservedObject var spaceStore: SharedSpaceStore
+    /// Not observed here: only the enable toggle reads it, and it
+    /// lives in its own subview below. Observing it in Settings
+    /// re-rendered the whole Form on every shared-space publish
+    /// (import progress ticks included) while Settings was open.
+    var spaceStore: SharedSpaceStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
@@ -64,10 +68,10 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle(store.t("space_enabled"), isOn: Binding(
-                        get: { spaceStore.isEnabled },
-                        set: { spaceStore.setEnabled($0) }
-                    ))
+                    SpaceEnabledToggle(
+                        spaceStore: spaceStore,
+                        title: store.t("space_enabled")
+                    )
                     Text(store.t("space_enabled_note"))
                         .font(.footnote)
                         .foregroundColor(.secondary)
@@ -207,5 +211,19 @@ struct SettingsView: View {
                 updateStatus = .upToDate
             }
         }
+    }
+}
+
+/// The one Settings row that reads SharedSpaceStore, isolated so
+/// that store's publishes re-render this toggle alone.
+private struct SpaceEnabledToggle: View {
+    @ObservedObject var spaceStore: SharedSpaceStore
+    var title: String
+
+    var body: some View {
+        Toggle(title, isOn: Binding(
+            get: { spaceStore.isEnabled },
+            set: { spaceStore.setEnabled($0) }
+        ))
     }
 }

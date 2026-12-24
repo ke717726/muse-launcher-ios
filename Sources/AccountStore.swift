@@ -1,5 +1,6 @@
 import Combine
 import CryptoKit
+import ImageIO
 import Foundation
 import UIKit
 import WebKit
@@ -56,15 +57,35 @@ final class AccountStore: ObservableObject {
     private var nextSeq: Int64 = 1
     private var lastUpdateCheckAt: Int64 = 0
     private var avatarCache: [String: UIImage] = [:]
+    /// Avatar files known missing/undecodable: body-time lookups
+    /// must not re-stat/re-read them on every render. Cleared when
+    /// a file with that (content-addressed) name is written.
+    /// Capped (see avatarImage): an unbounded set of file names
+    /// from deleted/corrupt avatars grew for the app's lifetime.
+    private var missingAvatarFiles: Set<String> = []
+    /// Large avatars decoding off the main thread right now.
+    private var avatarLoadsInFlight: Set<String> = []
+    /// Bumped (debounced) when an async avatar load lands, so
+    /// tiles showing the letter placeholder re-render with the
+    /// image. Observers already watch this store; the bump is
+    /// the only publish an async load causes.
+    @Published private(set) var avatarCacheVersion = 0
+    private var avatarVersionBumpScheduled = false
 
     private let fileManager = FileManager.default
+    /// Resolved once: this was a computed property, so every
+    /// mainFileURL/avatar lookup paid a search-path query plus a
+    /// createDirectory syscall -- including from view bodies.
+    private static var cachedSupportDirectory: URL?
     private var supportDirectory: URL {
+        if let cached = Self.cachedSupportDirectory { return cached }
         // Never subscript the search-path array: fall back to the
         // temporary directory so a missing Application Support path
         // degrades to a usable (if ephemeral) store instead of trapping.
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         try? fileManager.createDirectory(at: base, withIntermediateDirectories: true)
+        Self.cachedSupportDirectory = base
         return base
     }
     private var mainFileURL: URL { supportDirectory.appendingPathComponent("accounts.json") }
@@ -109,9 +130,12 @@ final class AccountStore: ObservableObject {
     /// commit re-syncs it, so the two can never disagree about a
     /// committed state (e.g. after deleting the selected account).
     private static let currentIDDefaultsKey = "currentAccountID.v2"
+    private static var cachedAvatarsDirectory: URL?
     private var avatarsDirectory: URL {
+        if let cached = Self.cachedAvatarsDirectory { return cached }
         let dir = supportDirectory.appendingPathComponent("Avatars", isDirectory: true)
         try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.cachedAvatarsDirectory = dir
         return dir
     }
 
@@ -141,6 +165,18 @@ final class AccountStore: ObservableObject {
     private var pendingLegacyCleanup = false
 
     init() {
+        // Deliberately synchronous (evaluated, not an oversight):
+        // the file is size-capped (16 MB, typically far smaller)
+        // and only the main file is parsed on the happy path --
+        // backup generations and list_prev are read lazily, only
+        // when the main list is incomplete or damaged (see load).
+        // Moving this off the main actor would need a placeholder
+        // state that every commit path (loadFailure refusal,
+        // backup-freeze marker, lightweight selection, first
+        // persist) must refuse to touch until the real state
+        // lands; a single missed gate could overwrite good data
+        // with the empty placeholder. That data-safety risk
+        // outweighs shaving a bounded one-off parse at launch.
         load()
         if needsInitialPersist {
             needsInitialPersist = false
@@ -159,8 +195,34 @@ final class AccountStore: ObservableObject {
         return accounts.first(where: { $0.id == selectedAccountID }) ?? accounts.first
     }
 
+    /// Resolved once per launch (a system-language change needs a
+    /// relaunch to take effect anyway); t() is called hundreds of
+    /// times per body evaluation and must not re-read
+    /// Locale.preferredLanguages each time.
+    private static let systemLanguage = L10n.resolvedLanguage(.system)
+
     func t(_ key: String) -> String {
-        L10n.text(key, language: languageMode)
+        L10n.text(
+            key,
+            language: languageMode == .system ? Self.systemLanguage : languageMode
+        )
+    }
+
+    /// Explicit account-cap message (bilingual inline, same
+    /// pattern as defaultAccountName): the generic save_failed
+    /// left users importing past the cap staring at "imported: 0"
+    /// with no idea a 500-account limit exists.
+    private func accountLimitMessage(importing: Int? = nil) -> String {
+        let isChinese = (languageMode == .system
+            ? Self.systemLanguage : languageMode) == .zh
+        if let importing {
+            return isChinese
+                ? "账号数量已达上限：现有 \(accounts.count) 个，本次导入 \(importing) 个，超过最多 \(Self.maxStoredAccounts) 个的限制，未导入任何账号。请先删除一些账号再重试。"
+                : "Account limit reached: you have \(accounts.count) accounts and this import adds \(importing), over the maximum of \(Self.maxStoredAccounts). Nothing was imported; delete some accounts and retry."
+        }
+        return isChinese
+            ? "账号数量已达上限（最多 \(Self.maxStoredAccounts) 个），修改未生效。请先删除一些账号再重试。"
+            : "Account limit reached (maximum \(Self.maxStoredAccounts)); changes were not applied. Delete some accounts and retry."
     }
 
     // MARK: - Loading
@@ -392,7 +454,8 @@ final class AccountStore: ObservableObject {
             nextSeq: 1,
             groups: [],
             threads: [],
-            clearBackupFreeze: true
+            clearBackupFreeze: true,
+            allowLoadFailureOverwrite: true
         ) {
             loadFailure = nil
             removeLegacyMigrationKeys()
@@ -805,7 +868,7 @@ final class AccountStore: ObservableObject {
         backupFreeze: Bool = false,
         includeListPrev: Bool = true,
         includeListCorrupt: Bool = true
-    ) -> Data? {
+    ) -> (data: Data, list: String)? {
         let inner: [[String: Any]] = candidateAccounts.map { account in
             var entry: [String: Any] = [
                 "id": account.id.uuidString,
@@ -871,19 +934,40 @@ final class AccountStore: ObservableObject {
             // or the user explicitly starts fresh.
             root["backupFreeze"] = true
         }
-        return try? JSONSerialization.data(
+        // Compact (no .prettyPrinted): every settings toggle runs
+        // this on the main actor, and pretty-printing roughly
+        // doubles the bytes serialized, fsynced and later re-parsed
+        // for the backup snapshot. Parsers read either form.
+        guard let data = try? JSONSerialization.data(
             withJSONObject: root,
-            options: [.prettyPrinted, .sortedKeys]
-        )
+            options: [.sortedKeys]
+        ) else { return nil }
+        return (data: data, list: listString)
     }
 
     /// Atomic write: tmp file + fsync + rename over the destination.
+    /// This fsync is the one durability point kept per commit (for
+    /// the new main file): if the rename survives a power loss, the
+    /// renamed content is complete, never torn or empty. The backup
+    /// generation no longer pays a second one -- see
+    /// installBackupGeneration. (The directory itself is not
+    /// fsynced, as before: rename durability across power loss is
+    /// not guaranteed either way, and the backup generations cover
+    /// a rolled-back main.)
     private func atomicWrite(_ data: Data, to url: URL) throws {
         let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
         do {
-            try data.write(to: tmp, options: [])
+            guard fileManager.createFile(atPath: tmp.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
             let handle = try FileHandle(forWritingTo: tmp)
-            try handle.synchronize()
+            do {
+                try handle.write(contentsOf: data)
+                try handle.synchronize()
+            } catch {
+                try? handle.close()
+                throw error
+            }
             try handle.close()
             if fileManager.fileExists(atPath: url.path) {
                 _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
@@ -909,7 +993,19 @@ final class AccountStore: ObservableObject {
     /// that truncated-derived state through every generation.
     /// `clearBackupFreeze` is only for the user's explicit fresh
     /// start or explicit acceptance of the current list as
-    /// complete. Returns false (and publishes an error) without changing
+    /// complete. `allowLoadFailureOverwrite` is narrower still:
+    /// only the explicit fresh start from the load-failure
+    /// screen. While `loadFailure` is set the in-memory state is
+    /// an empty placeholder, not user data, so every other
+    /// commit — automatic persists included (update-check
+    /// timestamp, settings, thread records) — is refused before
+    /// touching disk: it must never overwrite the damaged main
+    /// file with the empty state or rotate that empty state
+    /// through the backup generations, destroying the copies
+    /// recovery (or manual salvage) still depends on. The
+    /// refusal is silent: an automatic persist behind the error
+    /// screen must not pop a save-error alert over it.
+    /// Returns false (and publishes an error) without changing
     /// the in-memory state when writing fails.
     @discardableResult
     private func commit(
@@ -919,12 +1015,16 @@ final class AccountStore: ObservableObject {
         groups candidateGroups: [WorkGroup]? = nil,
         threads candidateThreads: [MergedThreadRecord]? = nil,
         taskBoard candidateTaskBoard: Bool? = nil,
-        clearBackupFreeze: Bool = false
+        clearBackupFreeze: Bool = false,
+        allowLoadFailureOverwrite: Bool = false
     ) -> Bool {
+        if loadFailure != nil, !allowLoadFailureOverwrite {
+            return false
+        }
         // Strict write validation. The count cap mirrors the load cap:
         // writing more would silently truncate on the next launch.
         guard candidateAccounts.count <= Self.maxStoredAccounts else {
-            saveError = t("save_failed")
+            saveError = accountLimitMessage()
             return false
         }
         var seen = Set<UUID>()
@@ -964,7 +1064,7 @@ final class AccountStore: ObservableObject {
             taskBoard: candidateTaskBoard,
             backupFreeze: frozen
         )
-        if let current = serialized, current.count > Self.maxAccountsFileSize {
+        if let current = serialized, current.data.count > Self.maxAccountsFileSize {
             droppedListCorrupt = true
             serialized = serializeState(
                 accounts: candidateAccounts,
@@ -977,7 +1077,7 @@ final class AccountStore: ObservableObject {
                 includeListCorrupt: false
             )
         }
-        if let current = serialized, current.count > Self.maxAccountsFileSize {
+        if let current = serialized, current.data.count > Self.maxAccountsFileSize {
             droppedListPrev = true
             serialized = serializeState(
                 accounts: candidateAccounts,
@@ -991,12 +1091,18 @@ final class AccountStore: ObservableObject {
                 includeListCorrupt: false
             )
         }
-        guard let data = serialized,
-              data.count <= Self.maxAccountsFileSize else {
+        guard let serialized,
+              serialized.data.count <= Self.maxAccountsFileSize else {
             saveError = t("save_failed")
             return false
         }
+        // Write dedupe: identical bytes already on disk (repeat
+        // persist with no intervening change) skip the backup
+        // rotation and the fsync entirely; publishing below
+        // still runs so in-memory state stays authoritative.
+        let alreadyOnDisk = diskMain?.data == serialized.data
         do {
+            if !alreadyOnDisk {
             // Back up the disk file byte-for-byte, never a
             // re-serialization of memory: memory may be a truncated
             // load, or ahead of disk (settings mutated before
@@ -1004,28 +1110,45 @@ final class AccountStore: ObservableObject {
             // main is not rotated at all, keeping every complete
             // backup generation intact. A frozen (known-incomplete)
             // state never rotates, however complete the disk main
-            // looks syntactically.
-            if !frozen, let diskMain, diskMain.isComplete {
+            // looks syntactically. The explicit fresh start does
+            // not rotate either: the discarded damaged main must
+            // not enter (or push out) the backup generations,
+            // which stay untouched for salvage.
+            if !frozen, !allowLoadFailureOverwrite,
+               let diskMain, diskMain.isComplete {
                 try rotateBackups(replacingWith: diskMain.data)
             }
-            try atomicWrite(data, to: mainFileURL)
+            try atomicWrite(serialized.data, to: mainFileURL)
+            }
         } catch {
             saveError = t("save_failed")
             return false
         }
-        accounts = candidateAccounts
-        selectedAccountID = selectedID
+        // Publish only real changes: a settings-only persist used
+        // to fire objectWillChange half a dozen times with equal
+        // values, re-rendering every observer (ContentView, the
+        // open sheet, every avatar) per assignment.
+        if accounts != candidateAccounts { accounts = candidateAccounts }
+        if selectedAccountID != selectedID { selectedAccountID = selectedID }
         nextSeq = candidateNextSeq
-        if let candidateGroups {
+        if let candidateGroups, workGroups != candidateGroups {
             workGroups = candidateGroups
         }
-        if let candidateThreads {
+        if let candidateThreads, mergedThreads != candidateThreads {
             mergedThreads = candidateThreads
         }
-        if let candidateTaskBoard {
+        if let candidateTaskBoard, taskBoardEnabled != candidateTaskBoard {
             taskBoardEnabled = candidateTaskBoard
         }
-        backupRotationFrozen = frozen
+        if backupRotationFrozen != frozen { backupRotationFrozen = frozen }
+        // The file just landed is the next commit's disk snapshot;
+        // cache it (keyed by size+mtime) so that commit does not
+        // re-read and re-parse the whole file on the main actor.
+        cacheDiskMainSnapshot(
+            DiskMainSnapshot(
+                data: serialized.data, list: serialized.list, isComplete: true
+            )
+        )
         if droppedListCorrupt {
             pendingListCorrupt = nil
         }
@@ -1041,6 +1164,13 @@ final class AccountStore: ObservableObject {
         if pendingLegacyCleanup {
             removeLegacyMigrationKeys()
         }
+        // This write already serialized the current mergedThreads
+        // (or a candidateThreads derived from / superseding it),
+        // so a debounced scan flush would only rewrite identical
+        // bytes. Cancel it; on commit failure the pending flush
+        // stays scheduled and retries with the in-memory records.
+        pendingThreadScanCommit?.cancel()
+        pendingThreadScanCommit = nil
         return true
     }
 
@@ -1053,22 +1183,55 @@ final class AccountStore: ObservableObject {
         var isComplete: Bool
     }
 
-    private func diskMainSnapshot() -> DiskMainSnapshot? {
-        if let size = fileSize(at: mainFileURL),
-           size > Self.maxAccountsFileSize {
+    /// Last snapshot read/written, keyed by the file's size+mtime.
+    /// commit() runs on the main actor for every settings toggle;
+    /// re-reading and double-parsing accounts.json each time was
+    /// pure hitch. A size or mtime change (external edit, restore)
+    /// misses the cache and re-reads exactly as before.
+    private var cachedDiskMain: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
+
+    private func diskMainStat() -> (size: Int, modified: Date)? {
+        let attributes = try? fileManager.attributesOfItem(atPath: mainFileURL.path)
+        guard let size = (attributes?[.size] as? NSNumber)?.intValue,
+              let modified = attributes?[.modificationDate] as? Date else {
             return nil
+        }
+        return (size: size, modified: modified)
+    }
+
+    private func cacheDiskMainSnapshot(_ snapshot: DiskMainSnapshot) {
+        if let stat = diskMainStat(), stat.size == snapshot.data.count {
+            cachedDiskMain = (size: stat.size, modified: stat.modified, snapshot: snapshot)
+        } else {
+            cachedDiskMain = nil
+        }
+    }
+
+    private func diskMainSnapshot() -> DiskMainSnapshot? {
+        let stat = diskMainStat()
+        if let stat, stat.size > Self.maxAccountsFileSize {
+            return nil
+        }
+        if let stat, let cached = cachedDiskMain,
+           cached.size == stat.size, cached.modified == stat.modified {
+            return cached.snapshot
         }
         guard let data = try? Data(contentsOf: mainFileURL),
               data.count <= Self.maxAccountsFileSize,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = root["list"] as? String else {
+            cachedDiskMain = nil
             return nil
         }
-        return DiskMainSnapshot(
+        let snapshot = DiskMainSnapshot(
             data: data,
             list: list,
             isComplete: Self.accountListIsComplete(list)
         )
+        if let stat, stat.size == data.count {
+            cachedDiskMain = (size: stat.size, modified: stat.modified, snapshot: snapshot)
+        }
+        return snapshot
     }
 
     /// Lightweight completeness mirror of `parseAccountList`'s entry
@@ -1103,7 +1266,18 @@ final class AccountStore: ObservableObject {
     /// oldest surviving copy. Throws before the main file is touched
     /// if any step fails; generations already shifted remain valid
     /// files, just one step older.
+    /// Disk-main bytes last rotated into `.bak` this launch.
+    private var lastRotatedMainData: Data?
+
     private func rotateBackups(replacingWith diskMainData: Data) throws {
+        // Same disk main as last rotation (e.g. a commit retried
+        // after a later step failed): shifting the generations
+        // again would only duplicate them. Skip while .bak
+        // still exists.
+        if lastRotatedMainData == diskMainData,
+           fileManager.fileExists(atPath: backupFileURL.path) {
+            return
+        }
         for index in stride(from: backupFileURLs.count - 1, through: 1, by: -1) {
             let source = backupFileURLs[index - 1]
             let destination = backupFileURLs[index]
@@ -1113,7 +1287,45 @@ final class AccountStore: ObservableObject {
             }
             try fileManager.moveItem(at: source, to: destination)
         }
-        try atomicWrite(diskMainData, to: backupFileURL)
+        try installBackupGeneration(diskMainData: diskMainData)
+        lastRotatedMainData = diskMainData
+    }
+
+    /// Installs the current disk main as the new `.bak` generation
+    /// by hard-linking it instead of rewriting its bytes: the main
+    /// file's content was already fsynced when it was written, so
+    /// a second full write + fsync per commit bought no extra
+    /// durability. Sharing the inode is safe because the main file
+    /// is only ever replaced by rename (atomicWrite), never written
+    /// in place: the new main lands on a fresh inode and `.bak`
+    /// keeps the old one untouched; if the main write then fails,
+    /// both names still point at the same complete old file. The
+    /// link also captures the disk file byte-for-byte even if the
+    /// cached snapshot were stale. Falls back to the previous
+    /// copy-write when linking is impossible (main vanished after
+    /// the snapshot, filesystem without hard links), preserving
+    /// the old rotation semantics exactly.
+    private func installBackupGeneration(diskMainData: Data) throws {
+        let tmp = backupFileURL.appendingPathExtension(
+            "tmp-\(UUID().uuidString.prefix(8))"
+        )
+        do {
+            try fileManager.linkItem(at: mainFileURL, to: tmp)
+        } catch {
+            try? fileManager.removeItem(at: tmp)
+            try atomicWrite(diskMainData, to: backupFileURL)
+            return
+        }
+        do {
+            if fileManager.fileExists(atPath: backupFileURL.path) {
+                _ = try fileManager.replaceItemAt(backupFileURL, withItemAt: tmp)
+            } else {
+                try fileManager.moveItem(at: tmp, to: backupFileURL)
+            }
+        } catch {
+            try? fileManager.removeItem(at: tmp)
+            throw error
+        }
     }
 
     @discardableResult
@@ -1327,21 +1539,44 @@ final class AccountStore: ObservableObject {
         if let fileName = removed.avatarImageFileName {
             deleteAvatarImage(fileName: fileName)
         }
-        // Give SwiftUI a moment to drop the web view before deleting the
-        // persistent data store; retry while WebKit still holds it.
+        // Delete the persistent data store immediately, retrying
+        // while WebKit still holds it (SwiftUI may not have
+        // dropped the web view yet -- that release race is what
+        // the old fixed 500 ms delay papered over, and killing
+        // the app inside that window left the deleted account's
+        // cookies/site data on disk forever). First attempt now,
+        // then short retries; a background task keeps the cleanup
+        // alive if the user backgrounds the app mid-retry.
         // Explicit @MainActor: WKWebsiteDataStore.remove(forIdentifier:)
         // must not run on a background executor.
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            for attempt in 0..<5 {
+            var backgroundTask = UIApplication.shared.beginBackgroundTask(
+                withName: "delete-account-data-store"
+            )
+            defer {
+                if backgroundTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(backgroundTask)
+                    backgroundTask = .invalid
+                }
+            }
+            var removed = false
+            for attempt in 0..<8 {
                 do {
                     try await WKWebsiteDataStore.remove(forIdentifier: id)
+                    removed = true
                     break
                 } catch {
-                    if attempt < 4 {
+                    if attempt < 7 {
                         try? await Task.sleep(nanoseconds: 250_000_000)
                     }
                 }
+            }
+            if !removed, saveError == nil {
+                let isChinese = (languageMode == .system
+                    ? Self.systemLanguage : languageMode) == .zh
+                saveError = isChinese
+                    ? "账号已删除，但其网页数据清理失败，残留数据可能仍在设备上。"
+                    : "The account was deleted, but its web data could not be removed and may remain on this device."
             }
         }
     }
@@ -1355,6 +1590,17 @@ final class AccountStore: ObservableObject {
     /// Appends imported accounts with fresh IDs; never overwrites existing
     /// accounts and keeps the current selection (unless the list was empty).
     func importAccounts(_ imported: [CredentialService.ImportedAccount]) -> [Account] {
+        // Pre-check the account cap before writing any avatar or
+        // Keychain entry: without it an over-cap import did all
+        // that work, failed at commit with a generic save error,
+        // and the UI reported "imported: 0" with no mention of
+        // the 500-account limit. All-or-nothing, as before.
+        let effectiveImportCount = min(imported.count, 200)
+        guard accounts.count + effectiveImportCount
+                <= Self.maxStoredAccounts else {
+            saveError = accountLimitMessage(importing: effectiveImportCount)
+            return []
+        }
         var candidate = accounts
         var created: [Account] = []
         var seq = nextSeq
@@ -1465,7 +1711,13 @@ final class AccountStore: ObservableObject {
     }
 
     func members(of group: WorkGroup) -> [Account] {
-        group.memberIDs.compactMap { id in accounts.first { $0.id == id } }
+        // Dictionary lookup, not a linear scan per member: this is
+        // called from view bodies (list rows, group header).
+        let byID = Dictionary(
+            accounts.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return group.memberIDs.compactMap { byID[$0] }
     }
 
     @discardableResult
@@ -1592,6 +1844,29 @@ final class AccountStore: ObservableObject {
         return nil
     }
 
+    /// Debounced persistence for scanned thread records. A group
+    /// scan calls recordScannedThreads once per member per pass
+    /// (two passes), and committing each call meant 2 x members
+    /// full serialize + backup-rotation + fsync cycles on the main
+    /// actor for what is rediscoverable cache data. Records now
+    /// publish to memory immediately (the sheet updates live) and
+    /// persist in one batched commit after a quiet window that
+    /// spans the caller's inter-pass sleep; any other successful
+    /// commit in the meantime already serializes the current
+    /// mergedThreads and cancels the pending flush (see commit).
+    /// Trade-off: killing the app inside the window loses only
+    /// these scan records, which the next scan rediscovers; no
+    /// account/settings data rides on this path.
+    private var pendingThreadScanCommit: Task<Void, Never>?
+    private static let threadScanCommitDelayNanoseconds: UInt64 = 5_000_000_000
+    /// `lastSeenAt` only drives sort order, the per-group cap and
+    /// a short-style date label, so refreshing it on every scan
+    /// made every rescan a guaranteed commit even when nothing
+    /// else changed. It now refreshes at most hourly per record
+    /// (or whenever another field changes and a commit is due
+    /// anyway); an unchanged rescan inside the hour is a no-op.
+    private static let threadLastSeenRefreshInterval: TimeInterval = 60 * 60
+
     func recordScannedThreads(
         groupID: UUID,
         account: Account,
@@ -1612,17 +1887,26 @@ final class AccountStore: ObservableObject {
                 urlString: normalized
             )
             if let index = candidate.firstIndex(where: { $0.id == recordID }) {
-                candidate[index].groupID = groupID
-                candidate[index].accountName = account.shareableName
+                var updated = candidate[index]
+                updated.groupID = groupID
+                updated.accountName = account.shareableName
                 if !item.title.isEmpty {
-                    candidate[index].title = String(item.title.prefix(200))
+                    updated.title = String(item.title.prefix(200))
                 }
-                candidate[index].urlString = normalized
-                candidate[index].lastSeenAt = now
-                if candidate[index].invalidReason == .memberRemoved
-                    || candidate[index].invalidReason == .threadMissing {
-                    candidate[index].invalidReason = nil
+                updated.urlString = normalized
+                if updated.invalidReason == .memberRemoved
+                    || updated.invalidReason == .threadMissing {
+                    updated.invalidReason = nil
                 }
+                // Throttled (see threadLastSeenRefreshInterval):
+                // a material change refreshes it for free, a
+                // pure re-sighting only once it is an hour stale.
+                if updated != candidate[index]
+                    || now.timeIntervalSince(candidate[index].lastSeenAt)
+                        >= Self.threadLastSeenRefreshInterval {
+                    updated.lastSeenAt = now
+                }
+                candidate[index] = updated
             } else {
                 candidate.append(MergedThreadRecord(
                     id: recordID,
@@ -1657,12 +1941,30 @@ final class AccountStore: ObservableObject {
             }
         }
         guard candidate != mergedThreads else { return }
-        commit(
-            accounts: accounts,
-            selectedID: selectedAccountID,
-            nextSeq: nextSeq,
-            threads: candidate
-        )
+        // Publish now, persist batched (see
+        // pendingThreadScanCommit). The flush commits whatever
+        // mergedThreads holds then, so records added by later
+        // members/passes -- and any intervening edit that did not
+        // itself commit -- ride the same single write.
+        mergedThreads = candidate
+        scheduleThreadScanCommit()
+    }
+
+    private func scheduleThreadScanCommit() {
+        pendingThreadScanCommit?.cancel()
+        pendingThreadScanCommit = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: Self.threadScanCommitDelayNanoseconds
+            )
+            guard !Task.isCancelled, let self else { return }
+            self.pendingThreadScanCommit = nil
+            self.commit(
+                accounts: self.accounts,
+                selectedID: self.selectedAccountID,
+                nextSeq: self.nextSeq,
+                threads: self.mergedThreads
+            )
+        }
     }
 
     func removeThread(id: String) {
@@ -1691,27 +1993,36 @@ final class AccountStore: ObservableObject {
 
     // MARK: - Settings
 
+    // Settings setters no-op on an unchanged value: a redundant
+    // persist is a full serialize + backup rotation + fsync on
+    // the main actor, felt as a tap hitch in Settings.
     func setThemeMode(_ mode: ThemeMode) {
+        guard themeMode != mode else { return }
         themeMode = mode
         persist()
     }
 
     func setLanguageMode(_ mode: LanguageMode) {
+        guard languageMode != mode else { return }
         languageMode = mode
         persist()
     }
 
     func setAutoApproveLevel(_ level: Int) {
-        autoApproveLevel = min(1, max(0, level))
+        let clamped = min(1, max(0, level))
+        guard autoApproveLevel != clamped else { return }
+        autoApproveLevel = clamped
         persist()
     }
 
     func setLiquidGlassEnabled(_ enabled: Bool) {
+        guard liquidGlassEnabled != enabled else { return }
         liquidGlassEnabled = enabled
         persist()
     }
 
     func setTaskBoardEnabled(_ enabled: Bool) {
+        guard taskBoardEnabled != enabled else { return }
         commit(
             accounts: accounts,
             selectedID: selectedAccountID,
@@ -1721,8 +2032,20 @@ final class AccountStore: ObservableObject {
     }
 
     func noteUpdateCheck(info: UpdateChecker.UpdateInfo?) {
+        // In-memory timestamp always updates, so the check does
+        // not re-run on every appearance this launch.
         lastUpdateCheckAt = Int64(Date().timeIntervalSince1970 * 1000)
-        updateInfo = info
+        if updateInfo != info { updateInfo = info }
+        // But an automatic timestamp persist must never write in
+        // a corrupt state: behind the load-failure screen the
+        // in-memory state is an empty placeholder and persisting
+        // it would overwrite the damaged main file (commit()
+        // refuses that outright), and while backup rotation is
+        // frozen the incomplete-derived main should not be
+        // churned by a background check either. The timestamp
+        // simply stays unpersisted; the next launch rechecks,
+        // or the user's next explicit commit carries it.
+        guard loadFailure == nil, !backupRotationFrozen else { return }
         persist()
     }
 
@@ -1734,8 +2057,18 @@ final class AccountStore: ObservableObject {
     // MARK: - Login state
 
     func refreshLoginStates() {
-        for account in accounts {
-            refreshLoginState(id: account.id)
+        // Batch: one publish for the whole sweep. Per-account
+        // assignment fired objectWillChange (whole-tree re-render,
+        // including any open sheet) once per account as each
+        // cookie-store read landed.
+        let ids = accounts.map(\.id)
+        Task { @MainActor in
+            var next = loginStates
+            for id in ids {
+                let state = await CookieService.loginState(for: id)
+                if next[id] != state { next[id] = state }
+            }
+            if next != loginStates { loginStates = next }
         }
     }
 
@@ -1782,7 +2115,7 @@ final class AccountStore: ObservableObject {
         }
         if accounts[index].autoAvatarURLHash == sourceURLHash,
            let existing = accounts[index].avatarImageFileName,
-           avatarImageData(fileName: existing) != nil {
+           avatarImageFileExists(fileName: existing) {
             return
         }
         guard let fileName = saveAvatarImage(
@@ -1819,6 +2152,7 @@ final class AccountStore: ObservableObject {
             if !fileManager.fileExists(atPath: url.path) {
                 try data.write(to: url, options: [.atomic])
             }
+            missingAvatarFiles.remove(fileName)
             return fileName
         } catch {
             return nil
@@ -1827,9 +2161,21 @@ final class AccountStore: ObservableObject {
 
     private func deleteAvatarImage(fileName: String) {
         avatarCache.removeValue(forKey: fileName)
+        rememberMissingAvatar(fileName)
         try? fileManager.removeItem(
             at: avatarsDirectory.appendingPathComponent((fileName as NSString).lastPathComponent)
         )
+    }
+
+    /// Existence/size check without reading the file (the
+    /// has-cached-image probes only need a yes/no; reading up to
+    /// 5MB on the main actor per probe was wasted work).
+    func avatarImageFileExists(fileName: String) -> Bool {
+        let url = avatarsDirectory.appendingPathComponent(
+            (fileName as NSString).lastPathComponent
+        )
+        guard let size = fileSize(at: url) else { return false }
+        return size > 0 && size <= 5 * 1024 * 1024
     }
 
     func avatarImageData(fileName: String) -> Data? {
@@ -1849,17 +2195,122 @@ final class AccountStore: ObservableObject {
         return data
     }
 
+    /// Display avatar, downsampled to at most 192px (largest tile
+    /// is 64pt) via ImageIO thumbnailing, which decodes at target
+    /// size instead of materialising the full image -- imported
+    /// avatars can be up to 5MB / thousands of pixels, and this is
+    /// called from view bodies on the main actor. Cached by the
+    /// content-addressed file name; misses are negative-cached so
+    /// a missing file is not re-stat'ed on every render.
+    ///
+    /// Cache misses for large files (>256KB) decode off the main
+    /// thread and return nil for now (letter placeholder); the
+    /// tile re-renders when avatarCacheVersion bumps. Small
+    /// files -- the normalised auto avatars are a few KB --
+    /// still decode synchronously so the account bar does not
+    /// flash letters on every launch.
     func avatarImage(for account: Account) -> UIImage? {
         guard let fileName = account.avatarImageFileName else { return nil }
+        return avatarImage(fileName: fileName)
+    }
+
+    func avatarImage(fileName: String) -> UIImage? {
         if let cached = avatarCache[fileName] {
             return cached
         }
-        guard let data = avatarImageData(fileName: fileName),
-              let image = UIImage(data: data) else {
+        if missingAvatarFiles.contains(fileName) {
             return nil
         }
-        avatarCache[fileName] = image
+        let url = avatarsDirectory.appendingPathComponent(
+            (fileName as NSString).lastPathComponent
+        )
+        if let size = fileSize(at: url), size > 256 * 1024 {
+            loadAvatarAsync(fileName: fileName, url: url)
+            return nil
+        }
+        guard let data = avatarImageData(fileName: fileName),
+              let image = Self.downsampledAvatar(data) else {
+            rememberMissingAvatar(fileName)
+            return nil
+        }
+        cacheAvatar(image, fileName: fileName)
         return image
+    }
+
+    private func cacheAvatar(_ image: UIImage, fileName: String) {
+        if avatarCache.count >= 96 {
+            // Evict half instead of clearing all: a full clear
+            // made every visible tile re-decode on next render.
+            for key in Array(avatarCache.keys.prefix(48)) {
+                avatarCache.removeValue(forKey: key)
+            }
+        }
+        avatarCache[fileName] = image
+    }
+
+    private func rememberMissingAvatar(_ fileName: String) {
+        if missingAvatarFiles.count >= 256 {
+            missingAvatarFiles.removeAll()
+        }
+        missingAvatarFiles.insert(fileName)
+    }
+
+    private func loadAvatarAsync(fileName: String, url: URL) {
+        guard !avatarLoadsInFlight.contains(fileName) else { return }
+        avatarLoadsInFlight.insert(fileName)
+        DispatchQueue.global(qos: .utility).async {
+            let data = try? Data(contentsOf: url)
+            let image = data.flatMap { Self.downsampledAvatar($0) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                MainActor.assumeIsolated {
+                    self.avatarLoadsInFlight.remove(fileName)
+                    if let image {
+                        self.cacheAvatar(image, fileName: fileName)
+                        self.scheduleAvatarVersionBump()
+                    } else {
+                        self.rememberMissingAvatar(fileName)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Coalesces a burst of async avatar loads (launch with many
+    /// accounts) into one publish.
+    private func scheduleAvatarVersionBump() {
+        guard !avatarVersionBumpScheduled else { return }
+        avatarVersionBumpScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            [weak self] in
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                self.avatarVersionBumpScheduled = false
+                self.avatarCacheVersion += 1
+            }
+        }
+    }
+
+    nonisolated private static func downsampledAvatar(
+        _ data: Data
+    ) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 192
+        ]
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let thumbnail = CGImageSourceCreateThumbnailAtIndex(
+               source, 0, options as CFDictionary
+           ) {
+            return UIImage(cgImage: thumbnail, scale: 3, orientation: .up)
+        }
+        // Full-size fallback only for small data: UIImage(data:)
+        // on a multi-MB import materialised the whole bitmap on
+        // the main thread just to fill a 44pt tile. Large data
+        // ImageIO cannot thumbnail is treated as missing.
+        guard data.count <= 512 * 1024 else { return nil }
+        return UIImage(data: data)
     }
 
     private func defaultAccountName(index: Int) -> String {

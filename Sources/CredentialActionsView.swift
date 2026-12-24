@@ -4,18 +4,51 @@ import UIKit
 
 /// Export/import buttons plus their password, file-picker and result flows.
 /// Used from Settings and from the empty-account screen (import only).
+///
+/// Presentation rules (the old layout silently ate export results):
+/// - Every presentation modifier hangs off ONE always-present row
+///   (the import button). Modifiers on the `Group` are copied onto
+///   each Form row, so several presenters raced for the same
+///   `isPresented` binding and UIKit dropped the presentation.
+/// - A single `sheet(item:)` enum replaces three `sheet(isPresented:)`
+///   modifiers, and the export/import work starts from the password
+///   sheet's `onDismiss`, never while it is still dismissing:
+///   presenting the result sheet or an error alert during that
+///   animation is dropped by SwiftUI while the binding stays true,
+///   so every later attempt also appeared to do nothing.
 struct CredentialActionsView: View {
     @ObservedObject var store: AccountStore
     var showExport: Bool = true
     var onImported: (([Account]) -> Void)?
 
-    @State private var showingExportPassword = false
-    @State private var showingImportPassword = false
+    private enum ActiveSheet: Identifiable {
+        case exportPassword
+        case importPassword
+        case exportResult
+
+        var id: String {
+            switch self {
+            case .exportPassword: return "exportPassword"
+            case .importPassword: return "importPassword"
+            case .exportResult: return "exportResult"
+            }
+        }
+    }
+
+    @State private var activeSheet: ActiveSheet?
+    /// Which sheet was up when `onDismiss` fires (`activeSheet` is
+    /// already nil by then).
+    @State private var lastPresentedSheet: ActiveSheet?
+    /// Password confirmed in a sheet, consumed by its `onDismiss`.
+    @State private var pendingExportPassword: String?
+    @State private var pendingImportPassword: String?
     @State private var showingFileImporter = false
     @State private var pendingImportData: Data?
     @State private var exportFileURL: URL?
+    @State private var exportData: Data?
     @State private var exportMissingNames: [String] = []
-    @State private var showingExportResult = false
+    @State private var showingFileExporter = false
+    @State private var exportSaveMessage: String?
     @State private var resultTitle = ""
     @State private var resultMessage = ""
     @State private var showingResult = false
@@ -25,11 +58,16 @@ struct CredentialActionsView: View {
         Group {
             if showExport {
                 Button {
-                    showingExportPassword = true
+                    startExportFlow()
                 } label: {
                     Label(store.t("export_credentials"), systemImage: "square.and.arrow.up")
                 }
-                .disabled(store.accounts.isEmpty || isWorking)
+                .disabled(isWorking)
+                if store.accounts.isEmpty {
+                    Text(store.t("no_accounts_to_export"))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
             }
             Button {
                 showingFileImporter = true
@@ -40,6 +78,23 @@ struct CredentialActionsView: View {
                 )
             }
             .disabled(isWorking)
+            // The single presenter for every sheet/alert/picker in
+            // this view; see the type comment.
+            .sheet(item: $activeSheet, onDismiss: handleSheetDismissed) { sheet in
+                sheetContent(sheet)
+            }
+            .fileImporter(
+                isPresented: $showingFileImporter,
+                allowedContentTypes: Self.importContentTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                handlePickedFile(result)
+            }
+            .alert(resultTitle, isPresented: $showingResult) {
+                Button(store.t("ok"), role: .cancel) {}
+            } message: {
+                Text(resultMessage)
+            }
             if isWorking {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -48,48 +103,69 @@ struct CredentialActionsView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingExportPassword) {
+    }
+
+    @ViewBuilder
+    private func sheetContent(_ sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .exportPassword:
             PasswordSheet(
                 store: store,
                 title: store.t("export_password_title"),
                 confirmTitle: store.t("export"),
                 requireConfirmation: true
             ) { password in
-                runExport(password: password)
+                // Do not export yet: handleSheetDismissed starts
+                // the work once this sheet is fully gone, so the
+                // result sheet / error alert can actually present.
+                pendingExportPassword = password
             }
-        }
-        .sheet(isPresented: $showingImportPassword) {
+        case .importPassword:
             PasswordSheet(
                 store: store,
                 title: store.t("import_password_title"),
                 confirmTitle: store.t("import"),
                 requireConfirmation: false
             ) { password in
+                pendingImportPassword = password
+            }
+        case .exportResult:
+            exportResultSheet
+        }
+    }
+
+    private func presentSheet(_ sheet: ActiveSheet) {
+        lastPresentedSheet = sheet
+        activeSheet = sheet
+    }
+
+    private func handleSheetDismissed() {
+        let dismissed = lastPresentedSheet
+        lastPresentedSheet = nil
+        switch dismissed {
+        case .exportPassword:
+            if let password = pendingExportPassword {
+                pendingExportPassword = nil
+                runExport(password: password)
+            }
+        case .importPassword:
+            if let password = pendingImportPassword {
+                pendingImportPassword = nil
                 runImport(password: password)
             }
-        }
-        .sheet(isPresented: $showingExportResult, onDismiss: {
+        case .exportResult:
             // The staged export contains session cookies; do not
             // leave it sitting in the temporary directory after
-            // the share sheet is done with it.
+            // the share/save sheet is done with it.
             if let exportFileURL {
                 try? FileManager.default.removeItem(at: exportFileURL)
             }
             exportFileURL = nil
-        }) {
-            exportResultSheet
-        }
-        .fileImporter(
-            isPresented: $showingFileImporter,
-            allowedContentTypes: Self.importContentTypes,
-            allowsMultipleSelection: false
-        ) { result in
-            handlePickedFile(result)
-        }
-        .alert(resultTitle, isPresented: $showingResult) {
-            Button(store.t("ok"), role: .cancel) {}
-        } message: {
-            Text(resultMessage)
+            exportData = nil
+            exportMissingNames = []
+            exportSaveMessage = nil
+        case nil:
+            break
         }
     }
 
@@ -112,11 +188,25 @@ struct CredentialActionsView: View {
                         .foregroundColor(.secondary)
                 }
                 if let exportFileURL {
+                    // Direct save is the primary path: ShareLink
+                    // alone can offer no useful destination for a
+                    // custom .musecred type on some devices.
+                    Button {
+                        showingFileExporter = true
+                    } label: {
+                        Label(store.t("export_save_to_files"), systemImage: "folder")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .glassProminentButton()
                     ShareLink(item: exportFileURL) {
                         Label(exportFileURL.lastPathComponent, systemImage: "square.and.arrow.up")
                             .frame(maxWidth: .infinity)
                     }
-                    .glassProminentButton()
+                }
+                if let exportSaveMessage {
+                    Text(exportSaveMessage)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
                 }
                 Spacer()
             }
@@ -125,38 +215,132 @@ struct CredentialActionsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(store.t("done")) { showingExportResult = false }
+                    Button(store.t("done")) { activeSheet = nil }
+                }
+            }
+            .fileExporter(
+                isPresented: $showingFileExporter,
+                document: MusecredDocument(data: exportData ?? Data()),
+                contentType: MusecredDocument.musecredType,
+                defaultFilename: exportFileURL?.lastPathComponent
+            ) { result in
+                switch result {
+                case .success:
+                    exportSaveMessage = store.t("export_saved")
+                case .failure(let error):
+                    if (error as NSError).code == NSUserCancelledError {
+                        return
+                    }
+                    exportSaveMessage = store.t("export_save_failed")
+                        + "\n" + error.localizedDescription
                 }
             }
         }
         .presentationDetents([.medium])
     }
 
-    private func handlePickedFile(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result, let url = urls.first else {
-            return
-        }
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer {
-            if scoped { url.stopAccessingSecurityScopedResource() }
-        }
-        // Size precheck + bounded read: never load an oversized
-        // (or size-unknown) picked file whole into memory; the
-        // archive cap is enforced before the password prompt.
-        guard let data = ZipArchive.readBounded(
-            url: url, limit: CredentialArchive.maxFileLength
-        ), !data.isEmpty else {
+    private func startExportFlow() {
+        guard !isWorking else { return }
+        guard !store.accounts.isEmpty else {
             showResult(
-                title: store.t("import_credentials"),
-                message: store.t("credential_too_large")
+                title: store.t("export_credentials"),
+                message: store.t("no_accounts_to_export")
             )
             return
         }
-        pendingImportData = data
-        showingImportPassword = true
+        presentSheet(.exportPassword)
+    }
+
+    private func handlePickedFile(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            if (error as NSError).code == NSUserCancelledError {
+                return
+            }
+            presentAfterPickerDismissal {
+                showResult(
+                    title: store.t("import_credentials"),
+                    message: store.t("credential_error")
+                        + "\n" + error.localizedDescription
+                )
+            }
+        case .success(let urls):
+            guard let url = urls.first else {
+                presentAfterPickerDismissal {
+                    showResult(
+                        title: store.t("import_credentials"),
+                        message: store.t("credential_error")
+                    )
+                }
+                return
+            }
+            // Reading up to 64MB must not block the main thread
+            // (this completion runs on it, mid picker dismissal).
+            // The bounded read runs detached; only the result
+            // handling below is back on the main actor, and the
+            // sheet/alert still goes through
+            // presentAfterPickerDismissal exactly as before, so
+            // the single-sheet presentation timing is unchanged.
+            isWorking = true
+            Task { @MainActor in
+                // Runs when this task ends, i.e. right after the
+                // presentation is scheduled below and well before
+                // it fires: the presenter row (import button) is
+                // re-enabled by then, and the security scope --
+                // held for the whole detached read because this
+                // task only resumes after it -- is released once
+                // the bytes are in memory.
+                defer { isWorking = false }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer {
+                    if scoped { url.stopAccessingSecurityScopedResource() }
+                }
+                // Size precheck + bounded read: never load an
+                // oversized (or size-unknown) picked file whole
+                // into memory; the archive cap is enforced before
+                // the password prompt.
+                let data = await Task.detached(priority: .userInitiated) {
+                    ZipArchive.readBounded(
+                        url: url, limit: CredentialArchive.maxFileLength
+                    )
+                }.value
+                guard let data, !data.isEmpty else {
+                    presentAfterPickerDismissal {
+                        showResult(
+                            title: store.t("import_credentials"),
+                            message: store.t("credential_too_large")
+                        )
+                    }
+                    return
+                }
+                pendingImportData = data
+                presentAfterPickerDismissal {
+                    presentSheet(.importPassword)
+                }
+            }
+        }
+    }
+
+    /// The fileImporter completion can fire while the picker is
+    /// still dismissing; presenting a sheet/alert in that window
+    /// is silently dropped. Wait out the dismissal first.
+    private func presentAfterPickerDismissal(_ action: @escaping () -> Void) {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard activeSheet == nil, !showingResult else { return }
+            action()
+        }
     }
 
     private func runExport(password: String) {
+        guard !isWorking else { return }
+        guard !store.accounts.isEmpty else {
+            showResult(
+                title: store.t("export_credentials"),
+                message: store.t("no_accounts_to_export")
+            )
+            return
+        }
         isWorking = true
         Task {
             defer { isWorking = false }
@@ -171,21 +355,59 @@ struct CredentialActionsView: View {
                 if let previous = exportFileURL, previous != url {
                     try? FileManager.default.removeItem(at: previous)
                 }
-                try result.data.write(to: url, options: [.atomic])
+                do {
+                    try result.data.write(to: url, options: [.atomic])
+                } catch {
+                    isWorking = false
+                    showResult(
+                        title: store.t("export_credentials"),
+                        message: store.t("export_write_failed")
+                            + "\n" + error.localizedDescription
+                    )
+                    return
+                }
+                // Prove the staged file is really there and whole
+                // before offering it: a share/save sheet pointing
+                // at a missing or truncated file fails silently.
+                let stagedSize = (try? FileManager.default
+                    .attributesOfItem(atPath: url.path)[.size] as? NSNumber)?
+                    .intValue
+                guard !result.data.isEmpty, stagedSize == result.data.count else {
+                    try? FileManager.default.removeItem(at: url)
+                    isWorking = false
+                    showResult(
+                        title: store.t("export_credentials"),
+                        message: store.t("export_write_failed")
+                    )
+                    return
+                }
                 exportFileURL = url
+                exportData = result.data
                 exportMissingNames = result.missingLoginNames
-                showingExportResult = true
+                exportSaveMessage = nil
+                // Re-enable the presenter row before presenting:
+                // the sheet hangs off the import button, which is
+                // disabled while working.
+                isWorking = false
+                presentSheet(.exportResult)
             } catch {
+                isWorking = false
                 showResult(
                     title: store.t("export_credentials"),
-                    message: errorMessage(for: error)
+                    message: errorMessage(for: error, isExport: true)
                 )
             }
         }
     }
 
     private func runImport(password: String) {
-        guard let data = pendingImportData else { return }
+        guard let data = pendingImportData else {
+            showResult(
+                title: store.t("import_credentials"),
+                message: store.t("credential_error")
+            )
+            return
+        }
         pendingImportData = nil
         isWorking = true
         Task {
@@ -218,17 +440,19 @@ struct CredentialActionsView: View {
                     message += "\n\n" + store.t("import_need_relogin")
                         + needRelogin.joined(separator: ", ")
                 }
+                isWorking = false
                 showResult(title: store.t("import_done"), message: message)
             } catch {
+                isWorking = false
                 showResult(
                     title: store.t("import_credentials"),
-                    message: errorMessage(for: error)
+                    message: errorMessage(for: error, isExport: false)
                 )
             }
         }
     }
 
-    private func errorMessage(for error: Error) -> String {
+    private func errorMessage(for error: Error, isExport: Bool) -> String {
         if let archiveError = error as? CredentialArchive.ArchiveError {
             switch archiveError {
             case .unsupportedVersion:
@@ -236,10 +460,19 @@ struct CredentialActionsView: View {
             case .tooLarge:
                 return store.t("credential_too_large")
             case .authenticationFailed:
-                break
+                // On export this is not a wrong password (nothing
+                // was decrypted): the password was unusable or
+                // encryption failed. Say so instead of blaming a
+                // corrupt file that was never written.
+                return isExport
+                    ? store.t("export_failed")
+                    : store.t("credential_error")
             }
         }
-        return store.t("credential_error")
+        let base = isExport
+            ? store.t("export_failed")
+            : store.t("credential_error")
+        return base + "\n" + error.localizedDescription
     }
 
     private func showResult(title: String, message: String) {
@@ -249,8 +482,35 @@ struct CredentialActionsView: View {
     }
 }
 
+/// `.musecred` document for the direct "save to Files" export path.
+private struct MusecredDocument: FileDocument {
+    static var musecredType: UTType {
+        UTType(filenameExtension: "musecred") ?? .data
+    }
+
+    static var readableContentTypes: [UTType] { [musecredType, .data] }
+    static var writableContentTypes: [UTType] { [musecredType] }
+
+    var data: Data
+
+    init(data: Data) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
 private struct PasswordSheet: View {
-    @ObservedObject var store: AccountStore
+    /// Plain reference (localized strings only): observing the
+    /// store re-rendered this sheet on every unrelated publish
+    /// while typing a password.
+    var store: AccountStore
     let title: String
     let confirmTitle: String
     let requireConfirmation: Bool
@@ -261,6 +521,11 @@ private struct PasswordSheet: View {
     @State private var passwordAgain = ""
 
     private var validationMessage: String? {
+        // CredentialArchive refuses passwords over 1024 chars;
+        // catch it here instead of failing the export afterwards.
+        if password.count > 1024 {
+            return store.t("password_too_long")
+        }
         if requireConfirmation {
             if password.count < 8 {
                 return store.t("password_min_length")
@@ -273,6 +538,7 @@ private struct PasswordSheet: View {
     }
 
     private var isValid: Bool {
+        guard password.count <= 1024 else { return false }
         if requireConfirmation {
             return password.count >= 8 && password == passwordAgain
         }
@@ -304,9 +570,11 @@ private struct PasswordSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(confirmTitle) {
-                        let value = password
+                        // Record first, then dismiss: the parent
+                        // starts the work from the sheet's
+                        // onDismiss and must see the password.
+                        onConfirm(password)
                         dismiss()
-                        onConfirm(value)
                     }
                     .disabled(!isValid)
                 }

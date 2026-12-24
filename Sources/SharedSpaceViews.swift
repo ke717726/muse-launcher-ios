@@ -21,7 +21,11 @@ struct SharedSpaceListView: View {
     @State private var isWorking = false
 
     var body: some View {
-        NavigationStack {
+        let accountsByID = Dictionary(
+            store.accounts.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return NavigationStack {
             Group {
                 if spaceStore.spaces.isEmpty {
                     emptyView
@@ -38,7 +42,7 @@ struct SharedSpaceListView: View {
                                         onSelectAccount: onSelectAccount
                                     )
                                 } label: {
-                                    spaceRow(space)
+                                    spaceRow(space, accountsByID: accountsByID)
                                 }
                             }
                         } footer: {
@@ -135,8 +139,12 @@ struct SharedSpaceListView: View {
         .padding()
     }
 
-    private func spaceRow(_ space: SharedSpace) -> some View {
-        let count = spaceStore.entries(for: space.id).count
+    private func spaceRow(
+        _ space: SharedSpace,
+        accountsByID: [UUID: Account]
+    ) -> some View {
+        // Count only: entries(for:) sorts, which a row never needs.
+        let count = spaceStore.entriesBySpace[space.id]?.count ?? 0
         let size = spaceStore.totalSize(for: space.id)
         return HStack(spacing: 12) {
             ZStack {
@@ -150,7 +158,7 @@ struct SharedSpaceListView: View {
                 Text(space.name)
                     .font(.body.weight(.semibold))
                     .lineLimit(1)
-                Text(boundSummary(space))
+                Text(boundSummary(space, accountsByID: accountsByID))
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -168,15 +176,27 @@ struct SharedSpaceListView: View {
         .padding(.vertical, 2)
     }
 
-    private func boundSummary(_ space: SharedSpace) -> String {
+    private func boundSummary(
+        _ space: SharedSpace,
+        accountsByID: [UUID: Account]
+    ) -> String {
         let names = space.boundAccounts.map { bound in
-            store.accounts.first { $0.id == bound.id }?.displayName ?? bound.name
+            accountsByID[bound.id]?.displayName ?? bound.name
         }
         return store.t("space_bound_to") + names.joined(separator: ", ")
     }
 
+    /// Shared formatter: the class-method convenience builds a
+    /// new ByteCountFormatter per call, and this runs per row
+    /// per body pass. Main-actor UI use only.
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+
     static func byteText(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        byteFormatter.string(fromByteCount: bytes)
     }
 
     // MARK: Zip import
@@ -200,25 +220,23 @@ struct SharedSpaceListView: View {
         isWorking = true
         Task { @MainActor in
             defer { isWorking = false }
+            // Security-scoped access is balanced on the main actor
+            // around the detached work below; the scope stays held
+            // for the whole read because this task only resumes
+            // (and runs the defer) after the detached task ends.
             let scoped = url.startAccessingSecurityScopedResource()
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
-            // Refuse oversized archives before loading them into
-            // memory at all (bounded read also covers files whose
-            // size cannot be determined up front); ZipArchive
-            // enforces the same cap (and the extracted-size caps)
-            // again during parsing.
-            guard let data = ZipArchive.readBounded(
-                url: url, limit: ZipArchive.maxInputSize
-            ), !data.isEmpty else {
-                notice = store.t("space_import_too_large")
-                return
-            }
-            // Parsing/inflating can be slow for big bundles; keep it
-            // off the main actor, commit back on it.
+            // Copying (up to 560MB, bounded and chunked),
+            // parsing/inflating and spilling the entries to
+            // staging files can all be slow for big bundles; keep
+            // them off the main actor, only the UI state update
+            // below runs on it. The archive bytes are never loaded
+            // whole into memory, and the pending import holds
+            // staging file URLs, not data.
             let parsed = await Task.detached(priority: .userInitiated) {
-                SharedSpaceStore.parseSpaceArchive(data: data)
+                SharedSpaceStore.parseSpaceArchive(url: url)
             }.value
             switch parsed {
             case .success(let pending):
@@ -227,7 +245,9 @@ struct SharedSpaceListView: View {
                 notice = store.t("space_import_too_large")
             case .failure(.missingFiles):
                 notice = store.t("space_import_missing")
-            case .failure:
+            case .failure(.saveFailed):
+                notice = store.t("save_failed")
+            case .failure(.invalidArchive):
                 notice = store.t("space_import_invalid")
             }
         }
@@ -238,7 +258,10 @@ struct SharedSpaceListView: View {
 /// binding. Nobody is preselected, and the binding locks on save.
 struct SharedSpaceCreateView: View {
     @ObservedObject var store: AccountStore
-    @ObservedObject var spaceStore: SharedSpaceStore
+    /// Plain reference (save action only): observing it
+    /// re-rendered this form on every shared-space publish
+    /// while typing the space name.
+    var spaceStore: SharedSpaceStore
     var pendingImport: SharedSpaceStore.PendingSpaceImport?
 
     @Environment(\.dismiss) private var dismiss
@@ -246,6 +269,10 @@ struct SharedSpaceCreateView: View {
     @State private var colorHex: String = AccountPalette.colors[4]
     @State private var selectedIDs: Set<UUID> = []
     @State private var isWorking = false
+    /// Set once an import commits (which discards its staging
+    /// files itself), so `onDisappear` only cleans up staging
+    /// for a cancelled import.
+    @State private var committedImport = false
     @State private var notice: String?
 
     var body: some View {
@@ -295,6 +322,7 @@ struct SharedSpaceCreateView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(store.t("cancel")) { dismiss() }
+                        .disabled(isWorking)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(store.t("save")) { save() }
@@ -308,10 +336,24 @@ struct SharedSpaceCreateView: View {
                         .glassSurface(cornerRadius: 16)
                 }
             }
+            // A commit streams from the staging files; dismissing
+            // mid-commit would discard them under the copy and
+            // roll the import back, so the sheet stays put (and
+            // Cancel is disabled) until it finishes.
+            .interactiveDismissDisabled(isWorking)
             .onAppear {
                 if let pendingImport, name.isEmpty {
                     name = pendingImport.suggestedName
                     colorHex = pendingImport.colorHex
+                }
+            }
+            .onDisappear {
+                // Cancelled import: its spilled staging files are
+                // nobody else's to clean up. A committed import
+                // already discarded them; a failed commit keeps
+                // them only while this sheet is up for a retry.
+                if let pendingImport, !committedImport {
+                    pendingImport.discardStaging()
                 }
             }
             .alert(store.t("shared_spaces"), isPresented: Binding(
@@ -381,6 +423,7 @@ struct SharedSpaceCreateView: View {
                 )
                 switch result {
                 case .success:
+                    committedImport = true
                     dismiss()
                 case .failure:
                     notice = store.t("save_failed")
@@ -470,9 +513,28 @@ struct SharedSpaceDetailView: View {
     }
 
     var body: some View {
-        Group {
-            if let space {
-                content(space)
+        // One snapshot per body pass. space/liveBound/accessLevel/
+        // entries are computed properties that scan accounts and
+        // build Sets; body, toolbar, content and the feed sheet
+        // used to each recompute them (accessLevel alone ran via
+        // isLocked + isOrphaned + actingIsBound on every pass).
+        let currentSpace = space
+        let access = accessLevel
+        let live = liveBound
+        let currentEntries = spaceStore.entries(for: spaceID)
+        let accountsByID = Dictionary(
+            store.accounts.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return Group {
+            if let currentSpace {
+                content(
+                    currentSpace,
+                    access: access,
+                    live: live,
+                    entries: currentEntries,
+                    accountsByID: accountsByID
+                )
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "folder.badge.questionmark")
@@ -484,9 +546,9 @@ struct SharedSpaceDetailView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .navigationTitle(space?.name ?? store.t("shared_spaces"))
+        .navigationTitle(currentSpace?.name ?? store.t("shared_spaces"))
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { toolbarContent }
+        .toolbar { toolbarContent(access: access, entriesEmpty: currentEntries.isEmpty) }
         .environment(\.editMode, $editMode)
         .overlay {
             if isWorking || spaceStore.importProgress != nil {
@@ -541,7 +603,7 @@ struct SharedSpaceDetailView: View {
             textEditorSheet
         }
         .sheet(isPresented: feedTargetBinding) {
-            feedTargetSheet
+            feedTargetSheet(live: live)
         }
         .alert(store.t("space_rename_file"), isPresented: Binding(
             get: { renamingEntry != nil },
@@ -612,7 +674,11 @@ struct SharedSpaceDetailView: View {
     }
 
     @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
+    private func toolbarContent(
+        access: SharedSpaceStore.SharedSpaceAccess,
+        entriesEmpty: Bool
+    ) -> some ToolbarContent {
+        let locked = access == .locked
         ToolbarItemGroup(placement: .primaryAction) {
             if editMode == .active {
                 Button(store.t("done")) {
@@ -630,27 +696,27 @@ struct SharedSpaceDetailView: View {
                     } label: {
                         Label(store.t("space_rename"), systemImage: "pencil")
                     }
-                    .disabled(isLocked)
+                    .disabled(locked)
                     Button {
                         exportZip()
                     } label: {
                         Label(store.t("space_export_zip"), systemImage: "square.and.arrow.up")
                     }
-                    .disabled(isLocked)
-                    if !spaceStore.entries(for: spaceID).isEmpty {
+                    .disabled(locked)
+                    if !entriesEmpty {
                         Button {
                             editMode = .active
                         } label: {
                             Label(store.t("space_select_files"), systemImage: "checkmark.circle")
                         }
-                        .disabled(isLocked)
+                        .disabled(locked)
                     }
                     Button(role: .destructive) {
                         showingDeleteSpace = true
                     } label: {
                         Label(store.t("space_delete"), systemImage: "trash")
                     }
-                    .disabled(isLocked)
+                    .disabled(locked)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -667,23 +733,31 @@ struct SharedSpaceDetailView: View {
                         systemImage: "paperplane"
                     )
                 }
-                .disabled(isLocked || isOrphaned)
+                .disabled(locked || access == .orphaned || access == .missing)
             }
         }
     }
 
     @ViewBuilder
-    private func content(_ space: SharedSpace) -> some View {
+    private func content(
+        _ space: SharedSpace,
+        access: SharedSpaceStore.SharedSpaceAccess,
+        live: [Account],
+        entries: [SharedFileEntry],
+        accountsByID: [UUID: Account]
+    ) -> some View {
+        let locked = access == .locked
+        let orphaned = access == .orphaned || access == .missing
         List(selection: $selection) {
             Section {
-                boundHeader(space)
+                boundHeader(space, accountsByID: accountsByID)
                 if spaceStore.degradedSpaceIDs.contains(spaceID) {
                     Label(store.t("space_degraded_note"), systemImage: "exclamationmark.triangle")
                         .font(.footnote)
                         .foregroundColor(.orange)
                 }
             }
-            if isLocked {
+            if locked {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
                         Label(store.t("space_locked_title"), systemImage: "lock.fill")
@@ -691,7 +765,7 @@ struct SharedSpaceDetailView: View {
                         Text(store.t("space_locked_message"))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
-                        ForEach(liveBound) { account in
+                        ForEach(live) { account in
                             Button {
                                 onSelectAccount(account)
                             } label: {
@@ -705,7 +779,7 @@ struct SharedSpaceDetailView: View {
                     .padding(.vertical, 4)
                 }
             } else {
-                if isOrphaned {
+                if orphaned {
                     Section {
                         Label(store.t("space_orphaned_note"), systemImage: "person.crop.circle.badge.xmark")
                             .font(.footnote)
@@ -713,16 +787,15 @@ struct SharedSpaceDetailView: View {
                     }
                 }
                 Section {
-                    importMenu
+                    importMenu(actingIsBound: access == .usable)
                 }
                 Section(store.t("space_files")) {
-                    let entries = spaceStore.entries(for: spaceID)
                     if entries.isEmpty {
                         Text(store.t("space_no_files"))
                             .foregroundColor(.secondary)
                     } else {
                         ForEach(entries) { entry in
-                            entryRow(entry)
+                            entryRow(entry, locked: locked, orphaned: orphaned)
                                 .tag(entry.id)
                         }
                     }
@@ -732,7 +805,10 @@ struct SharedSpaceDetailView: View {
         .listStyle(.insetGrouped)
     }
 
-    private func boundHeader(_ space: SharedSpace) -> some View {
+    private func boundHeader(
+        _ space: SharedSpace,
+        accountsByID: [UUID: Account]
+    ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "lock.fill")
@@ -743,9 +819,9 @@ struct SharedSpaceDetailView: View {
                     .foregroundColor(.secondary)
             }
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                LazyHStack(spacing: 8) {
                     ForEach(space.boundAccounts, id: \.id) { bound in
-                        let live = store.accounts.first { $0.id == bound.id }
+                        let live = accountsByID[bound.id]
                         HStack(spacing: 6) {
                             if let live {
                                 AccountAvatarView(store: store, account: live, size: 22)
@@ -773,7 +849,7 @@ struct SharedSpaceDetailView: View {
         .padding(.vertical, 2)
     }
 
-    private var importMenu: some View {
+    private func importMenu(actingIsBound: Bool) -> some View {
         Menu {
             Button {
                 showingFileImporter = true
@@ -807,7 +883,11 @@ struct SharedSpaceDetailView: View {
         .disabled(!actingIsBound)
     }
 
-    private func entryRow(_ entry: SharedFileEntry) -> some View {
+    private func entryRow(
+        _ entry: SharedFileEntry,
+        locked: Bool,
+        orphaned: Bool
+    ) -> some View {
         HStack(spacing: 12) {
             Image(systemName: entry.kind.systemImage)
                 .font(.title3)
@@ -847,7 +927,7 @@ struct SharedSpaceDetailView: View {
             } label: {
                 Label(store.t("space_feed"), systemImage: "paperplane")
             }
-            .disabled(isLocked || isOrphaned)
+            .disabled(locked || orphaned)
             Button {
                 previewURL = spaceStore.fileURL(spaceID: spaceID, entry: entry)
             } label: {
@@ -882,14 +962,21 @@ struct SharedSpaceDetailView: View {
                 Label(store.t("space_feed"), systemImage: "paperplane")
             }
             .tint(.accentColor)
-            .disabled(isLocked || isOrphaned)
+            .disabled(locked || orphaned)
         }
     }
+
+    private static let entryDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
 
     private func entrySubtitle(_ entry: SharedFileEntry) -> String {
         var parts = [
             SharedSpaceListView.byteText(entry.size),
-            entry.createdAt.formatted(date: .abbreviated, time: .shortened)
+            Self.entryDateFormatter.string(from: entry.createdAt)
         ]
         if let source = entry.sourceAccountName, !source.isEmpty {
             parts.append(source)
@@ -975,11 +1062,11 @@ struct SharedSpaceDetailView: View {
         )
     }
 
-    private var feedTargetSheet: some View {
+    private func feedTargetSheet(live: [Account]) -> some View {
         NavigationStack {
             List {
                 Section {
-                    ForEach(liveBound) { account in
+                    ForEach(live) { account in
                         Button {
                             let ids = feedEntryIDs ?? []
                             feedEntryIDs = nil
@@ -1183,10 +1270,14 @@ struct SharedSpaceDetailView: View {
         }
     }
 
-    private static func stamp() -> String {
+    private static let stampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return formatter.string(from: Date())
+        return formatter
+    }()
+
+    private static func stamp() -> String {
+        stampFormatter.string(from: Date())
     }
 
     private static func imageExtension(for data: Data) -> String {

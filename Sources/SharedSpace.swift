@@ -141,11 +141,16 @@ final class SharedSpaceStore: ObservableObject {
 
     private let fileManager = FileManager.default
 
+    /// Resolved once; was computed, so every fileURL/manifest
+    /// lookup paid a search-path query + createDirectory syscall.
+    private static var cachedRootDirectory: URL?
     private var rootDirectory: URL {
+        if let cached = Self.cachedRootDirectory { return cached }
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         let dir = base.appendingPathComponent("SharedSpace", isDirectory: true)
         try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.cachedRootDirectory = dir
         return dir
     }
 
@@ -177,6 +182,8 @@ final class SharedSpaceStore: ObservableObject {
         // Prune stale ones at launch so sensitive file copies do
         // not accumulate indefinitely.
         Self.pruneStagedCopies(in: manualPickDirectory)
+        // Import staging left by a killed/crashed import session.
+        Self.pruneImportStaging()
     }
 
     // MARK: Loading
@@ -196,7 +203,10 @@ final class SharedSpaceStore: ObservableObject {
     private static func jsonEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        // Compact: manifests are rewritten on the main actor per
+        // entry mutation; pretty-printing only inflates the
+        // serialize/fsync/re-parse cycle. Parsers read either form.
+        encoder.outputFormatting = [.sortedKeys]
         return encoder
     }
 
@@ -252,17 +262,86 @@ final class SharedSpaceStore: ObservableObject {
     /// is preserved, and the new file lands. If the damaged file
     /// cannot be archived, the write is refused rather than
     /// destroying the only copy.
+    /// Last bytes this store committed per file, keyed by
+    /// size+mtime. writeJSON used to re-read and fully decode the
+    /// current file (twice) on the main actor just to decide the
+    /// .bak rotation; a stat match proves the disk file is still
+    /// the valid one we wrote. Any mismatch falls back to the
+    /// read+decode check below.
+    private var committedCache: [URL: (size: Int, modified: Date, data: Data)] = [:]
+    /// Bytes last rotated into each file's `.bak` this launch.
+    private var lastBackupData: [URL: Data] = [:]
+
+    private func stat(of url: URL) -> (size: Int, modified: Date)? {
+        let attributes = try? fileManager.attributesOfItem(atPath: url.path)
+        guard let size = (attributes?[.size] as? NSNumber)?.intValue,
+              let modified = attributes?[.modificationDate] as? Date else {
+            return nil
+        }
+        return (size: size, modified: modified)
+    }
+
     private func writeJSON<T: Codable>(_ value: T, to url: URL) -> Bool {
         guard let data = try? Self.jsonEncoder().encode(value) else { return false }
+        // Write dedupe: identical bytes already committed (stat
+        // proves the disk file is still that write) skip the
+        // .bak rotation and both fsyncs. Rename-to-same-name and
+        // other no-op mutations used to pay full price.
+        if let stat = stat(of: url),
+           let cached = committedCache[url],
+           cached.size == stat.size, cached.modified == stat.modified,
+           cached.data == data {
+            return true
+        }
         do {
             try fileManager.createDirectory(
                 at: url.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
             if fileManager.fileExists(atPath: url.path) {
-                if readJSON(T.self, from: url) != nil,
-                   let committed = try? Data(contentsOf: url) {
-                    try atomicWrite(committed, to: url.appendingPathExtension("bak"))
+                let cachedCommitted: Data? = {
+                    guard let stat = stat(of: url),
+                          let cached = committedCache[url],
+                          cached.size == stat.size,
+                          cached.modified == stat.modified else {
+                        return nil
+                    }
+                    return cached.data
+                }()
+                if let committed = cachedCommitted
+                    ?? (readJSON(T.self, from: url) != nil
+                        ? try? Data(contentsOf: url) : nil) {
+                    // Skip re-writing a .bak that already holds
+                    // exactly these bytes.
+                    if lastBackupData[url] != committed
+                        || !fileManager.fileExists(
+                            atPath: url.appendingPathExtension("bak").path
+                        ) {
+                        // `committed` is exactly the bytes currently
+                        // at `url` (stat-verified cache hit, or just
+                        // read back from disk), and that file was
+                        // fsynced when it landed. Hard-linking it
+                        // into `.bak` therefore preserves the same
+                        // durable inode with no byte copy and no
+                        // second data fsync; the main write below
+                        // replaces `url` with a fresh inode, leaving
+                        // `.bak` on the old one. Nothing ever edits
+                        // these files in place, so the shared inode
+                        // cannot change under the backup. Fall back
+                        // to a full atomic copy if linking fails.
+                        do {
+                            try atomicLinkBackup(
+                                from: url,
+                                to: url.appendingPathExtension("bak")
+                            )
+                        } catch {
+                            try atomicWrite(
+                                committed,
+                                to: url.appendingPathExtension("bak")
+                            )
+                        }
+                        lastBackupData[url] = committed
+                    }
                 } else {
                     let stamp = Int(Date().timeIntervalSince1970)
                     let archive = url.appendingPathExtension(
@@ -272,19 +351,44 @@ final class SharedSpaceStore: ObservableObject {
                 }
             }
             try atomicWrite(data, to: url)
+            if let stat = stat(of: url), stat.size == data.count {
+                committedCache[url] = (size: stat.size, modified: stat.modified, data: data)
+            } else {
+                committedCache[url] = nil
+            }
             return true
         } catch {
             return false
         }
     }
 
+    /// Write-temp-fsync-rename, with the temp file written through
+    /// a single handle (the old path wrote the bytes, reopened the
+    /// file, then fsynced). The file data is fsynced before the
+    /// rename lands, exactly as before; the containing directory
+    /// is fsynced after the rename so the new directory entry
+    /// itself is durable across a crash, which the old code did
+    /// not guarantee. Directory fsync is best-effort: the rename
+    /// has already landed, so failing the write here would report
+    /// failure for a file that is in fact committed and desync
+    /// callers' rollback logic from disk.
     private func atomicWrite(_ data: Data, to url: URL) throws {
         let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
         do {
-            try data.write(to: tmp, options: [])
+            guard fileManager.createFile(atPath: tmp.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
             let handle = try FileHandle(forWritingTo: tmp)
-            try handle.synchronize()
-            try handle.close()
+            do {
+                if !data.isEmpty {
+                    try handle.write(contentsOf: data)
+                }
+                try handle.synchronize()
+                try handle.close()
+            } catch {
+                try? handle.close()
+                throw error
+            }
             if fileManager.fileExists(atPath: url.path) {
                 _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
             } else {
@@ -294,6 +398,39 @@ final class SharedSpaceStore: ObservableObject {
             try? fileManager.removeItem(at: tmp)
             throw error
         }
+        syncDirectory(url.deletingLastPathComponent())
+    }
+
+    /// Atomically points `url` at the same inode as `source` via a
+    /// hard link staged under a temp name, then renames it over
+    /// `url` and fsyncs the directory. The source bytes were
+    /// fsynced when `source` itself landed, so no data copy or
+    /// data fsync is needed for the backup to be durable.
+    private func atomicLinkBackup(from source: URL, to url: URL) throws {
+        let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
+        do {
+            try fileManager.linkItem(at: source, to: tmp)
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try fileManager.moveItem(at: tmp, to: url)
+            }
+        } catch {
+            try? fileManager.removeItem(at: tmp)
+            throw error
+        }
+        syncDirectory(url.deletingLastPathComponent())
+    }
+
+    /// Best-effort fsync of a directory so a rename inside it
+    /// survives a crash. See `atomicWrite` for why failures are
+    /// not propagated.
+    private func syncDirectory(_ directory: URL) {
+        guard let handle = try? FileHandle(forReadingFrom: directory) else {
+            return
+        }
+        try? handle.synchronize()
+        try? handle.close()
     }
 
     @discardableResult
@@ -321,6 +458,7 @@ final class SharedSpaceStore: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool) {
+        guard isEnabled != enabled else { return }
         isEnabled = enabled
         persistIndex()
     }
@@ -331,8 +469,20 @@ final class SharedSpaceStore: ObservableObject {
         spaces.first { $0.id == id }
     }
 
+    /// Newest-first cache validated by full equality with the
+    /// stored array (cheap next to a sort, and exact: renames or
+    /// deletions miss and re-sort). entries(for:) is called
+    /// several times per body pass.
+    private var sortedEntriesCache: [UUID: (source: [SharedFileEntry], sorted: [SharedFileEntry])] = [:]
+
     func entries(for spaceID: UUID) -> [SharedFileEntry] {
-        (entriesBySpace[spaceID] ?? []).sorted { $0.createdAt > $1.createdAt }
+        let entries = entriesBySpace[spaceID] ?? []
+        if let cached = sortedEntriesCache[spaceID], cached.source == entries {
+            return cached.sorted
+        }
+        let sorted = entries.sorted { $0.createdAt > $1.createdAt }
+        sortedEntriesCache[spaceID] = (source: entries, sorted: sorted)
+        return sorted
     }
 
     func totalSize(for spaceID: UUID) -> Int64 {
@@ -473,6 +623,19 @@ final class SharedSpaceStore: ObservableObject {
     /// account the user is operating as and must be bound. Copies run
     /// off the main actor with progress; security-scoped access is
     /// held for the whole copy and always released.
+    ///
+    /// The manifest is persisted once for the whole batch (after
+    /// the last file, or after the last landed file on a partial
+    /// failure), not once per file: every persist rewrites the
+    /// manifest and its `.bak` with an fsync each on the main
+    /// actor, so a large batch used to pay up to two main-thread
+    /// fsyncs per file. Entries are appended in memory as they
+    /// land; if the single batch persist fails, the whole batch
+    /// is rolled back (entries and files) so memory never claims
+    /// files the on-disk manifest does not have. Trade-off: a
+    /// crash mid-batch leaves copied bytes orphaned on disk with
+    /// the previous manifest intact, instead of a half-imported
+    /// manifest; the space itself stays consistent either way.
     func importFiles(
         spaceID: UUID,
         urls: [URL],
@@ -481,24 +644,68 @@ final class SharedSpaceStore: ObservableObject {
         guard let actingAccount, canUse(spaceID: spaceID, accountID: actingAccount.id) else {
             return .failure(.notBound)
         }
-        var imported = 0
+        var importedEntries: [SharedFileEntry] = []
+        importedEntries.reserveCapacity(urls.count)
         for url in urls {
             let result = await importOneFile(
                 spaceID: spaceID,
                 sourceURL: url,
                 displayName: url.lastPathComponent,
-                sourceAccount: actingAccount
+                sourceAccount: actingAccount,
+                persistManifestAfter: false
             )
             switch result {
-            case .success:
-                imported += 1
+            case .success(let entry):
+                importedEntries.append(entry)
             case .failure(let error):
-                if imported == 0 { return .failure(error) }
+                if importedEntries.isEmpty { return .failure(error) }
                 // Partial success: keep what landed, report the count.
-                return .success(imported)
+                guard await persistImportedEntries(importedEntries, spaceID: spaceID) else {
+                    return .failure(.saveFailed)
+                }
+                return .success(importedEntries.count)
             }
         }
-        return .success(imported)
+        guard await persistImportedEntries(importedEntries, spaceID: spaceID) else {
+            return .failure(.saveFailed)
+        }
+        return .success(importedEntries.count)
+    }
+
+    /// Persists the manifest once for a batch of entries that were
+    /// appended with `persistManifestAfter: false`. On failure the
+    /// batch is rolled back so in-memory entries and the on-disk
+    /// manifest stay in agreement. Only a landed manifest rebuild
+    /// clears the degraded flag; clearing it before the write
+    /// would let a failed import present the space as healthy
+    /// (and exportable as empty).
+    private func persistImportedEntries(
+        _ entries: [SharedFileEntry],
+        spaceID: UUID
+    ) async -> Bool {
+        guard !entries.isEmpty else { return true }
+        guard persistManifest(spaceID: spaceID) else {
+            await rollbackImportedEntries(entries, spaceID: spaceID)
+            return false
+        }
+        degradedSpaceIDs.remove(spaceID)
+        return true
+    }
+
+    /// Removes batch entries (memory first, then their files off
+    /// the main actor) after a failed manifest persist.
+    private func rollbackImportedEntries(
+        _ entries: [SharedFileEntry],
+        spaceID: UUID
+    ) async {
+        let ids = Set(entries.map(\.id))
+        entriesBySpace[spaceID]?.removeAll { ids.contains($0.id) }
+        let urls = entries.map { fileURL(spaceID: spaceID, entry: $0) }
+        await Task.detached(priority: .userInitiated) {
+            for url in urls {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }.value
     }
 
     func importOneFile(
@@ -508,10 +715,35 @@ final class SharedSpaceStore: ObservableObject {
         sourceAccount: Account?,
         sourceAccountNameOverride: String? = nil
     ) async -> Result<SharedFileEntry, ImportError> {
+        await importOneFile(
+            spaceID: spaceID,
+            sourceURL: sourceURL,
+            displayName: displayName,
+            sourceAccount: sourceAccount,
+            sourceAccountNameOverride: sourceAccountNameOverride,
+            persistManifestAfter: true
+        )
+    }
+
+    /// Batch variant: with `persistManifestAfter: false` the entry
+    /// is appended in memory only and the caller must persist the
+    /// manifest once for the batch (see `importFiles`), rolling
+    /// the batch back if that persist fails.
+    private func importOneFile(
+        spaceID: UUID,
+        sourceURL: URL,
+        displayName: String,
+        sourceAccount: Account?,
+        sourceAccountNameOverride: String? = nil,
+        persistManifestAfter: Bool
+    ) async -> Result<SharedFileEntry, ImportError> {
         guard space(id: spaceID) != nil else { return .failure(.unreadable) }
         guard (entriesBySpace[spaceID]?.count ?? 0) < Self.maxEntriesPerSpace else {
             return .failure(.spaceFull)
         }
+        // Security-scoped access is held across the awaited copy
+        // (the defer runs only when this function returns) and
+        // always released.
         let scoped = sourceURL.startAccessingSecurityScopedResource()
         defer {
             if scoped { sourceURL.stopAccessingSecurityScopedResource() }
@@ -523,7 +755,68 @@ final class SharedSpaceStore: ObservableObject {
         if let size = values?.fileSize, Int64(size) > Self.maxFileSize {
             return .failure(.tooLarge)
         }
+        return await importEntry(
+            spaceID: spaceID,
+            displayName: displayName,
+            sourceAccount: sourceAccount,
+            sourceAccountNameOverride: sourceAccountNameOverride,
+            payload: .file(
+                sourceURL: sourceURL,
+                expectedSize: Int64(values?.fileSize ?? 0)
+            ),
+            persistManifestAfter: persistManifestAfter
+        )
+    }
 
+    /// Imports in-memory data (photo library images, pasted text).
+    /// The bytes are written straight to their destination off the
+    /// main actor; the old path wrote up to 256MB to a temporary
+    /// file on the main actor and then copied it a second time.
+    func importData(
+        spaceID: UUID,
+        data: Data,
+        displayName: String,
+        actingAccount: Account?
+    ) async -> Result<SharedFileEntry, ImportError> {
+        guard let actingAccount, canUse(spaceID: spaceID, accountID: actingAccount.id) else {
+            return .failure(.notBound)
+        }
+        guard Int64(data.count) <= Self.maxFileSize else { return .failure(.tooLarge) }
+        return await importEntry(
+            spaceID: spaceID,
+            displayName: displayName,
+            sourceAccount: actingAccount,
+            sourceAccountNameOverride: nil,
+            payload: .data(data),
+            persistManifestAfter: true
+        )
+    }
+
+    private enum ImportPayload {
+        case file(sourceURL: URL, expectedSize: Int64)
+        case data(Data)
+    }
+
+    /// Shared import core for file copies and in-memory data. All
+    /// byte movement (stream copy / data write, both fsynced) and
+    /// the text-summary read run off the main actor; the main
+    /// actor only does the cheap bookkeeping (name allocation,
+    /// entry append, and -- when `persistManifestAfter` is true --
+    /// the single manifest persist). With
+    /// `persistManifestAfter: false` the caller owns that persist
+    /// and the degraded-flag clearing that follows it.
+    private func importEntry(
+        spaceID: UUID,
+        displayName: String,
+        sourceAccount: Account?,
+        sourceAccountNameOverride: String?,
+        payload: ImportPayload,
+        persistManifestAfter: Bool
+    ) async -> Result<SharedFileEntry, ImportError> {
+        guard space(id: spaceID) != nil else { return .failure(.unreadable) }
+        guard (entriesBySpace[spaceID]?.count ?? 0) < Self.maxEntriesPerSpace else {
+            return .failure(.spaceFull)
+        }
         let cleanName = Self.sanitizedFileName(displayName)
         let ext = (cleanName as NSString).pathExtension
         let entryID = UUID()
@@ -540,38 +833,67 @@ final class SharedSpaceStore: ObservableObject {
             return .failure(.saveFailed)
         }
 
+        let mime = Self.mimeType(forFileName: cleanName)
+        let kind = SharedFileKind.detect(fileName: cleanName, mimeType: mime)
         importingName = cleanName
         importProgress = 0
-        let expected = Int64(values?.fileSize ?? 0)
-        let copied = await Self.copyFile(
-            from: sourceURL,
-            to: destination,
-            expectedSize: expected
-        ) { [weak self] fraction in
-            Task { @MainActor in
-                self?.importProgress = fraction
+        let writtenSize: Int64?
+        switch payload {
+        case .file(let sourceURL, let expectedSize):
+            writtenSize = await Self.copyFile(
+                from: sourceURL,
+                to: destination,
+                expectedSize: expectedSize
+            ) { [weak self] fraction in
+                Task { @MainActor in
+                    self?.importProgress = fraction
+                }
             }
+        case .data(let data):
+            writtenSize = await Self.writeData(data, to: destination)
         }
         importProgress = nil
         importingName = nil
-        guard let copiedSize = copied else {
-            try? fileManager.removeItem(at: destination)
+        guard let writtenSize else {
+            await Self.removeFileDetached(destination)
             return .failure(.unreadable)
         }
-        guard copiedSize <= Self.maxFileSize else {
-            try? fileManager.removeItem(at: destination)
+        guard writtenSize <= Self.maxFileSize else {
+            await Self.removeFileDetached(destination)
             return .failure(.tooLarge)
         }
+        let summary: String
+        if kind == .text {
+            summary = await Task.detached(priority: .userInitiated) {
+                Self.textSummary(fileURL: destination, kind: kind)
+            }.value
+        } else {
+            summary = ""
+        }
+        // The space may have been deleted, or filled by a
+        // concurrent import, while the bytes were being written
+        // off the main actor. Re-validate before appending so a
+        // deleted space is never resurrected in `entriesBySpace`
+        // (or in a manifest written into its recreated directory)
+        // and the entry cap is never exceeded. No suspension
+        // point between here and the append.
+        guard space(id: spaceID) != nil else {
+            await Self.removeFileDetached(destination)
+            return .failure(.saveFailed)
+        }
+        guard (entriesBySpace[spaceID]?.count ?? 0) < Self.maxEntriesPerSpace else {
+            await Self.removeFileDetached(destination)
+            return .failure(.spaceFull)
+        }
 
-        let mime = Self.mimeType(forFileName: cleanName)
         let entry = SharedFileEntry(
             id: entryID,
             fileName: uniqueDisplayName(cleanName, in: spaceID),
             storedFileName: storedName,
-            size: copiedSize,
-            kind: SharedFileKind.detect(fileName: cleanName, mimeType: mime),
+            size: writtenSize,
+            kind: kind,
             mimeType: mime,
-            summary: Self.textSummary(fileURL: destination, kind: SharedFileKind.detect(fileName: cleanName, mimeType: mime)),
+            summary: summary,
             sourceAccountID: sourceAccount?.id,
             // Snapshot the shareable name, never displayName: the
             // detected email/phone must not ride along into
@@ -581,43 +903,54 @@ final class SharedSpaceStore: ObservableObject {
             createdAt: Date()
         )
         entriesBySpace[spaceID, default: []].append(entry)
-        guard persistManifest(spaceID: spaceID) else {
-            entriesBySpace[spaceID]?.removeAll { $0.id == entry.id }
-            try? fileManager.removeItem(at: destination)
-            return .failure(.saveFailed)
+        if persistManifestAfter {
+            guard persistManifest(spaceID: spaceID) else {
+                await rollbackImportedEntries([entry], spaceID: spaceID)
+                return .failure(.saveFailed)
+            }
+            // Only a landed manifest rebuild clears the degraded
+            // flag (see `persistImportedEntries`).
+            degradedSpaceIDs.remove(spaceID)
         }
-        // Only a landed manifest rebuild clears the degraded flag;
-        // clearing it before the write would let a failed import
-        // present the space as healthy (and exportable as empty).
-        degradedSpaceIDs.remove(spaceID)
         return .success(entry)
     }
 
-    /// Imports in-memory data (photo library images, pasted text).
-    func importData(
-        spaceID: UUID,
-        data: Data,
-        displayName: String,
-        actingAccount: Account?
-    ) async -> Result<SharedFileEntry, ImportError> {
-        guard let actingAccount, canUse(spaceID: spaceID, accountID: actingAccount.id) else {
-            return .failure(.notBound)
-        }
-        guard Int64(data.count) <= Self.maxFileSize else { return .failure(.tooLarge) }
-        let temp = fileManager.temporaryDirectory
-            .appendingPathComponent("shared-import-\(UUID().uuidString)")
-        do {
-            try data.write(to: temp, options: [.atomic])
-        } catch {
-            return .failure(.saveFailed)
-        }
-        defer { try? fileManager.removeItem(at: temp) }
-        return await importOneFile(
-            spaceID: spaceID,
-            sourceURL: temp,
-            displayName: displayName,
-            sourceAccount: actingAccount
-        )
+    /// Writes in-memory bytes straight to the destination off the
+    /// main actor and fsyncs before returning, so a manifest
+    /// persisted afterwards never points at unflushed bytes (the
+    /// same ordering `copyFile` gives file imports). The
+    /// destination is a fresh UUID name no manifest references
+    /// yet, so a non-atomic write is safe: a partial file left by
+    /// a failure or crash is an unlisted orphan the caller
+    /// removes. Returns the byte count, or nil on failure.
+    private nonisolated static func writeData(
+        _ data: Data,
+        to destination: URL
+    ) async -> Int64? {
+        await Task.detached(priority: .userInitiated) { () -> Int64? in
+            do {
+                try data.write(to: destination, options: [])
+                let handle = try FileHandle(forWritingTo: destination)
+                do {
+                    try handle.synchronize()
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                    throw error
+                }
+                return Int64(data.count)
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    /// Best-effort removal of a (potentially large) failed-import
+    /// file off the main actor.
+    private nonisolated static func removeFileDetached(_ url: URL) async {
+        await Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: url)
+        }.value
     }
 
     /// Pasted clipboard text becomes a .txt entry, or .json when the
@@ -867,8 +1200,11 @@ final class SharedSpaceStore: ObservableObject {
         let declaredTotal = selected.reduce(Int64(0)) { $0 + $1.size }
         guard declaredTotal <= bundleCap else { return nil }
         var zipEntries: [(path: String, data: Data)] = []
+        zipEntries.reserveCapacity(job.files.count + 2)
         var manifestEntries: [[String: Any]] = []
+        manifestEntries.reserveCapacity(job.files.count)
         var usedNames: Set<String> = []
+        usedNames.reserveCapacity(job.files.count)
         var total: Int64 = 0
         for file in job.files {
             // All-or-nothing: a missing/unreadable/changed source
@@ -1111,11 +1447,11 @@ final class SharedSpaceStore: ObservableObject {
     }
 
     /// Same export as `exportSpaceZip` (including the acting-account
-    /// gate), but reading up to 512MB of files, assembling the ZIP
-    /// and staging it run in a detached task instead of blocking
-    /// the main thread. Only the cheap snapshot of
-    /// space/entries/paths happens on the main actor; everything
-    /// handed over is a Sendable value.
+    /// gate), but streaming up to 512MB of files into the staged
+    /// ZIP runs in a detached task instead of blocking the main
+    /// thread. Only the cheap snapshot of space/entries/paths
+    /// happens on the main actor; everything handed over is a
+    /// Sendable value.
     func exportSpaceZipAsync(
         spaceID: UUID,
         actingAccountID: UUID?,
@@ -1162,8 +1498,9 @@ final class SharedSpaceStore: ObservableObject {
         // rebuilt by adding a file (corrupt copy archived aside).
         guard !degradedSpaceIDs.contains(spaceID) else { return nil }
         let spaceEntries = entries(for: spaceID)
-        // In-memory zip assembly cap; oversized spaces export via
-        // per-file sharing instead.
+        // Export cap (matches the import cap, so an export always
+        // re-imports); oversized spaces export via per-file
+        // sharing instead.
         guard spaceEntries.reduce(Int64(0), { $0 + $1.size }) <= 512 * 1024 * 1024 else {
             return nil
         }
@@ -1176,6 +1513,16 @@ final class SharedSpaceStore: ObservableObject {
         )
     }
 
+    /// Builds the export by streaming each file straight into the
+    /// staged ZIP on disk. The old path held every file's bytes in
+    /// a `[Data]` (up to 512MB), assembled a second whole-archive
+    /// `Data` of the same size, then wrote that out -- over 1GB
+    /// resident at the cap. Here the only bytes in memory are the
+    /// manifest (capped at 8MB), the central directory, and one
+    /// 1MB copy chunk. The archive is written under a temp name
+    /// and renamed to its staged name only once complete, so a
+    /// failed export never leaves a partial archive where the
+    /// user could pick it up.
     private nonisolated static func buildExportZip(_ job: ExportJob) -> URL? {
         let space = job.space
         // All-or-nothing: every entry in the space must land in the
@@ -1183,37 +1530,38 @@ final class SharedSpaceStore: ObservableObject {
         // shares, or the export fails outright. A partial archive
         // under a complete-looking manifest is never staged.
         let exportCap: Int64 = 512 * 1024 * 1024
-        var zipEntries: [(path: String, data: Data)] = []
+        var fileEntries: [(path: String, url: URL, size: Int64)] = []
+        fileEntries.reserveCapacity(job.files.count)
         var manifestEntries: [[String: Any]] = []
+        manifestEntries.reserveCapacity(job.files.count)
         var usedNames: Set<String> = []
+        usedNames.reserveCapacity(job.files.count)
         var total: Int64 = 0
         for file in job.files {
             // Pre-check the on-disk size against the recorded size
-            // and the remaining export cap *before* reading, so a
-            // replaced/oversized file never lands in memory first
-            // and only then fails the size check.
+            // and the remaining export cap before streaming, so a
+            // replaced/oversized file fails the export up front;
+            // the writer re-counts the bytes it actually copies
+            // and aborts if the file changes size mid-stream.
             guard file.entry.size >= 0,
                   file.entry.size <= exportCap - total,
                   let attributes = try? FileManager.default
                       .attributesOfItem(atPath: file.url.path),
                   let actualSize = attributes[.size] as? NSNumber,
-                  actualSize.int64Value == file.entry.size,
-                  let data = try? Data(contentsOf: file.url),
-                  Int64(data.count) == file.entry.size else {
+                  actualSize.int64Value == file.entry.size else {
                 return nil
             }
-            total += Int64(data.count)
-            guard total <= exportCap else { return nil }
+            total += file.entry.size
             let path = uniqueZipPath(
                 fileName: file.entry.fileName,
                 usedNames: &usedNames
             )
-            zipEntries.append((path: path, data: data))
+            fileEntries.append((path: path, url: file.url, size: file.entry.size))
             manifestEntries.append([
                 "id": file.entry.id.uuidString,
                 "name": file.entry.fileName,
                 "kind": file.entry.kind.rawValue,
-                "size": NSNumber(value: data.count),
+                "size": NSNumber(value: file.entry.size),
                 "mimeType": file.entry.mimeType,
                 "summary": file.entry.summary,
                 "sourceAccountName": sanitizedSourceAccountName(file.entry.sourceAccountName),
@@ -1221,7 +1569,7 @@ final class SharedSpaceStore: ObservableObject {
                 "file": path
             ])
         }
-        guard zipEntries.count == job.files.count else { return nil }
+        guard fileEntries.count == job.files.count else { return nil }
         let manifest: [String: Any] = [
             "version": 1,
             "kind": "musespace",
@@ -1242,24 +1590,270 @@ final class SharedSpaceStore: ObservableObject {
         manifestData.count <= 8 * 1024 * 1024 else {
             return nil
         }
-        zipEntries.insert((path: "manifest.json", data: manifestData), at: 0)
-        guard let zipData = ZipArchive.makeStoredZip(entries: zipEntries) else {
+        var zipEntries: [(path: String, source: StoredZipSource)] = []
+        zipEntries.reserveCapacity(fileEntries.count + 1)
+        zipEntries.append((path: "manifest.json", source: .data(manifestData)))
+        for file in fileEntries {
+            zipEntries.append((
+                path: file.path,
+                source: .file(file.url, expectedSize: file.size)
+            ))
+        }
+        // Prune before writing so reclaimed staged copies make
+        // room for a cap-size archive.
+        pruneStagedCopies(in: job.manualPickDirectory)
+        let fm = FileManager.default
+        let tmp = job.manualPickDirectory
+            .appendingPathComponent(".export-\(UUID().uuidString).tmp")
+        guard streamStoredZip(entries: zipEntries, to: tmp) else {
+            try? fm.removeItem(at: tmp)
             return nil
         }
-        return stageDataForManualPick(
-            data: zipData,
-            displayName: "\(sanitizedFileName(space.name)).musespace.zip",
-            in: job.manualPickDirectory
-        )
+        excludeFromBackup(tmp)
+        // Rename onto a name no earlier staged file holds. The
+        // move itself refuses to overwrite, so a name taken by a
+        // concurrent export just retries with the next suffix.
+        for _ in 0..<8 {
+            let destination = uniqueStageDestination(
+                displayName: "\(sanitizedFileName(space.name)).musespace.zip",
+                in: job.manualPickDirectory
+            )
+            do {
+                try fm.moveItem(at: tmp, to: destination)
+                return destination
+            } catch {
+                if !fm.fileExists(atPath: tmp.path) { return nil }
+            }
+        }
+        try? fm.removeItem(at: tmp)
+        return nil
+    }
+
+    /// One entry of a streamed stored ZIP: small in-memory bytes
+    /// (the manifest) or a file copied in chunks at its recorded
+    /// size.
+    private enum StoredZipSource {
+        case data(Data)
+        case file(URL, expectedSize: Int64)
+    }
+
+    /// Writes a stored (uncompressed) ZIP directly to `destination`
+    /// without holding the archive -- or any file entry -- in
+    /// memory. Byte-for-byte the same format `ZipArchive` writes
+    /// (fixed DOS date, UTF-8 name flag, central directory), so
+    /// existing importers read it unchanged; `ZipArchive`'s writer
+    /// takes whole-archive `Data` and cannot stream. Each file's
+    /// CRC is computed incrementally while its bytes are copied
+    /// and patched into the local header afterwards (the staged
+    /// file is seekable), so files are read exactly once. Returns
+    /// false on any failure or size mismatch; the caller deletes
+    /// the partial file. No fsync: this is a staged share-sheet
+    /// copy, as with the old staging write, not committed data.
+    private nonisolated static func streamStoredZip(
+        entries: [(path: String, source: StoredZipSource)],
+        to destination: URL
+    ) -> Bool {
+        guard entries.count <= 1000 else { return false }
+        var seenPaths: Set<String> = []
+        seenPaths.reserveCapacity(entries.count)
+        for entry in entries {
+            // Same duplicate-path refusal as ZipArchive's writer:
+            // readers must never silently pick one entry's bytes
+            // for another's name.
+            guard seenPaths.insert(entry.path.lowercased()).inserted else {
+                return false
+            }
+        }
+        let fm = FileManager.default
+        guard fm.createFile(atPath: destination.path, contents: nil),
+              let writer = try? FileHandle(forWritingTo: destination) else {
+            return false
+        }
+        defer { try? writer.close() }
+        // Fixed DOS date/time (2026-01-01), matching ZipArchive.
+        let dosTime: UInt16 = 0
+        let dosDate: UInt16 = UInt16(((2026 - 1980) << 9) | (1 << 5) | 1)
+        var central = Data()
+        central.reserveCapacity(entries.count * 96)
+        var offset: Int64 = 0
+        do {
+            for entry in entries {
+                let nameBytes = [UInt8](entry.path.utf8)
+                let size: Int64
+                switch entry.source {
+                case .data(let data):
+                    size = Int64(data.count)
+                case .file(_, let expectedSize):
+                    size = expectedSize
+                }
+                guard !nameBytes.isEmpty, nameBytes.count <= 512,
+                      size >= 0, size <= 512 * 1024 * 1024,
+                      offset <= Int64(UInt32.max) - 30
+                          - Int64(nameBytes.count) - size else {
+                    return false
+                }
+                let localOffset = offset
+                var header = Data()
+                header.reserveCapacity(30 + nameBytes.count)
+                appendUInt32(&header, 0x0403_4B50) // local file header
+                appendUInt16(&header, 20)          // version needed
+                appendUInt16(&header, 0x0800)      // UTF-8 filename flag
+                appendUInt16(&header, 0)           // stored
+                appendUInt16(&header, dosTime)
+                appendUInt16(&header, dosDate)
+                appendUInt32(&header, 0)           // CRC, patched below
+                appendUInt32(&header, UInt32(size))
+                appendUInt32(&header, UInt32(size))
+                appendUInt16(&header, UInt16(nameBytes.count))
+                appendUInt16(&header, 0)           // extra length
+                header.append(contentsOf: nameBytes)
+                try writer.write(contentsOf: header)
+                offset += Int64(header.count)
+
+                var crc: UInt32 = 0xFFFF_FFFF
+                switch entry.source {
+                case .data(let data):
+                    crc = crc32Update(crc, data)
+                    if !data.isEmpty {
+                        try writer.write(contentsOf: data)
+                    }
+                    offset += Int64(data.count)
+                case .file(let url, let expectedSize):
+                    guard let reader = try? FileHandle(forReadingFrom: url) else {
+                        return false
+                    }
+                    var copied: Int64 = 0
+                    do {
+                        while true {
+                            let chunk = try reader.read(upToCount: 1 << 20) ?? Data()
+                            if chunk.isEmpty { break }
+                            copied += Int64(chunk.count)
+                            guard copied <= expectedSize else {
+                                try? reader.close()
+                                return false
+                            }
+                            crc = crc32Update(crc, chunk)
+                            try writer.write(contentsOf: chunk)
+                        }
+                    } catch {
+                        try? reader.close()
+                        throw error
+                    }
+                    try? reader.close()
+                    guard copied == expectedSize else { return false }
+                    offset += copied
+                }
+                crc ^= 0xFFFF_FFFF
+                // Patch the CRC into the local header, then return
+                // to the end of the entry data.
+                var crcBytes = Data()
+                crcBytes.reserveCapacity(4)
+                appendUInt32(&crcBytes, crc)
+                try writer.seek(toOffset: UInt64(localOffset + 14))
+                try writer.write(contentsOf: crcBytes)
+                try writer.seek(toOffset: UInt64(offset))
+
+                appendUInt32(&central, 0x0201_4B50) // central directory
+                appendUInt16(&central, 20)          // version made by
+                appendUInt16(&central, 20)          // version needed
+                appendUInt16(&central, 0x0800)
+                appendUInt16(&central, 0)
+                appendUInt16(&central, dosTime)
+                appendUInt16(&central, dosDate)
+                appendUInt32(&central, crc)
+                appendUInt32(&central, UInt32(size))
+                appendUInt32(&central, UInt32(size))
+                appendUInt16(&central, UInt16(nameBytes.count))
+                appendUInt16(&central, 0) // extra
+                appendUInt16(&central, 0) // comment
+                appendUInt16(&central, 0) // disk number
+                appendUInt16(&central, 0) // internal attributes
+                appendUInt32(&central, 0) // external attributes
+                appendUInt32(&central, UInt32(localOffset))
+                central.append(contentsOf: nameBytes)
+            }
+            let centralOffset = offset
+            guard centralOffset <= Int64(UInt32.max) - Int64(central.count) - 22 else {
+                return false
+            }
+            try writer.write(contentsOf: central)
+            var end = Data()
+            end.reserveCapacity(22)
+            appendUInt32(&end, 0x0605_4B50) // end of central directory
+            appendUInt16(&end, 0)
+            appendUInt16(&end, 0)
+            appendUInt16(&end, UInt16(entries.count))
+            appendUInt16(&end, UInt16(entries.count))
+            appendUInt32(&end, UInt32(central.count))
+            appendUInt32(&end, UInt32(centralOffset))
+            appendUInt16(&end, 0) // comment length
+            try writer.write(contentsOf: end)
+        } catch {
+            return false
+        }
+        return true
+    }
+
+    // CRC-32 (IEEE), incremental so streamed entries never need
+    // their bytes held whole. Same polynomial/table as ZipArchive.
+    private nonisolated static let crc32Table: [UInt32] = (0..<256).map { value in
+        var crc = UInt32(value)
+        for _ in 0..<8 {
+            crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1)
+        }
+        return crc
+    }
+
+    private nonisolated static func crc32Update(
+        _ crc: UInt32,
+        _ data: Data
+    ) -> UInt32 {
+        var crc = crc
+        let table = crc32Table
+        data.withUnsafeBytes { buffer in
+            for byte in buffer {
+                crc = table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+            }
+        }
+        return crc
+    }
+
+    private nonisolated static func appendUInt16(
+        _ data: inout Data,
+        _ value: UInt16
+    ) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+    }
+
+    private nonisolated static func appendUInt32(
+        _ data: inout Data,
+        _ value: UInt32
+    ) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 24) & 0xFF))
     }
 
     /// A parsed .musespace.zip waiting for the user to choose the new
     /// binding (import always re-locks binding per this selection and
-    /// remaps every entry ID).
+    /// remaps every entry ID). File bytes are spilled to staging
+    /// files under `stagingDirectory`, never held as `[Data]`: at
+    /// the 512MB cap the old pending value pinned half a gigabyte
+    /// for as long as the binding sheet was up. Whoever drops a
+    /// pending import without committing it must call
+    /// `discardStaging()`; a successful commit discards it itself,
+    /// a failed commit keeps it so the user can retry.
     struct PendingSpaceImport {
         var suggestedName: String
         var colorHex: String
-        var files: [(displayName: String, data: Data, summary: String, sourceAccountName: String?)]
+        var files: [(displayName: String, url: URL, size: Int64, summary: String, sourceAccountName: String?)]
+        var stagingDirectory: URL
+
+        func discardStaging() {
+            try? FileManager.default.removeItem(at: stagingDirectory)
+        }
     }
 
     enum SpaceImportError: Error, Equatable {
@@ -1267,6 +1861,85 @@ final class SharedSpaceStore: ObservableObject {
         case tooLarge
         case missingFiles
         case saveFailed
+    }
+
+    /// Root for per-import staging directories (archive copy plus
+    /// spilled entry files). Under the temporary directory, so the
+    /// system reclaims it if the app dies mid-import; stale
+    /// directories are also pruned at launch.
+    private nonisolated static var importStagingRoot: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("SharedSpaceImportStaging", isDirectory: true)
+    }
+
+    /// Deletes import staging directories older than a day. A
+    /// pending import cannot outlive the process (its sheet is
+    /// gone after relaunch), so anything that old is orphaned.
+    private nonisolated static func pruneImportStaging() {
+        let fm = FileManager.default
+        let root = importStagingRoot
+        guard let names = try? fm.contentsOfDirectory(atPath: root.path) else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
+        for name in names {
+            let url = root.appendingPathComponent(name)
+            let attributes = try? fm.attributesOfItem(atPath: url.path)
+            let modified = (attributes?[.modificationDate] as? Date) ?? .distantPast
+            if modified < cutoff {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    /// Streams `source` to `destination` in 1MB chunks, refusing
+    /// anything over `limit` bytes without ever holding the file
+    /// in memory. The size pre-check rejects known-oversized
+    /// files before copying; the running count covers files whose
+    /// size cannot be determined up front. Returns bytes copied.
+    /// An unreadable source is `.invalidArchive`; a staging write
+    /// failure is `.saveFailed`.
+    private nonisolated static func copyBoundedFile(
+        from source: URL,
+        to destination: URL,
+        limit: Int
+    ) -> Result<Int64, SpaceImportError> {
+        if let size = (try? source.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+           size > limit {
+            return .failure(.tooLarge)
+        }
+        let fm = FileManager.default
+        guard let reader = try? FileHandle(forReadingFrom: source) else {
+            return .failure(.invalidArchive)
+        }
+        defer { try? reader.close() }
+        guard fm.createFile(atPath: destination.path, contents: nil),
+              let writer = try? FileHandle(forWritingTo: destination) else {
+            return .failure(.saveFailed)
+        }
+        defer { try? writer.close() }
+        var total: Int64 = 0
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try reader.read(
+                    upToCount: min(1 << 20, limit + 1 - Int(total))
+                )
+            } catch {
+                return .failure(.invalidArchive)
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            total += Int64(chunk.count)
+            if total > Int64(limit) {
+                return .failure(.tooLarge)
+            }
+            do {
+                try writer.write(contentsOf: chunk)
+            } catch {
+                return .failure(.saveFailed)
+            }
+        }
+        return .success(total)
     }
 
     /// Parses and validates an archive without committing anything.
@@ -1280,7 +1953,49 @@ final class SharedSpaceStore: ObservableObject {
     /// rejected, referenced files must all be present, no two
     /// manifest entries may resolve to the same archive file,
     /// and a declared manifest size must match the actual bytes.
-    nonisolated static func parseSpaceArchive(data: Data) -> Result<PendingSpaceImport, SpaceImportError> {
+    ///
+    /// Memory: the picked file is stream-copied to a staging file
+    /// (bounded, chunked) and parsed through a memory mapping of
+    /// that own copy -- file-backed pages, not heap, and no other
+    /// app can truncate it under the mapping. `ZipArchive.read`
+    /// still materializes the extracted entries (bounded by the
+    /// caps above) for the duration of the parse; referenced
+    /// files are then spilled to staging files and the extracted
+    /// bytes released, so the returned pending import and the
+    /// later commit hold no file bytes at all. Any failure removes
+    /// the whole staging directory.
+    nonisolated static func parseSpaceArchive(url: URL) -> Result<PendingSpaceImport, SpaceImportError> {
+        let fm = FileManager.default
+        let staging = importStagingRoot
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try fm.createDirectory(
+                at: staging.appendingPathComponent("files", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            return .failure(.saveFailed)
+        }
+        var keepStaging = false
+        defer {
+            if !keepStaging {
+                try? fm.removeItem(at: staging)
+            }
+        }
+        let archiveURL = staging.appendingPathComponent("archive.zip")
+        switch copyBoundedFile(
+            from: url, to: archiveURL, limit: ZipArchive.maxInputSize
+        ) {
+        case .success(let copied):
+            guard copied > 0 else { return .failure(.invalidArchive) }
+        case .failure(let error):
+            return .failure(error)
+        }
+        guard let data = try? Data(
+            contentsOf: archiveURL, options: [.mappedIfSafe]
+        ) else {
+            return .failure(.invalidArchive)
+        }
         let archive: [ZipArchive.Entry]
         var limits = ZipArchive.ReadLimits()
         limits.maxTotalSize = 512 * 1024 * 1024 + 8 * 1024 * 1024
@@ -1331,12 +2046,19 @@ final class SharedSpaceStore: ObservableObject {
 
         // Archive paths are already unique (ZipArchive rejects
         // duplicates), so this map cannot silently pick a winner.
-        let byPath = Dictionary(
-            archive.map { ($0.path, $0.data) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        var files: [(displayName: String, data: Data, summary: String, sourceAccountName: String?)] = []
+        // Values are the extracted bytes themselves (no copies);
+        // they are released once the spill below completes.
+        var byPath: [String: Data] = [:]
+        byPath.reserveCapacity(archive.count)
+        for entry in archive where byPath[entry.path] == nil {
+            byPath[entry.path] = entry.data
+        }
+        // Validate and resolve every manifest entry before
+        // spilling any bytes, so an invalid archive writes nothing.
+        var resolved: [(displayName: String, path: String, summary: String, sourceAccountName: String?)] = []
+        resolved.reserveCapacity(rawEntries.count)
         var resolvedPaths: Set<String> = []
+        resolvedPaths.reserveCapacity(rawEntries.count)
         for raw in rawEntries {
             let name = (raw["name"] as? String) ?? (raw["title"] as? String) ?? ""
             let filePath = (raw["file"] as? String) ?? (raw["path"] as? String) ?? ""
@@ -1368,9 +2090,9 @@ final class SharedSpaceStore: ObservableObject {
                declaredSize.int64Value != Int64(fileData.count) {
                 return .failure(.invalidArchive)
             }
-            files.append((
+            resolved.append((
                 displayName: sanitizedFileName(name),
-                data: fileData,
+                path: resolvedPath,
                 summary: String(((raw["summary"] as? String) ?? "").prefix(500)),
                 sourceAccountName: {
                     let sanitized = sanitizedSourceAccountName(
@@ -1380,15 +2102,50 @@ final class SharedSpaceStore: ObservableObject {
                 }()
             ))
         }
+        // Spill the referenced files to staging under index names
+        // (display names never become paths). Unreferenced archive
+        // entries are dropped with the extracted bytes. No fsync:
+        // staging is transient, and commit fsyncs the copies it
+        // lands in the space.
+        var files: [(displayName: String, url: URL, size: Int64, summary: String, sourceAccountName: String?)] = []
+        files.reserveCapacity(resolved.count)
+        for (index, item) in resolved.enumerated() {
+            guard let fileData = byPath[item.path] else {
+                return .failure(.invalidArchive)
+            }
+            let destination = staging
+                .appendingPathComponent("files", isDirectory: true)
+                .appendingPathComponent("\(index)")
+            do {
+                try fileData.write(to: destination, options: [])
+            } catch {
+                return .failure(.saveFailed)
+            }
+            files.append((
+                displayName: item.displayName,
+                url: destination,
+                size: Int64(fileData.count),
+                summary: item.summary,
+                sourceAccountName: item.sourceAccountName
+            ))
+        }
+        // The archive copy has served its purpose; only the
+        // spilled files stay until commit or discard.
+        try? fm.removeItem(at: archiveURL)
+        keepStaging = true
         return .success(PendingSpaceImport(
             suggestedName: String(suggestedName.prefix(32)),
             colorHex: colorHex,
-            files: files
+            files: files,
+            stagingDirectory: staging
         ))
     }
 
     /// Commits a parsed import as a brand-new space with the binding
-    /// the user just selected. Rolls back completely on failure.
+    /// the user just selected. Rolls back completely on failure:
+    /// the half-built space is deleted, and the staging files are
+    /// kept so the user can retry from the same sheet. Only a
+    /// successful commit discards the staging directory.
     func commitSpaceImport(
         _ pending: PendingSpaceImport,
         name: String,
@@ -1401,28 +2158,48 @@ final class SharedSpaceStore: ObservableObject {
         ) else {
             return .failure(.saveFailed)
         }
+        // Each staged file is stream-copied (1MB chunks, fsynced)
+        // straight to its destination off the main actor -- the
+        // pending import holds no bytes, so commit peak is one
+        // chunk regardless of archive size -- and the manifest is
+        // persisted once at the end instead of once per file. Any
+        // failure still rolls the whole space back via
+        // `deleteSpace`. Entry summaries are recomputed from the
+        // bytes, as the old temp-file path did, rather than
+        // trusting the archive's summary field.
         for file in pending.files {
-            let temp = fileManager.temporaryDirectory
-                .appendingPathComponent("shared-import-\(UUID().uuidString)")
-            do {
-                try file.data.write(to: temp, options: [.atomic])
-            } catch {
+            // The staged bytes must still be exactly what parsing
+            // validated; a truncated staging file fails the whole
+            // import instead of landing as a short entry.
+            let attributes = try? fileManager.attributesOfItem(atPath: file.url.path)
+            guard let actualSize = attributes?[.size] as? NSNumber,
+                  actualSize.int64Value == file.size else {
                 deleteSpace(id: space.id)
                 return .failure(.saveFailed)
             }
-            let result = await importOneFile(
+            let result = await importEntry(
                 spaceID: space.id,
-                sourceURL: temp,
                 displayName: file.displayName,
                 sourceAccount: nil,
-                sourceAccountNameOverride: file.sourceAccountName
+                sourceAccountNameOverride: file.sourceAccountName,
+                payload: .file(sourceURL: file.url, expectedSize: file.size),
+                persistManifestAfter: false
             )
-            try? fileManager.removeItem(at: temp)
-            if case .failure = result {
+            switch result {
+            case .success(let entry) where entry.size == file.size:
+                continue
+            case .success, .failure:
+                // A short copy (staging changed under the commit)
+                // is a failed import, not a smaller entry.
                 deleteSpace(id: space.id)
                 return .failure(.saveFailed)
             }
         }
+        if !pending.files.isEmpty, !persistManifest(spaceID: space.id) {
+            deleteSpace(id: space.id)
+            return .failure(.saveFailed)
+        }
+        pending.discardStaging()
         return .success(space)
     }
 

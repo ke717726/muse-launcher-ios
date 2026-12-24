@@ -213,7 +213,9 @@ final class TaskBoardStore: ObservableObject {
 struct TaskBoardView: View {
     @ObservedObject var store: AccountStore
     @ObservedObject var taskBoard: TaskBoardStore
-    @ObservedObject var webViewStore: WebViewStore
+    /// Plain reference (refresh action only): observing it
+    /// re-rendered this list on every navigation-state publish.
+    var webViewStore: WebViewStore
     var activatedIDs: Set<UUID>
     var onOpen: (Account, URL?) -> Void
 
@@ -224,14 +226,15 @@ struct TaskBoardView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let snapshots = orderedSnapshots
+        return NavigationStack {
             List {
                 Section(store.t("task_board_accounts")) {
-                    if orderedSnapshots.isEmpty {
+                    if snapshots.isEmpty {
                         Text(store.t("task_board_empty"))
                             .foregroundColor(.secondary)
                     }
-                    ForEach(orderedSnapshots) { snapshot in
+                    ForEach(snapshots) { snapshot in
                         row(for: snapshot)
                     }
                 }
@@ -370,10 +373,15 @@ struct TaskBoardView: View {
         }
     }
 
-    private func timeText(_ date: Date) -> String {
+    /// Shared formatter (was allocated per history row per pass).
+    private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .none
         formatter.timeStyle = .short
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private func timeText(_ date: Date) -> String {
+        Self.timeFormatter.string(from: date)
     }
 }

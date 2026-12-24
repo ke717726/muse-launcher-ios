@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 struct BrowserWebView: UIViewRepresentable {
@@ -90,7 +91,12 @@ final class BrowserWebViewContainerView: UIView {
             // first responder; instance/state preserved by
             // WebViewStore.
             webView.isHidden = !isActive
-            if !isActive { webView.resignTextInputIfNeeded() }
+            if !isActive {
+                webView.resignTextInputIfNeeded()
+                // Hidden pages keep JS (probes/workflow) but must
+                // not keep decoding media invisibly.
+                webView.pauseAllMediaPlayback(completionHandler: nil)
+            }
         }
         // Mirror visibility on the container so an inactive
         // account's page is out of compositing and hit-testing
@@ -113,7 +119,8 @@ final class BrowserWebViewContainerView: UIView {
     }
 }
 
-final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
+    WKDownloadDelegate, WKScriptMessageHandler {
     private let accountID: UUID
     private let onStateChange: (UUID, BrowserNavigationState) -> Void
     private let onFinish: (UUID, URL?) -> Void
@@ -139,6 +146,128 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// home would go direct and defeat the block. Kept in sync
     /// by the store, which owns the reason.
     var loadBlocked = false
+    /// App language for download alerts; kept in sync by the store.
+    var languageMode: LanguageMode = .system
+
+    // MARK: - Download state
+
+    /// Script-message name the injected blob/data download hook
+    /// posts to (see InjectedScripts.downloadHookScript).
+    static let downloadMessageHandlerName = "mlDownload"
+    /// Cap for the JS blob/data path: the bytes cross the
+    /// script-message bridge as base64 chunks and are written
+    /// incrementally, but an unbounded transfer could still fill
+    /// the disk from page script.
+    private static let maxBlobDownloadSize: Int64 = 32 * 1024 * 1024
+    private static let maxBlobChunkBase64Length = 1024 * 1024
+    /// Cap for server (https) downloads via WKDownload.
+    /// Deliberately generous -- far above any document/image/
+    /// archive Muse hands out, and above typical video exports --
+    /// so normal large files are never rejected; it exists so a
+    /// runaway or hostile response cannot fill the device.
+    /// Enforced on the declared length up front and on received
+    /// bytes while streaming (chunked responses declare none).
+    private static let maxServerDownloadSize: Int64 = 512 * 1024 * 1024
+
+    private struct ActiveDownload {
+        let download: WKDownload
+        var destinationURL: URL?
+        /// We cancelled this download ourselves for a reason the
+        /// user must hear about (no destination could be
+        /// reserved, or the size cap was hit). WKDownload reports
+        /// our own cancellation as NSURLErrorCancelled, which
+        /// didFail otherwise swallows as "superseded" -- these
+        /// flags are how a real failure stays visible while a
+        /// genuine user/system cancellation stays silent.
+        var destinationFailed = false
+        var exceededSizeCap = false
+        var progressObservation: NSKeyValueObservation?
+    }
+    /// Retained until finish/failure so the download and its
+    /// chosen destination outlive the navigation that spawned it.
+    private var activeDownloads: [ObjectIdentifier: ActiveDownload] = [:]
+    /// WKDownload.delegate is weak and WebViewStore drops this
+    /// delegate on eviction/rebuild; self-retain while a download
+    /// is in flight so finish/failure (picker, partial cleanup)
+    /// still runs. Cleared when the last download ends.
+    private var downloadSelfRetain: BrowserWebViewDelegate?
+    /// In-flight download destinations are reserved in
+    /// DownloadFileStore's process-wide set, not per delegate:
+    /// two accounts downloading the same filename at once must
+    /// not be handed the same destination.
+
+    /// Reference type so background write blocks and the main
+    /// thread share one transfer. receivedSize/nextSeq/
+    /// lastActivity are main-thread only (validated and advanced
+    /// when a chunk message arrives); writeFailed is touched
+    /// only on blobWriteQueue, which serialises every chunk's
+    /// decode+write and the final close/move behind them, so
+    /// chunk order on disk always matches message order.
+    private final class BlobTransfer {
+        let fileHandle: FileHandle
+        let tempURL: URL
+        let fileName: String
+        let mimeType: String
+        let expectedSize: Int64?
+        /// Non-Muse https main frame. External transfers are
+        /// capped at one concurrent (Muse keeps two): the
+        /// gesture gate lives in injected JS, which a hostile
+        /// page can bypass by posting to the handler directly,
+        /// so native concurrency/size caps are the hard bound.
+        let isExternal: Bool
+        var receivedSize: Int64 = 0
+        var nextSeq = 0
+        var lastActivity = Date()
+        var writeFailed = false
+
+        init(
+            fileHandle: FileHandle,
+            tempURL: URL,
+            fileName: String,
+            mimeType: String,
+            expectedSize: Int64?,
+            isExternal: Bool
+        ) {
+            self.fileHandle = fileHandle
+            self.tempURL = tempURL
+            self.fileName = fileName
+            self.mimeType = mimeType
+            self.expectedSize = expectedSize
+            self.isExternal = isExternal
+        }
+    }
+    private var blobTransfers: [String: BlobTransfer] = [:]
+    /// Last blob-failure alert time. A page posting fabricated
+    /// error messages must not be able to stack failure alerts
+    /// faster than the user can dismiss them.
+    private var lastBlobErrorAlertAt = Date.distantPast
+    /// Serial queue for blob chunk base64-decode + file write.
+    /// A 32 MB transfer is ~86 chunks; decoding and writing them
+    /// on the main thread hitched typing/scrolling for the whole
+    /// download. Serial (not concurrent) so writes land in seq
+    /// order and finish/abort cleanup queues behind them.
+    private let blobWriteQueue = DispatchQueue(
+        label: "muselauncher.blob-download-writes",
+        qos: .userInitiated
+    )
+
+    private func t(_ key: String) -> String {
+        L10n.text(key, language: languageMode)
+    }
+
+    /// Bilingual inline strings for download messages that have
+    /// no L10n key yet (the 32 MB download_too_large wording
+    /// would be wrong for the server-download cap).
+    private func localized(zh: String, en: String) -> String {
+        L10n.resolvedLanguage(languageMode) == .zh ? zh : en
+    }
+
+    private var serverDownloadTooLargeMessage: String {
+        localized(
+            zh: "文件超过 512MB 上限，已取消下载，未保存到本地。",
+            en: "The file exceeds the 512 MB limit; the download was cancelled and nothing was saved."
+        )
+    }
 
     init(
         accountID: UUID,
@@ -153,6 +282,17 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     deinit {
         observations.forEach { $0.invalidate() }
+        for download in activeDownloads.values {
+            download.progressObservation?.invalidate()
+        }
+        // Close/delete behind any queued chunk writes, never
+        // concurrently with them.
+        for transfer in blobTransfers.values {
+            blobWriteQueue.async {
+                try? transfer.fileHandle.close()
+                try? FileManager.default.removeItem(at: transfer.tempURL)
+            }
+        }
     }
 
     func attach(to webView: WKWebView) {
@@ -262,7 +402,52 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             return
         }
         let scheme = url.scheme?.lowercased() ?? ""
-        if URLPolicy.inAppSchemes.contains(scheme) {
+        if loadBlocked {
+            // Fail closed for every frame, main included: while
+            // blocked (unusable proxy / pending-cookie cleanup)
+            // no navigation may go direct — not a link tap, not
+            // a redirect or script navigation, not the toolbar's
+            // back/forward/reload (those reach this policy too),
+            // and not a non-web scheme handed to the system.
+            // Only about:blank is allowed: it loads nothing, runs
+            // no page script, and is what a withheld page sits on.
+            if Self.isSafeWhileLoadBlocked(url) {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+                if navigationAction.shouldPerformDownload {
+                    presentDownloadAlert(
+                        title: t("download_failed"),
+                        message: t("download_blocked")
+                    )
+                }
+            }
+            return
+        }
+        if scheme == "http" {
+            // ATS grants no cleartext exception and URLPolicy
+            // no longer lists http as in-app, so policy and
+            // ATS agree: upgrade to https in place (same web
+            // view, proxy and data store preserved) instead of
+            // allowing a load ATS then blocks, or handing the
+            // link to Safari and leaking the real egress IP.
+            handleCleartextHTTP(navigationAction, in: webView)
+            decisionHandler(.cancel)
+        } else if navigationAction.shouldPerformDownload,
+           ["https", "blob", "data"].contains(scheme) {
+            // Explicit download intent (a[download] / context-menu
+            // download). WKDownload fetches through this web
+            // view's own data store, so the per-account proxy and
+            // cookies apply exactly as for the page; never fetch
+            // the URL natively. blob:/data: a[download] clicks
+            // are intercepted earlier by the injected hook
+            // (muse.ai always, external https main frames on
+            // a user gesture), so reaching here with those
+            // schemes means a subframe, a cross-origin blob, or
+            // a gesture-less programmatic navigation -- let
+            // WebKit try, and surface its failure if it cannot.
+            decisionHandler(.download)
+        } else if URLPolicy.inAppSchemes.contains(scheme) {
             // Same-page navigation stays in-app even to external sites;
             // the return bar appears for non-Muse, non-auth pages.
             decisionHandler(.allow)
@@ -277,6 +462,293 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         } else {
             decisionHandler(.cancel)
         }
+    }
+
+    /// The only navigation a load-blocked account may make:
+    /// about:blank (optionally with a fragment/query). Anything
+    /// else — http(s), blob:, data:, javascript:, external
+    /// schemes — either fetches direct or runs page content
+    /// that can, so it is cancelled while blocked.
+    private static func isSafeWhileLoadBlocked(_ url: URL) -> Bool {
+        let text = url.absoluteString.lowercased()
+        return text == "about:blank"
+            || text.hasPrefix("about:blank#")
+            || text.hasPrefix("about:blank?")
+    }
+
+    /// Cleartext http navigation/download, upgraded to https.
+    /// Downloads start as a real WKDownload on the https URL
+    /// (same data store, so proxy + cookies apply); main-frame
+    /// navigations load the https URL in this web view,
+    /// preserving method/body/headers from the original
+    /// request. A cleartext subframe is dropped silently:
+    /// ATS/mixed-content rules would block it anyway, and
+    /// loading it in the main frame would hijack the page.
+    /// If the https endpoint does not exist the load/download
+    /// fails visibly -- there is no cleartext fallback.
+    private func handleCleartextHTTP(
+        _ navigationAction: WKNavigationAction,
+        in webView: WKWebView
+    ) {
+        guard let url = navigationAction.request.url,
+              let upgraded = URLPolicy.upgradedHTTPSURL(url) else {
+            if navigationAction.shouldPerformDownload {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_blocked")
+                )
+            }
+            return
+        }
+        var request = navigationAction.request
+        request.url = upgraded
+        if navigationAction.shouldPerformDownload {
+            downloadSelfRetain = self
+            webView.startDownload(using: request) {
+                [weak self] download in
+                self?.adopt(download)
+            }
+        } else if navigationAction.targetFrame?.isMainFrame ?? true {
+            webView.load(request)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        let response = navigationResponse.response
+        let scheme = response.url?.scheme?.lowercased() ?? ""
+        if scheme == "http" {
+            // Defence in depth: the action policy upgrades
+            // http to https before any fetch, so a cleartext
+            // response here means a path that bypassed it.
+            // Never let it commit (ATS grants no exception);
+            // downloads still get a visible failure.
+            decisionHandler(.cancel)
+            if !navigationResponse.canShowMIMEType || Self.isAttachment(response) {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_blocked")
+                )
+            }
+            return
+        }
+        guard ["https", "blob", "data"].contains(scheme) else {
+            decisionHandler(.allow)
+            return
+        }
+        if loadBlocked {
+            // The block may have been set after this navigation
+            // started (async cookie cleanup / proxy failure).
+            // Cancelling at response time keeps the direct page
+            // from committing and running script; downloads get
+            // the same visible failure as the action policy.
+            decisionHandler(.cancel)
+            if !navigationResponse.canShowMIMEType || Self.isAttachment(response) {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_blocked")
+                )
+            }
+            return
+        }
+        // Server-driven downloads: an attachment disposition, or
+        // a type the web view cannot render (zip, octet-stream,
+        // ...). Without this the navigation just fails / blanks
+        // and the file is lost. Inline renderable types (HTML,
+        // PDF, images) still preview in place. This also covers
+        // target=_blank / window.open attachment links, which
+        // createWebViewWith loads into this same web view.
+        if !navigationResponse.canShowMIMEType || Self.isAttachment(response) {
+            decisionHandler(.download)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
+    private static func isAttachment(_ response: URLResponse) -> Bool {
+        guard let httpResponse = response as? HTTPURLResponse,
+              let disposition = httpResponse.value(
+                  forHTTPHeaderField: "Content-Disposition"
+              ) else {
+            return false
+        }
+        let type = disposition
+            .split(separator: ";", maxSplits: 1)
+            .first?
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        return type == "attachment"
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationAction: WKNavigationAction,
+        didBecome download: WKDownload
+    ) {
+        adopt(download)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationResponse: WKNavigationResponse,
+        didBecome download: WKDownload
+    ) {
+        adopt(download)
+    }
+
+    private func adopt(_ download: WKDownload) {
+        download.delegate = self
+        downloadSelfRetain = self
+        var active = ActiveDownload(
+            download: download,
+            destinationURL: nil
+        )
+        // Streaming size-cap enforcement for responses that
+        // declare no length (chunked): cancel as soon as received
+        // bytes pass the cap instead of filling the disk and
+        // only noticing at finish. The flag makes didFail report
+        // the cap rather than swallow our own cancellation.
+        active.progressObservation = download.progress.observe(
+            \.completedUnitCount,
+            options: [.new]
+        ) { [weak self, weak download] progress, _ in
+            guard progress.completedUnitCount
+                    > Self.maxServerDownloadSize else { return }
+            DispatchQueue.main.async { [weak self, weak download] in
+                guard let self, let download,
+                      var current = self.activeDownloads[
+                          ObjectIdentifier(download)
+                      ],
+                      !current.exceededSizeCap else { return }
+                current.exceededSizeCap = true
+                self.activeDownloads[ObjectIdentifier(download)] = current
+                download.cancel { _ in }
+            }
+        }
+        activeDownloads[ObjectIdentifier(download)] = active
+    }
+
+    private func releaseDownloadSelfRetainIfIdle() {
+        if activeDownloads.isEmpty {
+            downloadSelfRetain = nil
+        }
+    }
+
+    // MARK: - WKDownloadDelegate
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        if activeDownloads[ObjectIdentifier(download)] == nil {
+            adopt(download)
+        }
+        // Declared-length pre-check: reject an over-cap file
+        // before a single byte lands. Flagged so didFail shows
+        // the cap message instead of swallowing the cancellation.
+        if response.expectedContentLength > Self.maxServerDownloadSize {
+            activeDownloads[ObjectIdentifier(download)]?.exceededSizeCap = true
+            completionHandler(nil)
+            return
+        }
+        // Atomically reserved process-wide: another account's
+        // same-name download in flight cannot take this path
+        // even though the file does not exist on disk yet.
+        let destination = DownloadFileStore.reserveUniqueDestination(
+            suggestedFilename: suggestedFilename,
+            mimeType: response.mimeType
+        )
+        if let destination {
+            activeDownloads[ObjectIdentifier(download)]?.destinationURL = destination
+        } else {
+            // Reserving failed (Downloads unavailable): cancelling
+            // via nil surfaces as NSURLErrorCancelled, which
+            // didFail treats as a silent superseded download --
+            // flag it so the user actually hears it failed.
+            activeDownloads[ObjectIdentifier(download)]?.destinationFailed = true
+        }
+        completionHandler(destination)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        let context = activeDownloads.removeValue(
+            forKey: ObjectIdentifier(download)
+        )
+        context?.progressObservation?.invalidate()
+        releaseDownloadSelfRetainIfIdle()
+        if let destination = context?.destinationURL {
+            DownloadFileStore.releaseReservedDestination(destination)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                // Final backstop for the cap (e.g. progress KVO
+                // coalesced past it): never keep an over-cap file.
+                let size = (try? FileManager.default.attributesOfItem(
+                    atPath: destination.path
+                )[.size] as? NSNumber)?.int64Value ?? 0
+                if size > Self.maxServerDownloadSize {
+                    try? FileManager.default.removeItem(at: destination)
+                    presentDownloadAlert(
+                        title: t("download_failed"),
+                        message: serverDownloadTooLargeMessage
+                    )
+                    return
+                }
+                presentDownloadComplete(for: destination)
+                return
+            }
+        }
+        presentDownloadAlert(
+            title: t("download_failed"),
+            message: t("download_missing")
+        )
+    }
+
+    func download(
+        _ download: WKDownload,
+        didFailWithError error: Error,
+        resumeData: Data?
+    ) {
+        let context = activeDownloads.removeValue(
+            forKey: ObjectIdentifier(download)
+        )
+        context?.progressObservation?.invalidate()
+        releaseDownloadSelfRetainIfIdle()
+        var fileName = download.originalRequest?.url?.lastPathComponent ?? ""
+        if let destination = context?.destinationURL {
+            DownloadFileStore.releaseReservedDestination(destination)
+            fileName = destination.lastPathComponent
+            // No resume UI, so a partial file is just a corrupt
+            // file in Downloads; remove it.
+            try? FileManager.default.removeItem(at: destination)
+        }
+        // Cancellations we initiated for a reportable reason
+        // (size cap, unreservable destination) arrive here as
+        // NSURLErrorCancelled too -- surface those explicitly.
+        if context?.exceededSizeCap == true {
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: serverDownloadTooLargeMessage
+            )
+            return
+        }
+        if context?.destinationFailed == true {
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: t("download_missing")
+            )
+            return
+        }
+        // Any other cancelled download was superseded or stopped
+        // by the user/system; not a user-visible failure.
+        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        let detail = fileName.isEmpty
+            ? error.localizedDescription
+            : "\(fileName)\n\(error.localizedDescription)"
+        presentDownloadAlert(title: t("download_failed"), message: detail)
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -383,6 +855,45 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     ) -> WKWebView? {
         guard let url = navigationAction.request.url else { return nil }
         let scheme = url.scheme?.lowercased() ?? ""
+        if loadBlocked {
+            // A popup must not become the one navigation path
+            // around the fail-closed block (proxy unusable /
+            // cookie cleanup): loading it here would go direct.
+            if navigationAction.shouldPerformDownload {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_blocked")
+                )
+            }
+            return nil
+        }
+        if scheme == "http" {
+            // Same https upgrade as the action policy: a
+            // cleartext popup/download must neither load under
+            // a non-existent ATS exception nor escape to
+            // Safari. targetFrame is nil here, so the helper
+            // loads/downloads in this web view.
+            handleCleartextHTTP(navigationAction, in: webView)
+            return nil
+        }
+        if navigationAction.shouldPerformDownload,
+           ["https", "blob", "data"].contains(scheme) {
+            // target=_blank / window.open download: start a real
+            // WKDownload on this web view (same data store, so
+            // proxy + cookies apply) instead of loading the file
+            // URL into the current page, which replaced the chat
+            // and lost the download. blob:/data: anchors are
+            // intercepted by the injected hook before they can
+            // open a window (external hosts: user gesture only);
+            // anything reaching here gets WebKit's attempt and
+            // a visible failure.
+            downloadSelfRetain = self
+            webView.startDownload(using: navigationAction.request) {
+                [weak self] download in
+                self?.adopt(download)
+            }
+            return nil
+        }
         if URLPolicy.inAppSchemes.contains(scheme) {
             // Muse, sign-in and ordinary external popups all stay
             // inside this account's web view (the return bar
@@ -476,13 +987,726 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         }
     }
 
-    private func topViewController(from webView: WKWebView) -> UIViewController? {
-        guard var topViewController = webView.window?.rootViewController else {
+    // MARK: - blob:/data: downloads via script message
+
+    /// Receives chunked base64 from the injected download hook.
+    /// WKDownload cannot reliably save blob:/data: URLs, so the
+    /// page reads its own blob (no network, proxy untouched) and
+    /// streams it here. Restricted to https main frames --
+    /// muse.ai and external sites alike (D1): subframes and
+    /// cleartext frames are rejected here, and on external
+    /// hosts the injected hook only starts a transfer for a
+    /// trusted user gesture (one download per gesture). A
+    /// hostile page can still post fabricated transfers
+    /// directly, bypassing the JS gesture gate; that residual
+    /// risk is bounded natively by the 32 MiB cap, a single
+    /// concurrent external transfer, filename sanitising, the
+    /// load-blocked check below, and a visible completion
+    /// alert per saved file -- no worse than the server-driven
+    /// https attachment downloads WKDownload already accepts.
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == Self.downloadMessageHandlerName,
+              message.frameInfo.isMainFrame,
+              let frameURL = message.frameInfo.request.url,
+              URLPolicy.isBlobDownloadFrameURL(frameURL),
+              let body = message.body as? [String: Any],
+              let type = body["type"] as? String,
+              let transferID = body["id"] as? String,
+              !transferID.isEmpty, transferID.count <= 64 else {
+            return
+        }
+        let isExternalFrame = !URLPolicy.isMuseHost(frameURL.host)
+        if loadBlocked {
+            // Same fail-closed rule as WKDownload paths; report
+            // once at begin instead of silently swallowing it.
+            if type == "begin" {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_blocked")
+                )
+            }
+            return
+        }
+        switch type {
+        case "begin":
+            beginBlobTransfer(
+                id: transferID, body: body,
+                isExternal: isExternalFrame
+            )
+        case "chunk":
+            appendBlobChunk(id: transferID, body: body)
+        case "end":
+            finishBlobTransfer(id: transferID)
+        case "error":
+            abortBlobTransfer(id: transferID)
+            presentBlobErrorAlert(
+                code: body["code"] as? String,
+                status: (body["status"] as? NSNumber)?.intValue,
+                frameHost: frameURL.host
+            )
+        default:
+            break
+        }
+    }
+
+    /// Shared 3 s gate for every blob-path failure alert:
+    /// begin/chunk/error messages are page-controlled, so
+    /// without it an external page could stack alerts faster
+    /// than the user can dismiss them.
+    private func shouldPresentBlobAlert() -> Bool {
+        let now = Date()
+        guard now.timeIntervalSince(lastBlobErrorAlertAt) >= 3 else {
+            return false
+        }
+        lastBlobErrorAlertAt = now
+        return true
+    }
+
+    /// Blob read failure: the hook already checked
+    /// response.ok and retried the fetch once (D5), so this
+    /// alert is the user-visible end of that path, with a
+    /// Retry button that re-runs the retained download in
+    /// the page. Throttled so fabricated error messages
+    /// cannot stack alerts; tooLarge has no retry (retrying
+    /// cannot shrink the file).
+    private func presentBlobErrorAlert(
+        code: String?,
+        status: Int?,
+        frameHost: String?
+    ) {
+        guard shouldPresentBlobAlert() else { return }
+        if code == "tooLarge" {
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: t("download_too_large")
+            )
+            return
+        }
+        let statusText: String
+        if let status, status > 0 {
+            statusText = " (HTTP \(status))"
+        } else {
+            statusText = ""
+        }
+        presentDownloadAlert(
+            title: t("download_failed"),
+            message: localized(
+                zh: "无法读取页面生成的文件\(statusText)，已自动重试一次仍失败。可点「重试」，或重新点击页面上的下载。",
+                en: "Could not read the file generated by the page\(statusText); an automatic retry also failed. Tap Retry, or tap the download on the page again."
+            ),
+            retryHost: frameHost
+        )
+    }
+
+    /// Native Retry button for a failed blob download: ask
+    /// the page to re-run the retained href/name once. Only
+    /// while the same host is still showing and loading is
+    /// not blocked; a navigated-away page reports false (or
+    /// has no retained download) and the failure is shown
+    /// again instead of silently doing nothing.
+    private func retryFailedBlobDownload(host: String) {
+        guard !loadBlocked, let webView,
+              webView.url?.host?.lowercased() == host.lowercased()
+        else {
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: t("download_blob_failed")
+            )
+            return
+        }
+        webView.evaluateJavaScript(
+            "window.__mlRetryFailedDownload"
+                + " ? window.__mlRetryFailedDownload() : false"
+        ) { [weak self] result, _ in
+            guard (result as? Bool) != true else { return }
+            self?.presentDownloadAlert(
+                title: self?.t("download_failed") ?? "",
+                message: self?.t("download_blob_failed") ?? ""
+            )
+        }
+    }
+
+    private func beginBlobTransfer(
+        id: String,
+        body: [String: Any],
+        isExternal: Bool
+    ) {
+        pruneStaleBlobTransfers()
+        abortBlobTransfer(id: id)
+        let expectedSize = (body["size"] as? NSNumber)?.int64Value
+        if let expectedSize,
+           expectedSize < 0 || expectedSize > Self.maxBlobDownloadSize {
+            if shouldPresentBlobAlert() {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_too_large")
+                )
+            }
+            return
+        }
+        // Two concurrent for Muse, one for external hosts:
+        // the JS gesture gate is bypassable by direct
+        // handler posts, so external concurrency is the
+        // native hard bound (see userContentController).
+        let externalInFlight = blobTransfers.values
+            .filter { $0.isExternal }.count
+        guard blobTransfers.count < 2,
+              !isExternal || externalInFlight < 1 else {
+            if shouldPresentBlobAlert() {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_blob_failed")
+                )
+            }
+            return
+        }
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ml-download-\(UUID().uuidString).partial")
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil),
+              let fileHandle = try? FileHandle(forWritingTo: tempURL) else {
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: t("download_missing")
+            )
+            return
+        }
+        blobTransfers[id] = BlobTransfer(
+            fileHandle: fileHandle,
+            tempURL: tempURL,
+            fileName: String((body["name"] as? String ?? "").prefix(512)),
+            mimeType: String((body["mime"] as? String ?? "").prefix(128)),
+            expectedSize: expectedSize,
+            isExternal: isExternal
+        )
+    }
+
+    private func appendBlobChunk(id: String, body: [String: Any]) {
+        // Unknown id: silently drop. Alerting here would let
+        // any external page stack failure alerts by posting
+        // fabricated chunks; a real transfer is in the table.
+        guard let transfer = blobTransfers[id] else { return }
+        guard (body["seq"] as? NSNumber)?.intValue == transfer.nextSeq,
+              let base64 = body["data"] as? String,
+              base64.count <= Self.maxBlobChunkBase64Length,
+              base64.count % 4 == 0 else {
+            abortBlobTransfer(id: id)
+            if shouldPresentBlobAlert() {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_blob_failed")
+                )
+            }
+            return
+        }
+        // Exact decoded size from the base64 length and padding,
+        // so cap/expected accounting stays synchronous and exact
+        // while the decode itself moves off the main thread. A
+        // malformed payload still fails at decode time below.
+        let padding = base64.hasSuffix("==") ? 2
+            : (base64.hasSuffix("=") ? 1 : 0)
+        let decodedSize = Int64(base64.count / 4 * 3 - padding)
+        let newSize = transfer.receivedSize + decodedSize
+        guard decodedSize >= 0,
+              newSize <= Self.maxBlobDownloadSize,
+              transfer.expectedSize.map({ newSize <= $0 }) ?? true else {
+            abortBlobTransfer(id: id)
+            if shouldPresentBlobAlert() {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_too_large")
+                )
+            }
+            return
+        }
+        transfer.receivedSize = newSize
+        transfer.nextSeq += 1
+        transfer.lastActivity = Date()
+        // Decode + write on the serial background queue: chunk
+        // order on disk matches seq order, and the main thread
+        // only does O(1) bookkeeping per chunk. A failure marks
+        // the transfer (queue-confined flag) and reports on the
+        // main thread -- unless finish/abort already claimed it,
+        // in which case that path reports/cleans up exactly once.
+        blobWriteQueue.async { [weak self] in
+            guard !transfer.writeFailed else { return }
+            // nil message + failed == undecodable chunk (reported
+            // as download_blob_failed); a write error carries its
+            // own description, matching the old main-thread path.
+            var failed = false
+            var failureMessage: String?
+            if let data = Data(base64Encoded: base64),
+               Int64(data.count) == decodedSize {
+                do {
+                    try transfer.fileHandle.write(contentsOf: data)
+                } catch {
+                    failed = true
+                    failureMessage = error.localizedDescription
+                }
+            } else {
+                failed = true
+            }
+            guard failed else { return }
+            transfer.writeFailed = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.blobTransfers[id] === transfer else {
+                    return
+                }
+                self.abortBlobTransfer(id: id)
+                self.presentDownloadAlert(
+                    title: self.t("download_failed"),
+                    message: failureMessage ?? self.t("download_blob_failed")
+                )
+            }
+        }
+    }
+
+    private func finishBlobTransfer(id: String) {
+        guard let transfer = blobTransfers.removeValue(forKey: id) else {
+            return
+        }
+        // Queued behind every chunk write on the serial queue, so
+        // close/size-check/move see the complete file. UI work
+        // hops back to the main thread.
+        blobWriteQueue.async { [weak self] in
+            guard let self else {
+                try? transfer.fileHandle.close()
+                try? FileManager.default.removeItem(at: transfer.tempURL)
+                return
+            }
+            try? transfer.fileHandle.close()
+            let actualSize = (try? FileManager.default.attributesOfItem(
+                atPath: transfer.tempURL.path
+            )[.size] as? NSNumber)?.int64Value
+            if transfer.writeFailed
+                || actualSize != transfer.receivedSize
+                || (transfer.expectedSize != nil
+                    && transfer.expectedSize != actualSize) {
+                try? FileManager.default.removeItem(at: transfer.tempURL)
+                self.presentDownloadAlert(
+                    title: self.t("download_failed"),
+                    message: self.t("download_blob_failed")
+                )
+                return
+            }
+            // Same atomic reservation as WKDownload: the move below
+            // is not the claim — another account could otherwise
+            // reserve this name between the existence check and it.
+            guard let destination = DownloadFileStore.reserveUniqueDestination(
+                suggestedFilename: transfer.fileName,
+                mimeType: transfer.mimeType.isEmpty ? nil : transfer.mimeType
+            ) else {
+                try? FileManager.default.removeItem(at: transfer.tempURL)
+                self.presentDownloadAlert(
+                    title: self.t("download_failed"),
+                    message: self.t("download_missing")
+                )
+                return
+            }
+            do {
+                try FileManager.default.moveItem(at: transfer.tempURL, to: destination)
+            } catch {
+                DownloadFileStore.releaseReservedDestination(destination)
+                try? FileManager.default.removeItem(at: transfer.tempURL)
+                self.presentDownloadAlert(
+                    title: self.t("download_failed"),
+                    message: error.localizedDescription
+                )
+                return
+            }
+            // The file exists on disk now; existence checks alone
+            // keep later same-name downloads off this path.
+            DownloadFileStore.releaseReservedDestination(destination)
+            self.presentDownloadComplete(for: destination)
+        }
+    }
+
+    private func abortBlobTransfer(id: String) {
+        guard let transfer = blobTransfers.removeValue(forKey: id) else {
+            return
+        }
+        // Behind queued writes: closing/deleting concurrently
+        // with an in-flight chunk write could resurrect the
+        // partial file or write into a closed handle.
+        blobWriteQueue.async {
+            try? transfer.fileHandle.close()
+            try? FileManager.default.removeItem(at: transfer.tempURL)
+        }
+    }
+
+    private func pruneStaleBlobTransfers() {
+        let cutoff = Date().addingTimeInterval(-180)
+        for (id, transfer) in blobTransfers
+        where transfer.lastActivity < cutoff {
+            abortBlobTransfer(id: id)
+        }
+    }
+
+    // MARK: - Download presentation
+
+    /// Download-complete dialog: the file is already saved in
+    /// Documents/Downloads; from here the user can export a copy
+    /// elsewhere, clear out older downloads (the only cleanup
+    /// entry point -- Downloads otherwise grows forever), or
+    /// just dismiss. Same presenter/retry rules as the alert.
+    private func presentDownloadComplete(for url: URL, attempt: Int = 0) {
+        DispatchQueue.main.async { [self] in
+            guard let presenter = downloadPresenter() else {
+                if attempt < 20 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        [self] in
+                        presentDownloadComplete(for: url, attempt: attempt + 1)
+                    }
+                }
+                return
+            }
+            let alert = UIAlertController(
+                title: localized(zh: "下载完成", en: "Download complete"),
+                message: localized(
+                    zh: "\(url.lastPathComponent)\n已保存到「文件 → 我的 iPhone → Muse Launcher → Downloads」。",
+                    en: "\(url.lastPathComponent)\nSaved to Files > On My iPhone > Muse Launcher > Downloads."
+                ),
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(
+                title: localized(zh: "导出到其他位置", en: "Export a copy"),
+                style: .default
+            ) { [self] _ in
+                presentExportPicker(for: url)
+            })
+            alert.addAction(UIAlertAction(
+                title: localized(zh: "清理旧下载", en: "Clear older downloads"),
+                style: .destructive
+            ) { [self] _ in
+                clearOlderDownloads(keeping: url)
+            })
+            alert.addAction(UIAlertAction(title: t("ok"), style: .cancel))
+            presenter.present(alert, animated: true)
+        }
+    }
+
+    /// Deletes every Downloads file except the one just saved
+    /// and any destination an in-flight download has reserved.
+    /// Runs off the main thread; reports how many were removed.
+    private func clearOlderDownloads(keeping keptURL: URL) {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let removed = DownloadFileStore.clearDownloads(except: keptURL)
+            presentDownloadAlert(
+                title: localized(zh: "清理完成", en: "Cleanup complete"),
+                message: localized(
+                    zh: "已删除 \(removed) 个旧下载文件，刚下载的文件已保留。",
+                    en: "Removed \(removed) older download(s); the file you just downloaded was kept."
+                )
+            )
+        }
+    }
+
+    /// The file already lives in Documents/Downloads (visible in
+    /// Files > On My iPhone > Muse Launcher > Downloads via
+    /// UIFileSharingEnabled); the export picker additionally
+    /// lets the user copy it into any local folder they pick.
+    /// asCopy keeps the Downloads original if they cancel or
+    /// pick another folder. Retries briefly while another alert
+    /// or picker is up; if no presenter ever frees up (account
+    /// evicted mid-download) the Downloads copy still stands.
+    private func presentExportPicker(for url: URL, attempt: Int = 0) {
+        // Strong capture: the delegate may have been dropped by
+        // the store (eviction) with only the download keeping it
+        // alive; it must survive until the picker is up.
+        DispatchQueue.main.async { [self] in
+            guard let presenter = downloadPresenter() else {
+                if attempt < 20 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        [self] in
+                        presentExportPicker(for: url, attempt: attempt + 1)
+                    }
+                }
+                return
+            }
+            let picker = UIDocumentPickerViewController(
+                forExporting: [url],
+                asCopy: true
+            )
+            picker.shouldShowFileExtensions = true
+            if let popover = picker.popoverPresentationController {
+                popover.sourceView = presenter.view
+                popover.sourceRect = CGRect(
+                    x: presenter.view.bounds.midX,
+                    y: presenter.view.bounds.midY,
+                    width: 1,
+                    height: 1
+                )
+                popover.permittedArrowDirections = []
+            }
+            presenter.present(picker, animated: true)
+        }
+    }
+
+    private func presentDownloadAlert(
+        title: String,
+        message: String,
+        attempt: Int = 0,
+        retryHost: String? = nil
+    ) {
+        DispatchQueue.main.async { [self] in
+            guard let presenter = downloadPresenter() else {
+                if attempt < 20 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        [self] in
+                        presentDownloadAlert(
+                            title: title,
+                            message: message,
+                            attempt: attempt + 1,
+                            retryHost: retryHost
+                        )
+                    }
+                }
+                return
+            }
+            let alert = UIAlertController(
+                title: title,
+                message: message,
+                preferredStyle: .alert
+            )
+            if let retryHost {
+                alert.addAction(UIAlertAction(
+                    title: localized(zh: "重试", en: "Retry"),
+                    style: .default
+                ) { [self] _ in
+                    retryFailedBlobDownload(host: retryHost)
+                })
+            }
+            alert.addAction(UIAlertAction(title: t("ok"), style: .default))
+            presenter.present(alert, animated: true)
+        }
+    }
+
+    /// Topmost controller that can actually present: never stack
+    /// onto a JS alert or another document picker, and never
+    /// present from a controller mid-transition.
+    private func downloadPresenter() -> UIViewController? {
+        guard let top = topViewController(),
+              !(top is UIAlertController),
+              !(top is UIDocumentPickerViewController),
+              !top.isBeingPresented, !top.isBeingDismissed else {
+            return nil
+        }
+        return top
+    }
+
+    private func topViewController(
+        from sourceWebView: WKWebView? = nil
+    ) -> UIViewController? {
+        // The downloading account may be hidden/evicted, so its
+        // web view has no window; fall back to the key window
+        // instead of silently dropping the picker/alert after
+        // the retry window. JS panels pass their web view and
+        // stay bound to its window.
+        let keyWindow = sourceWebView == nil
+            ? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first { $0.isKeyWindow }
+            : nil
+        guard var topViewController =
+            (sourceWebView ?? webView)?.window?.rootViewController
+            ?? keyWindow?.rootViewController else {
             return nil
         }
         while let presentedViewController = topViewController.presentedViewController {
             topViewController = presentedViewController
         }
         return topViewController
+    }
+}
+
+/// Where downloaded files land: Documents/Downloads, exposed in
+/// the Files app (On My iPhone > Muse Launcher > Downloads)
+/// because UIFileSharingEnabled is on. Filenames come from the
+/// server / page and are untrusted: sanitize against path
+/// traversal and uniquify instead of overwriting.
+enum DownloadFileStore {
+    static func downloadsDirectory() -> URL? {
+        guard let documents = FileManager.default.urls(
+            for: .documentDirectory,
+            in: .userDomainMask
+        ).first else {
+            return nil
+        }
+        let directory = documents.appendingPathComponent(
+            "Downloads",
+            isDirectory: true
+        )
+        do {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
+            )
+        } catch {
+            return nil
+        }
+        return directory
+    }
+
+    /// Destinations handed to in-flight downloads, shared by
+    /// every account's delegate. A per-delegate set let two
+    /// accounts downloading the same filename concurrently pick
+    /// the same not-yet-existing path and overwrite each other.
+    /// Picking and reserving happen under one lock, so the
+    /// claim is atomic; callers release on finish/failure (or
+    /// once the file exists on disk, for blob transfers).
+    private static let reservationLock = NSLock()
+    private static var reservedDestinations: Set<URL> = []
+
+    static func reserveUniqueDestination(
+        suggestedFilename: String,
+        mimeType: String?
+    ) -> URL? {
+        reservationLock.lock()
+        defer { reservationLock.unlock() }
+        guard let destination = uniqueDestination(
+            suggestedFilename: suggestedFilename,
+            mimeType: mimeType,
+            avoiding: reservedDestinations
+        ) else {
+            return nil
+        }
+        reservedDestinations.insert(destination)
+        return destination
+    }
+
+    static func releaseReservedDestination(_ url: URL) {
+        reservationLock.lock()
+        defer { reservationLock.unlock() }
+        reservedDestinations.remove(url)
+    }
+
+    /// Removes every regular file in Downloads except `keptURL`
+    /// and destinations reserved by in-flight downloads (their
+    /// partial files must not vanish mid-write). Returns how
+    /// many files were removed. Call off the main thread.
+    static func clearDownloads(except keptURL: URL) -> Int {
+        guard let directory = downloadsDirectory() else { return 0 }
+        reservationLock.lock()
+        let reserved = reservedDestinations
+        reservationLock.unlock()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey]
+        ) else {
+            return 0
+        }
+        var removed = 0
+        for entry in entries
+        where entry != keptURL && !reserved.contains(entry) {
+            let isRegular = (try? entry.resourceValues(
+                forKeys: [.isRegularFileKey]
+            ).isRegularFile) ?? false
+            if isRegular,
+               (try? FileManager.default.removeItem(at: entry)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+
+    private static func uniqueDestination(
+        suggestedFilename: String,
+        mimeType: String?,
+        avoiding reserved: Set<URL>
+    ) -> URL? {
+        guard let directory = downloadsDirectory() else { return nil }
+        let fileName = sanitizedFileName(suggestedFilename, mimeType: mimeType)
+        let name = (fileName as NSString).deletingPathExtension
+        let ext = (fileName as NSString).pathExtension
+        var candidate = directory.appendingPathComponent(fileName)
+        var counter = 2
+        while FileManager.default.fileExists(atPath: candidate.path)
+            || reserved.contains(candidate) {
+            let uniqueName = ext.isEmpty
+                ? "\(name) (\(counter))"
+                : "\(name) (\(counter)).\(ext)"
+            candidate = directory.appendingPathComponent(uniqueName)
+            counter += 1
+            if counter > 999 {
+                let fallback = ext.isEmpty
+                    ? "\(name)-\(UUID().uuidString)"
+                    : "\(name)-\(UUID().uuidString).\(ext)"
+                candidate = directory.appendingPathComponent(fallback)
+                break
+            }
+        }
+        return candidate
+    }
+
+    static func sanitizedFileName(_ raw: String, mimeType: String?) -> String {
+        // Keep only the last path component (both separators), so
+        // "../../etc/passwd" or "a\b.txt" can never escape
+        // Downloads. ":" renders as "/" in Files, so fold it too.
+        var name = raw.replacingOccurrences(of: "\\", with: "/")
+        name = (name as NSString).lastPathComponent
+        name = name.replacingOccurrences(of: ":", with: "-")
+        name = String(name.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0)
+        })
+        // No hidden files, no "." / "..", no leading/trailing space.
+        while name.hasPrefix(".") || name.hasPrefix(" ") {
+            name.removeFirst()
+        }
+        name = name.trimmingCharacters(in: .whitespaces)
+        if name.isEmpty {
+            name = "download"
+        }
+        // Extensionless names get one from the MIME type so Files
+        // can open them (blob downloads often arrive nameless).
+        if (name as NSString).pathExtension.isEmpty,
+           let mimeType, mimeType != "application/octet-stream",
+           let ext = UTType(mimeType: mimeType)?.preferredFilenameExtension {
+            name += ".\(ext)"
+        }
+        // Cap length in UTF-8 bytes, not characters: the
+        // filesystem limit is 255 bytes, and 180 CJK characters
+        // are 540 bytes. 180 bytes leaves room for the
+        // uniquifier's " (999)" or "-<UUID>" suffix. The
+        // extension is kept intact unless it alone is absurd,
+        // in which case it is byte-truncated too.
+        let maxBytes = 180
+        if name.utf8.count > maxBytes {
+            var ext = (name as NSString).pathExtension
+            let base = (name as NSString).deletingPathExtension
+            if ext.utf8.count > 32 {
+                ext = truncatedToUTF8Bytes(ext, maxBytes: 32)
+            }
+            let suffix = ext.isEmpty ? "" : ".\(ext)"
+            let baseBudget = max(1, maxBytes - suffix.utf8.count)
+            var truncatedBase = truncatedToUTF8Bytes(base, maxBytes: baseBudget)
+            while truncatedBase.hasSuffix(" ") || truncatedBase.hasSuffix(".") {
+                truncatedBase.removeLast()
+            }
+            if truncatedBase.isEmpty {
+                truncatedBase = "download"
+            }
+            name = truncatedBase + suffix
+        }
+        return name
+    }
+
+    /// Longest prefix fitting `maxBytes` of UTF-8, cut only on
+    /// grapheme boundaries so no scalar is split.
+    private static func truncatedToUTF8Bytes(
+        _ string: String,
+        maxBytes: Int
+    ) -> String {
+        var result = ""
+        var bytes = 0
+        for character in string {
+            let characterBytes = String(character).utf8.count
+            if bytes + characterBytes > maxBytes { break }
+            result.append(character)
+            bytes += characterBytes
+        }
+        return result
     }
 }

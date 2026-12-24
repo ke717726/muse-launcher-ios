@@ -62,22 +62,29 @@ private struct GlassSurfaceModifier: ViewModifier {
         if glassEnabled, #available(iOS 26, *) {
             content.glassEffect(glass, in: glassShape)
         } else {
+            // iOS 17 fallback: solid fill + hairline stroke, no
+            // shadow. A radius-8 shadow over the constantly
+            // repainting WKWebView forces offscreen rendering for
+            // every capsule/banner on every frame (sheet
+            // presentation, account-bar scroll); the stroke keeps
+            // the surface legible without it. The AnyShape is
+            // built once, not once per layer.
+            let fallback = shape.fallbackShape
             content
                 .background {
                     ZStack {
-                        shape.fallbackShape.fill(LegacySurface.fill)
+                        fallback.fill(LegacySurface.fill)
                         if let tint {
-                            shape.fallbackShape.fill(tint.opacity(0.16))
+                            fallback.fill(tint.opacity(0.16))
                         }
                     }
                 }
                 .overlay {
-                    shape.fallbackShape.stroke(
+                    fallback.stroke(
                         Color.primary.opacity(0.08),
                         lineWidth: 0.5
                     )
                 }
-                .shadow(color: Color.black.opacity(0.08), radius: 8, y: 2)
         }
     }
 
