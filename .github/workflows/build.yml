@@ -65,7 +65,7 @@ jobs:
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")
           echo "Version: $VERSION ($BUILD)"
           echo "Bundle ID: $BUNDLE_ID"
-          test "$VERSION" = "1.5.3" && test "$BUILD" = "19"
+          test "$VERSION" = "1.5.4" && test "$BUILD" = "20"
           test "$BUNDLE_ID" = "com.misskey24.muselauncher"
           ls -lh MuseLauncher-unsigned.ipa
           shasum -a 256 MuseLauncher-unsigned.ipa
@@ -79,7 +79,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          for TAG in latest v1.5.3; do
-            gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MuseLauncher 1.5.3 (19)" --notes "Unsigned IPA for MuseLauncher 1.5.3 (19). Bundle ID com.misskey24.muselauncher." || true
+          for TAG in latest v1.5.4; do
+            gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MuseLauncher 1.5.4 (20)" --notes "Unsigned IPA for MuseLauncher 1.5.4 (20). Bundle ID com.misskey24.muselauncher." || true
             gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber || gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber
           done
