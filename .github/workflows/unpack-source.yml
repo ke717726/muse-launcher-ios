@@ -1,9 +1,9 @@
-name: Unpack MuseLauncher 1.5.3 (19) source
+name: Unpack MuseLauncher 1.5.4 (20) source
 "on":
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [MuseLauncher-1.5.3-19-source.zip]
+    paths: [MuseLauncher-1.5.4-source.zip]
 permissions:
   contents: write
   actions: write
@@ -17,15 +17,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          test -f MuseLauncher-1.5.3-19-source.zip
+          test -f MuseLauncher-1.5.4-source.zip
           mkdir -p /tmp/src
-          unzip -o MuseLauncher-1.5.3-19-source.zip -d /tmp/src
+          unzip -o MuseLauncher-1.5.4-source.zip -d /tmp/src
           test -f /tmp/src/project.yml
-          grep -R "1.5.3" /tmp/src/project.yml /tmp/src/Sources
+          grep -R "1.5.4" /tmp/src/project.yml /tmp/src/Sources
           grep -R "com.misskey24.muselauncher" /tmp/src/project.yml
-          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github ! -name .gitignore ! -name hidden ! -name MuseLauncher-1.5.3-19-source.zip -exec rm -rf {} +
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github ! -name .gitignore ! -name hidden ! -name MuseLauncher-1.5.4-source.zip -exec rm -rf {} +
           cp -a /tmp/src/. .
-          rm -f MuseLauncher-1.5.3-19-source.zip
+          rm -f MuseLauncher-1.5.4-source.zip
           echo "=== build.yml diff in source zip vs repo (kept repo version, token cannot edit workflows) ==="
           git diff HEAD -- .github/workflows/build.yml || true
           git status --short .github || true
@@ -35,6 +35,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git status --short
-          git commit -m "MuseLauncher 1.5.3 (19) (Bundle ID unchanged for in-place upgrade)"
+          git commit -m "MuseLauncher 1.5.4 (20) (Bundle ID unchanged for in-place upgrade)"
           git push origin HEAD:main
           gh workflow run build.yml --ref main
