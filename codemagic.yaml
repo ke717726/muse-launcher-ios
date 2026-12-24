@@ -1,0 +1,37 @@
+workflows:
+  ios-unsigned:
+    name: MuseLauncher unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build unsigned IPA 1.5.4 (20)
+        script: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+          xcodebuild -project MuseLauncher.xcodeproj -scheme MuseLauncher -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          APP="build/Build/Products/Release-iphoneos/MuseLauncher.app"
+          test -d "$APP"
+          PLIST="$APP/Info.plist"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")
+          echo "Version: $VERSION ($BUILD)"
+          echo "Bundle ID: $BUNDLE_ID"
+          file "$APP/$EXECUTABLE"
+          test "$VERSION" = "1.5.4"
+          test "$BUILD" = "20"
+          test "$BUNDLE_ID" = "com.misskey24.muselauncher"
+          file "$APP/$EXECUTABLE" | grep -q "arm64"
+          mkdir -p Payload build/artifacts
+          rm -rf Payload/MuseLauncher.app
+          cp -R "$APP" Payload/
+          rm -f build/artifacts/MuseLauncher-unsigned.ipa
+          zip -r build/artifacts/MuseLauncher-unsigned.ipa Payload >/dev/null
+          ls -lh build/artifacts/MuseLauncher-unsigned.ipa
+          unzip -l build/artifacts/MuseLauncher-unsigned.ipa | head -30
+    artifacts:
+      - build/artifacts/*.ipa
