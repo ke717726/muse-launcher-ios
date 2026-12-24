@@ -471,7 +471,7 @@ enum ZipArchive {
                 var produced = 0
                 var status = COMPRESSION_STATUS_ERROR
                 chunk.withUnsafeMutableBufferPointer { dstBuffer in
-                    stream.dst_ptr = dstBuffer.baseAddress
+                    stream.dst_ptr = dstBuffer.baseAddress!
                     stream.dst_size = chunkSize
                     // Flag 1 = COMPRESSION_STREAM_FINALIZE: all input
                     // is already provided, so the stream must end
