@@ -6,7 +6,7 @@ name: Build unsigned IPA
 permissions:
   contents: write
 concurrency:
-  group: build-unsigned-ipa-153-19-matrix
+  group: build-unsigned-ipa-153-19-matrix2
   cancel-in-progress: true
 jobs:
   build:
@@ -29,7 +29,7 @@ jobs:
           xcodebuild -version
           echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: command -v xcodegen || (curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip && unzip -o /tmp/xcodegen.zip -d /tmp/xcodegen && cd /tmp/xcodegen/xcodegen && ./install.sh) || brew install xcodegen
       - name: Generate Xcode project
         run: xcodegen generate
       - name: Build unsigned Release app
