@@ -442,9 +442,9 @@ enum ZipArchive {
     private static func inflateRaw(_ data: Data, expectedSize: Int) -> Data? {
         guard !data.isEmpty else { return nil }
         var stream = compression_stream(
-            dst_ptr: nil,
+            dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
             dst_size: 0,
-            src_ptr: nil,
+            src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
             src_size: 0,
             state: nil
         )
@@ -471,7 +471,7 @@ enum ZipArchive {
                 var produced = 0
                 var status = COMPRESSION_STATUS_ERROR
                 chunk.withUnsafeMutableBufferPointer { dstBuffer in
-                    stream.dst_ptr = dstBuffer.baseAddress
+                    stream.dst_ptr = dstBuffer.baseAddress!
                     stream.dst_size = chunkSize
                     // Flag 1 = COMPRESSION_STREAM_FINALIZE: all input
                     // is already provided, so the stream must end
