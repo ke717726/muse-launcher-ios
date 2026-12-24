@@ -442,9 +442,9 @@ enum ZipArchive {
     private static func inflateRaw(_ data: Data, expectedSize: Int) -> Data? {
         guard !data.isEmpty else { return nil }
         var stream = compression_stream(
-            dst_ptr: nil,
+            dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
             dst_size: 0,
-            src_ptr: nil,
+            src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
             src_size: 0,
             state: nil
         )
