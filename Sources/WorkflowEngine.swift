@@ -906,7 +906,7 @@ final class WorkflowStore: ObservableObject {
             // reply baselines (nothing resumes), long summaries.
             for index in newRuns.indices where isTerminal(newRuns[index]) {
                 newRuns[index].attention?.rawText = Self.capped(
-                    newRuns[index].attention?.rawText ?? "", 2_000
+                    runs[index].attention?.rawText ?? "", 2_000
                 )
                 newRuns[index].baselineAssistantText = ""
                 for nodeIndex in newRuns[index].nodes.indices {
@@ -953,7 +953,7 @@ final class WorkflowStore: ObservableObject {
             for index in newRuns.indices where newRuns[index].status.isActive {
                 newRuns[index].summary = Self.capped(newRuns[index].summary, 4_000)
                 newRuns[index].attention?.rawText = Self.capped(
-                    newRuns[index].attention?.rawText ?? "", 20_000
+                    runs[index].attention?.rawText ?? "", 20_000
                 )
                 for nodeIndex in newRuns[index].nodes.indices {
                     newRuns[index].nodes[nodeIndex].outputSummary = Self.capped(
@@ -1005,7 +1005,7 @@ final class WorkflowStore: ObservableObject {
             for index in newRuns.indices where newRuns[index].status.isActive {
                 newRuns[index].task = Self.capped(newRuns[index].task, 2_000)
                 newRuns[index].attention?.rawText = Self.capped(
-                    newRuns[index].attention?.rawText ?? "", 2_000
+                    runs[index].attention?.rawText ?? "", 2_000
                 )
                 if newRuns[index].baselineAssistantText.utf8.count > 80_000 {
                     newRuns[index].baselineAssistantText =
