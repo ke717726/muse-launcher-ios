@@ -1387,7 +1387,7 @@ struct ContentView: View {
         // the chrome showed the fallback account (fixed8).
         let visibleSelectedID = selectedAccount?.id
         // Read so creation/removal always remounts slots.
-        _ = webViewStore.webViewRevision
+        let _ = webViewStore.webViewRevision
         // Body must stay side-effect free: web views are created from
         // onAppear/onChange (ensureActivatedWebViews), never here.
         // Creating a WKWebView + KVO observers during a SwiftUI update
