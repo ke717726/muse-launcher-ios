@@ -70,7 +70,7 @@ jobs:
           unzip -t MuseLauncher-unsigned.ipa | tail -1
           shasum -a 256 MuseLauncher-unsigned.ipa
       - name: Publish IPA to release
-        if: matrix.os == 'macos-26'
+        if: github.ref == 'refs/heads/main' && matrix.os == 'macos-26'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
