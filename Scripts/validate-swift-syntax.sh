@@ -291,8 +291,8 @@ def check_project_yml(root):
     got = [(e.get("path"), e.get("buildPhase")) for e in entries]
     want = [("Sources", "sources"), ("Assets.xcassets", "resources"),
             ("PrivacyInfo.xcprivacy", "resources"),
-            ("en.lproj/InfoPlist.strings", "resources"),
-            ("zh-Hans.lproj/InfoPlist.strings", "resources")]
+            ("en.lproj", "resources"),
+            ("zh-Hans.lproj", "resources")]
     check(got == want, f"project.yml sources/resources {got} != {want} "
                        "(localized strings must stay per-lproj resources, never flattened)")
 
