@@ -1708,15 +1708,11 @@ final class WebViewStore: ObservableObject {
                 DispatchQueue.main.asyncAfter(
                     deadline: .now() + timeout, execute: work
                 )
-                webView.callAsyncJavaScript(
-                    script, arguments: [:], in: nil,
-                    contentWorld: .page, completionHandler: { result in
-                    work.cancel()
-                    switch result {
-                    case .success(let value): box.resume(value)
-                    case .failure: box.resume(nil)
-                }
-            })
+                Task { @MainActor in
+                let value = try? await webView.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .page)
+                work.cancel()
+                box.resume(value)
+            }
             }
         } onCancel: {
             box.resume(nil)
@@ -4895,7 +4891,7 @@ private final class AvatarDownloadDelegate: NSObject,
         _ request: URLRequest,
         in session: URLSession
     ) async -> Data? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Data, Never>) in
+        await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
             lock.lock()
             if cancelled {
                 lock.unlock()
