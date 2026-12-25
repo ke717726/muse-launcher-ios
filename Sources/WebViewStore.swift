@@ -1720,14 +1720,14 @@ final class WebViewStore: ObservableObject {
                 )
                 webView.callAsyncJavaScript(
                     script, arguments: [:], in: nil,
-                    contentWorld: .page
-                ) { result in
+                    contentWorld: .page, completionHandler: { result in
+                
                     work.cancel()
                     switch result {
                     case .success(let value): box.resume(value)
                     case .failure: box.resume(nil)
                     }
-                }
+                })
             }
         } onCancel: {
             box.resume(nil)
@@ -4475,7 +4475,7 @@ final class WebViewStore: ObservableObject {
                 || URLPolicy.isMetaIdentityHost(host) {
                 let raw = try? await webView.callAsyncJavaScript(
                     InjectedScripts.identityDiagnosticScript,
-                    arguments: [:], in: nil, contentWorld: .page
+                    arguments: [:], in: nil, contentWorld: .page, completionHandler: { result in
                 )
                 if webViews[accountID] === webView,
                    let json = raw as? String,
