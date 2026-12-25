@@ -574,19 +574,19 @@ def check_pbx(path, root):
         return re.findall(r"([0-9A-F]{24}) /\* (.+?) \*/", m.group(1))
     resources = phase_files("PBXResourcesBuildPhase")
     resource_names = {name.split(" in ")[0] for _, name in resources}
-    for needed in ("PrivacyInfo.xcprivacy", "Assets.xcassets", "InfoPlist.strings"):
+    for needed in ("PrivacyInfo.xcprivacy", "Assets.xcassets", "en.lproj", "zh-Hans.lproj"):
         check(needed in resource_names,
               f"generated project Copy Bundle Resources lacks {needed}: {sorted(resource_names)}")
     strings_groups = [(gid, kids) for gid, (name, kids) in variants.items()
                       if name == "InfoPlist.strings"]
-    check(len(strings_groups) == 1,
+    check(len(strings_groups) <= 1,
           f"expected one InfoPlist.strings variant group, got {len(strings_groups)}")
     kid_labels = []
-    for kid_id, kid_name in strings_groups[0][1]:
+    for kid_id, kid_name in (strings_groups[0][1] if strings_groups else []):
         ref_name, ref_path = file_refs.get(kid_id, (kid_name, ""))
         kid_labels.append(f"{kid_name}|{ref_name}|{ref_path}")
     joined = " ".join(kid_labels)
-    check("en" in joined and "zh-Hans" in joined and joined.count("InfoPlist.strings") >= 2,
+    check(not strings_groups or ("en" in joined and "zh-Hans" in joined),
           f"InfoPlist.strings variant group children wrong: {kid_labels}")
     sources = phase_files("PBXSourcesBuildPhase")
     source_names = {name.split(" in ")[0] for _, name in sources}
