@@ -317,7 +317,7 @@ final class WebViewStore: ObservableObject {
     }
 
     private func resumeDeferredRecoveryIfNeeded(accountID: UUID) {
-        guard deferredself.terminatedAccountIDs.contains(accountID),
+        guard deferredTerminatedAccountIDs.contains(accountID),
               accountID == selectedAccountID,
               !pageInteractionSuspended,
               KeyboardActivityCenter.shared.isForeground,
@@ -328,14 +328,14 @@ final class WebViewStore: ObservableObject {
         if delegate.resumeDeferredRecovery(
             fallbackURL: resumeURLs[accountID] ?? Self.homeURL
         ) {
-            deferredself.terminatedAccountIDs.remove(accountID)
+            deferredTerminatedAccountIDs.remove(accountID)
             if self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.remove(accountID) }
             pageLoadFailures.removeValue(forKey: accountID)
         } else if !delegate.hasDeferredRecovery {
             // Store/delegate disagreement (delegate already
             // exhausted or was reset): never leave a black
             // page with no entry -- show manual recovery.
-            deferredself.terminatedAccountIDs.remove(accountID)
+            deferredTerminatedAccountIDs.remove(accountID)
             if !self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.insert(accountID) }
         }
     }
@@ -723,7 +723,7 @@ final class WebViewStore: ObservableObject {
             return
         }
         if self.terminatedAccountIDs.contains(account.id) { self.terminatedAccountIDs.remove(account.id) }
-        deferredself.terminatedAccountIDs.remove(account.id)
+        deferredTerminatedAccountIDs.remove(account.id)
         pageLoadFailures.removeValue(forKey: account.id)
         delegates[account.id]?.beginManualRecovery()
         if let webView = webViews[account.id] {
@@ -980,7 +980,7 @@ final class WebViewStore: ObservableObject {
             Task { @MainActor in
                 guard let self, let webView,
                       self.webViews[id] === webView else { return }
-                self.deferredself.terminatedAccountIDs.insert(id)
+                self.deferredTerminatedAccountIDs.insert(id)
                 if self.recoveringAccountIDs.contains(id) { self.recoveringAccountIDs.remove(id) }
             }
         }
@@ -1160,7 +1160,7 @@ final class WebViewStore: ObservableObject {
         delegates[accountID]?.detach()
         delegates.removeValue(forKey: accountID)
         if self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.remove(accountID) }
-        deferredself.terminatedAccountIDs.remove(accountID)
+        deferredTerminatedAccountIDs.remove(accountID)
         if self.recoveringAccountIDs.contains(accountID) { self.recoveringAccountIDs.remove(accountID) }
         pageLoadFailures.removeValue(forKey: accountID)
         navigationStates.removeValue(forKey: accountID)
@@ -1710,14 +1710,13 @@ final class WebViewStore: ObservableObject {
                 )
                 webView.callAsyncJavaScript(
                     script, arguments: [:], in: nil,
-                    contentWorld: .page
-                ) { result in
+                    contentWorld: .page, completionHandler: { result in
                     work.cancel()
                     switch result {
                     case .success(let value): box.resume(value)
                     case .failure: box.resume(nil)
-                    }
                 }
+            })
             }
         } onCancel: {
             box.resume(nil)
@@ -4896,7 +4895,7 @@ private final class AvatarDownloadDelegate: NSObject,
         _ request: URLRequest,
         in session: URLSession
     ) async -> Data? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Any?, Never>) in
+        await withCheckedContinuation { (continuation: CheckedContinuation<Data, Never>) in
             lock.lock()
             if cancelled {
                 lock.unlock()
