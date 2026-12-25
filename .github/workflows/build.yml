@@ -7,7 +7,7 @@ name: Build unsigned IPA
 permissions:
   contents: write
 concurrency:
-  group: build-unsigned-ipa-155-21-matrix
+  group: build-unsigned-ipa-155-22-matrix
   cancel-in-progress: true
 jobs:
   build:
@@ -66,7 +66,7 @@ jobs:
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")
           echo "Version: $VERSION ($BUILD)"
           echo "Bundle ID: $BUNDLE_ID"
-          test "$VERSION" = "1.5.5" && test "$BUILD" = "21"
+          test "$VERSION" = "1.5.5" && test "$BUILD" = "22"
           test "$BUNDLE_ID" = "com.misskey24.muselauncher"
           ls -lh MuseLauncher-unsigned.ipa
           shasum -a 256 MuseLauncher-unsigned.ipa
@@ -82,6 +82,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for TAG in latest v1.5.5; do
-            gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MuseLauncher 1.5.5 (21)" --notes "Unsigned IPA for MuseLauncher 1.5.5 (21). Bundle ID com.misskey24.muselauncher." || true
+            gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MuseLauncher 1.5.5 (22)" --notes "Unsigned IPA for MuseLauncher 1.5.5 (22). Bundle ID com.misskey24.muselauncher." || true
             gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber || gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber
           done
