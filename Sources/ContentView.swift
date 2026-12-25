@@ -1391,8 +1391,7 @@ struct ContentView: View {
         // Body must stay side-effect free: web views are created from
         // onAppear/onChange (ensureActivatedWebViews), never here.
         // Creating a WKWebView + KVO observers during a SwiftUI update
-        // pass risks state mutation mid-update and re-entrant layout.
-        ZStack {
+        return ZStack { // pass risks state mutation mid-update and re-entrant layout.
             // Only accounts with a live page (plus the selected
             // one, which shows progress while creating) get a
             // view slot: the activated set itself is kept for
