@@ -869,62 +869,63 @@ final class SharedSpaceStore: ObservableObject {
     // and a rename/delete rollback could clobber a manifest a
     // concurrent import already landed. Every mutating
     // operation -- and feed/export snapshot+build -- therefore
-    // runs under one FIFO async lock. Nested calls from the
-    // same task (commitSpaceImport -> createSpace/deleteSpace,
-    // pasted text -> importData) re-enter via the task-local
-    // token instead of deadlocking.
+    // runs under one FIFO async lock. Nested paths call the *Impl functions directly instead
+    // of re-entering (no @TaskLocal: see CredentialService
+    // 1.5.5(22) swift_task_dealloc crash).
     private var mutationLockOwner: UUID?
     private var mutationLockWaiters: [(UUID, CheckedContinuation<Bool, Never>)] = []
     private var pendingEnabledChange: Bool?
     private var indexRepairPending = false
-    @TaskLocal private static var mutationLockToken: UUID?
 
-    private func withMutationLock<T>(
-        cancelled: T,
-        _ operation: @escaping () async -> T
-    ) async -> T {
-        if let token = Self.mutationLockToken,
-           token == mutationLockOwner {
-            return await operation()
-        }
+    // Deliberately concrete (no generic/rethrows/@TaskLocal,
+    // no optimize-none band-aid): same shape as
+    // CredentialService's operation lock. 1.5.5(22) crash log
+    // FD74313F shows swift_task_dealloc ->
+    // swift_Concurrency_fatalError in a generic lock
+    // specialization on iOS 17.1.2 when built with Xcode 26.4
+    // (task-allocator LIFO violation); a generic mutation
+    // lock is the same hazard class. Callers acquire a UUID
+    // token, run their Impl, and release explicitly exactly
+    // once; each waiter is removed on the main actor before
+    // being resumed exactly once.
+    private func acquireMutationLock() async -> UUID? {
+        // Idle fast path must honour cancellation too: a task
+        // cancelled before it even queued must not take the
+        // lock and run a heavy operation (up to 512MB).
+        if Task.isCancelled { return nil }
         let token = UUID()
         if mutationLockOwner == nil {
             mutationLockOwner = token
-        } else {
-            // Wait in FIFO order, but leave the queue if this task
-            // is cancelled while waiting: a cancelled import/export
-            // (page gone, task torn down) must not later wake up
-            // and run a heavy operation (up to 512MB) just because
-            // its turn came. `cancelled` is returned instead.
-            let acquired: Bool = await withTaskCancellationHandler {
-                await withCheckedContinuation {
-                    (continuation: CheckedContinuation<Bool, Never>) in
-                    if Task.isCancelled {
-                        continuation.resume(returning: false)
-                    } else {
-                        mutationLockWaiters.append((token, continuation))
-                    }
-                }
-            } onCancel: {
-                Task { @MainActor [weak self] in
-                    self?.cancelMutationLockWaiter(token)
+            return token
+        }
+        // Wait in FIFO order, but leave the queue if this task
+        // is cancelled while waiting: a cancelled import/export
+        // (page gone, task torn down) must not later wake up
+        // and run a heavy operation just because its turn came.
+        let acquired: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else {
+                    mutationLockWaiters.append((token, continuation))
                 }
             }
-            guard acquired else { return cancelled }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelMutationLockWaiter(token)
+            }
         }
+        guard acquired else { return nil }
         // Acquired the lock but cancelled in the meantime (the
-        // cancel landed just as the previous owner released it):
-        // hand the lock straight to the next waiter without
-        // running the operation.
+        // cancel landed just as the previous owner released
+        // it): hand the lock straight to the next waiter
+        // without running the operation.
         if Task.isCancelled {
             releaseMutationLock(token)
-            return cancelled
+            return nil
         }
-        let result = await Self.$mutationLockToken.withValue(token) {
-            await operation()
-        }
-        releaseMutationLock(token)
-        return result
+        return token
     }
 
     /// Removes a waiter whose task was cancelled while queued and
@@ -1076,8 +1077,7 @@ final class SharedSpaceStore: ObservableObject {
         // snapshot taken now would capture its optimistic state
         // and could resurrect it after rollback. Defer to lock
         // release, where the snapshot is taken in FIFO order.
-        if mutationLockOwner != nil,
-           Self.mutationLockToken != mutationLockOwner {
+        if mutationLockOwner != nil {
             pendingEnabledChange = enabled
             return
         }
@@ -1172,12 +1172,15 @@ final class SharedSpaceStore: ObservableObject {
         colorHex: String,
         boundAccounts: [SharedSpace.BoundAccount]
     ) async -> CreateSpaceOutcome {
-        await withMutationLock(cancelled: CreateSpaceOutcome.cancelled) {
-            await self.createSpaceImpl(
-                name: name, colorHex: colorHex,
-                boundAccounts: boundAccounts
-            )
+        guard let token = await acquireMutationLock() else {
+            return .cancelled
         }
+        let result = await createSpaceImpl(
+            name: name, colorHex: colorHex,
+            boundAccounts: boundAccounts
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func createSpaceImpl(
@@ -1264,7 +1267,7 @@ final class SharedSpaceStore: ObservableObject {
         // success: the deletion's index job was submitted after
         // ours and wins on disk, and memory no longer has it.
         let manifestLanded = await persistManifest(spaceID: space.id)
-        let indexLanded = manifestLanded ? await persistIndex() : false
+        let indexLanded = manifestLanded && await persistIndex()
         guard indexLanded, self.space(id: space.id) != nil else {
             spaces.removeAll { $0.id == space.id }
             entriesBySpace.removeValue(forKey: space.id)
@@ -1294,9 +1297,12 @@ final class SharedSpaceStore: ObservableObject {
     func renameSpaceOutcome(
         id: UUID, name: String
     ) async -> MutationOutcome {
-        await withMutationLock(cancelled: MutationOutcome.cancelled) {
-            await self.renameSpaceImpl(id: id, name: name)
+        guard let token = await acquireMutationLock() else {
+            return .cancelled
         }
+        let result = await renameSpaceImpl(id: id, name: name)
+        releaseMutationLock(token)
+        return result
     }
 
     private func renameSpaceImpl(
@@ -1336,9 +1342,12 @@ final class SharedSpaceStore: ObservableObject {
     }
 
     func deleteSpaceOutcome(id: UUID) async -> MutationOutcome {
-        await withMutationLock(cancelled: MutationOutcome.cancelled) {
-            await self.deleteSpaceImpl(id: id)
+        guard let token = await acquireMutationLock() else {
+            return .cancelled
         }
+        let result = await deleteSpaceImpl(id: id)
+        releaseMutationLock(token)
+        return result
     }
 
     /// `force` is the rollback path (half-built import space):
@@ -1479,14 +1488,15 @@ final class SharedSpaceStore: ObservableObject {
         urls: [URL],
         actingAccount: Account?
     ) async -> Result<Int, ImportError> {
-        await withMutationLock(
-            cancelled: Result<Int, ImportError>.failure(.cancelled)
-        ) {
-            await self.importFilesImpl(
-                spaceID: spaceID, urls: urls,
-                actingAccount: actingAccount
-            )
+        guard let token = await acquireMutationLock() else {
+            return .failure(.cancelled)
         }
+        let result = await importFilesImpl(
+            spaceID: spaceID, urls: urls,
+            actingAccount: actingAccount
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func importFilesImpl(
@@ -1665,28 +1675,29 @@ final class SharedSpaceStore: ObservableObject {
         sourceAccount: Account?,
         sourceAccountNameOverride: String? = nil
     ) async -> Result<SharedFileEntry, ImportError> {
-        await withMutationLock(
-            cancelled: Result<SharedFileEntry, ImportError>
-                .failure(.cancelled)
-        ) {
-            // Binding gate at the store boundary, not only in
-            // the UI: a non-bound (or absent) acting account
-            // imports nothing.
-            guard let sourceAccount,
-                  self.canUse(
-                      spaceID: spaceID, accountID: sourceAccount.id
-                  ) else {
-                return .failure(.notBound)
-            }
-            return await self.importOneFile(
-                spaceID: spaceID,
-                sourceURL: sourceURL,
-                displayName: displayName,
-                sourceAccount: sourceAccount,
-                sourceAccountNameOverride: sourceAccountNameOverride,
-                persistManifestAfter: true
-            )
+        guard let token = await acquireMutationLock() else {
+            return .failure(.cancelled)
         }
+        // Binding gate at the store boundary, not only in
+        // the UI: a non-bound (or absent) acting account
+        // imports nothing.
+        guard let sourceAccount,
+              canUse(
+                  spaceID: spaceID, accountID: sourceAccount.id
+              ) else {
+            releaseMutationLock(token)
+            return .failure(.notBound)
+        }
+        let result = await importOneFile(
+            spaceID: spaceID,
+            sourceURL: sourceURL,
+            displayName: displayName,
+            sourceAccount: sourceAccount,
+            sourceAccountNameOverride: sourceAccountNameOverride,
+            persistManifestAfter: true
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     /// Batch variant: with `persistManifestAfter: false` the entry
@@ -1764,16 +1775,16 @@ final class SharedSpaceStore: ObservableObject {
         displayName: String,
         actingAccount: Account?
     ) async -> Result<SharedFileEntry, ImportError> {
-        await withMutationLock(
-            cancelled: Result<SharedFileEntry, ImportError>
-                .failure(.cancelled)
-        ) {
-            await self.importDataImpl(
-                spaceID: spaceID, data: data,
-                displayName: displayName,
-                actingAccount: actingAccount
-            )
+        guard let token = await acquireMutationLock() else {
+            return .failure(.cancelled)
         }
+        let result = await importDataImpl(
+            spaceID: spaceID, data: data,
+            displayName: displayName,
+            actingAccount: actingAccount
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func importDataImpl(
@@ -2084,15 +2095,15 @@ final class SharedSpaceStore: ObservableObject {
         text: String,
         actingAccount: Account?
     ) async -> Result<SharedFileEntry, ImportError> {
-        await withMutationLock(
-            cancelled: Result<SharedFileEntry, ImportError>
-                .failure(.cancelled)
-        ) {
-            await self.importPastedTextImpl(
-                spaceID: spaceID, text: text,
-                actingAccount: actingAccount
-            )
+        guard let token = await acquireMutationLock() else {
+            return .failure(.cancelled)
         }
+        let result = await importPastedTextImpl(
+            spaceID: spaceID, text: text,
+            actingAccount: actingAccount
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func importPastedTextImpl(
@@ -2118,7 +2129,7 @@ final class SharedSpaceStore: ObservableObject {
         }.value
         if Task.isCancelled { return .failure(.cancelled) }
         guard let data else { return .failure(.unreadable) }
-        return await importPastedData(
+        return await importPastedDataImpl(
             spaceID: spaceID,
             data: data,
             actingAccount: actingAccount
@@ -2135,15 +2146,15 @@ final class SharedSpaceStore: ObservableObject {
         data: Data,
         actingAccount: Account?
     ) async -> Result<SharedFileEntry, ImportError> {
-        await withMutationLock(
-            cancelled: Result<SharedFileEntry, ImportError>
-                .failure(.cancelled)
-        ) {
-            await self.importPastedDataImpl(
-                spaceID: spaceID, data: data,
-                actingAccount: actingAccount
-            )
+        guard let token = await acquireMutationLock() else {
+            return .failure(.cancelled)
         }
+        let result = await importPastedDataImpl(
+            spaceID: spaceID, data: data,
+            actingAccount: actingAccount
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func importPastedDataImpl(
@@ -2180,7 +2191,7 @@ final class SharedSpaceStore: ObservableObject {
         let isJSON = sniff.isJSON
         let stamp = Self.fileNameTimestamp()
         let name = isJSON ? "pasted-\(stamp).json" : "pasted-\(stamp).txt"
-        return await importData(
+        return await importDataImpl(
             spaceID: spaceID,
             data: data,
             displayName: name,
@@ -2250,11 +2261,14 @@ final class SharedSpaceStore: ObservableObject {
     func renameEntryOutcome(
         spaceID: UUID, entryID: UUID, name: String
     ) async -> MutationOutcome {
-        await withMutationLock(cancelled: MutationOutcome.cancelled) {
-            await self.renameEntryImpl(
-                spaceID: spaceID, entryID: entryID, name: name
-            )
+        guard let token = await acquireMutationLock() else {
+            return .cancelled
         }
+        let result = await renameEntryImpl(
+            spaceID: spaceID, entryID: entryID, name: name
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func renameEntryImpl(
@@ -2315,11 +2329,14 @@ final class SharedSpaceStore: ObservableObject {
     func deleteEntryOutcome(
         spaceID: UUID, entryID: UUID
     ) async -> MutationOutcome {
-        await withMutationLock(cancelled: MutationOutcome.cancelled) {
-            await self.deleteEntryImpl(
-                spaceID: spaceID, entryID: entryID
-            )
+        guard let token = await acquireMutationLock() else {
+            return .cancelled
         }
+        let result = await deleteEntryImpl(
+            spaceID: spaceID, entryID: entryID
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func deleteEntryImpl(
@@ -2413,12 +2430,15 @@ final class SharedSpaceStore: ObservableObject {
         entryIDs: [UUID],
         handoffPrompt: String
     ) async -> FeedPayloadOutcome {
-        await withMutationLock(cancelled: FeedPayloadOutcome.cancelled) {
-            await self.prepareFeedPayloadImpl(
-                spaceID: spaceID, entryIDs: entryIDs,
-                handoffPrompt: handoffPrompt
-            )
+        guard let token = await acquireMutationLock() else {
+            return .cancelled
         }
+        let result = await prepareFeedPayloadImpl(
+            spaceID: spaceID, entryIDs: entryIDs,
+            handoffPrompt: handoffPrompt
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func prepareFeedPayloadImpl(
@@ -2964,15 +2984,16 @@ final class SharedSpaceStore: ObservableObject {
         actingAccountID: UUID?,
         liveAccountIDs: @escaping @MainActor () -> Set<UUID>
     ) async -> Result<URL, ExportError> {
-        await withMutationLock(
-            cancelled: Result<URL, ExportError>.failure(.cancelled)
-        ) {
-            await self.exportSpaceZipImpl(
-                spaceID: spaceID,
-                actingAccountID: actingAccountID,
-                liveAccountIDs: liveAccountIDs
-            )
+        guard let token = await acquireMutationLock() else {
+            return .failure(.cancelled)
         }
+        let result = await exportSpaceZipImpl(
+            spaceID: spaceID,
+            actingAccountID: actingAccountID,
+            liveAccountIDs: liveAccountIDs
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func exportSpaceZipImpl(
@@ -3243,15 +3264,16 @@ final class SharedSpaceStore: ObservableObject {
         actingAccountID: UUID?,
         liveAccountIDs: @escaping @MainActor () -> Set<UUID>
     ) async -> Result<Int, RepairError> {
-        await withMutationLock(
-            cancelled: Result<Int, RepairError>.failure(.cancelled)
-        ) {
-            await self.repairDegradedSpaceImpl(
-                spaceID: spaceID,
-                actingAccountID: actingAccountID,
-                liveAccountIDs: liveAccountIDs
-            )
+        guard let token = await acquireMutationLock() else {
+            return .failure(.cancelled)
         }
+        let result = await repairDegradedSpaceImpl(
+            spaceID: spaceID,
+            actingAccountID: actingAccountID,
+            liveAccountIDs: liveAccountIDs
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func repairDegradedSpaceImpl(
@@ -3340,15 +3362,16 @@ final class SharedSpaceStore: ObservableObject {
         actingAccountID: UUID?,
         liveAccountIDs: @escaping @MainActor () -> Set<UUID>
     ) async -> Result<URL, ExportError> {
-        await withMutationLock(
-            cancelled: Result<URL, ExportError>.failure(.cancelled)
-        ) {
-            await self.exportDegradedSalvageImpl(
-                spaceID: spaceID,
-                actingAccountID: actingAccountID,
-                liveAccountIDs: liveAccountIDs
-            )
+        guard let token = await acquireMutationLock() else {
+            return .failure(.cancelled)
         }
+        let result = await exportDegradedSalvageImpl(
+            spaceID: spaceID,
+            actingAccountID: actingAccountID,
+            liveAccountIDs: liveAccountIDs
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func exportDegradedSalvageImpl(
@@ -4369,16 +4392,16 @@ final class SharedSpaceStore: ObservableObject {
         boundAccounts: [SharedSpace.BoundAccount],
         liveAccountIDs: @escaping @MainActor () -> Set<UUID>
     ) async -> Result<SharedSpace, SpaceImportError> {
-        await withMutationLock(
-            cancelled: Result<SharedSpace, SpaceImportError>
-                .failure(.cancelled)
-        ) {
-            await self.commitSpaceImportImpl(
-                pending, name: name,
-                boundAccounts: boundAccounts,
-                liveAccountIDs: liveAccountIDs
-            )
+        guard let token = await acquireMutationLock() else {
+            return .failure(.cancelled)
         }
+        let result = await commitSpaceImportImpl(
+            pending, name: name,
+            boundAccounts: boundAccounts,
+            liveAccountIDs: liveAccountIDs
+        )
+        releaseMutationLock(token)
+        return result
     }
 
     private func commitSpaceImportImpl(
@@ -4429,7 +4452,7 @@ final class SharedSpaceStore: ObservableObject {
             return .failure(.insufficientDisk)
         }
         let space: SharedSpace
-        switch await createSpaceOutcome(
+        switch await createSpaceImpl(
             name: name,
             colorHex: pending.colorHex,
             boundAccounts: boundAccounts

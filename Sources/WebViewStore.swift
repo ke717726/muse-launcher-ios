@@ -1718,10 +1718,15 @@ final class WebViewStore: ObservableObject {
                 DispatchQueue.main.asyncAfter(
                     deadline: .now() + timeout, execute: work
                 )
-                Task { @MainActor in
-                    let value = try? await webView.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .page)
+                webView.callAsyncJavaScript(
+                    script, arguments: [:], in: nil,
+                    contentWorld: .page
+                ) { result in
                     work.cancel()
-                    box.resume(value)
+                    switch result {
+                    case .success(let value): box.resume(value)
+                    case .failure: box.resume(nil)
+                    }
                 }
             }
         } onCancel: {

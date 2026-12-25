@@ -11,7 +11,7 @@ workflows:
       # 26.10 would silently parse as 26.1.
       xcode: "26.4"
     scripts:
-      - name: Build unsigned IPA 1.5.5 (22)
+      - name: Build unsigned IPA 1.5.5 (23)
         script: |
           set -euo pipefail
           # Same tree-state guard as build.yml: a tree still containing the

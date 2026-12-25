@@ -68,37 +68,82 @@ enum CredentialService {
     // resurrecting credentials for a deleted account.
     @MainActor private static var operationOwner: UUID?
     @MainActor private static var operationWaiters:
-        [(UUID, CheckedContinuation<Void, Never>)] = []
+        [(UUID, CheckedContinuation<Bool, Never>)] = []
     @MainActor private static var pendingGenerations: [UUID: Int] = [:]
-    @TaskLocal private static var operationToken: UUID?
 
+    // Deliberately concrete (no generic/rethrows/@TaskLocal):
+    // 1.5.5(22) crash log FD74313F shows swift_task_dealloc ->
+    // swift_Concurrency_fatalError in the generic
+    // withOperationLock specialization on iOS 17.1.2 when built
+    // with Xcode 26.4 (task-allocator LIFO violation). Keep this
+    // lock in plain Bool/UUID form, release explicitly exactly
+    // once, and resume each waiter exactly once by removing it
+    // on the main actor before resuming. No nested caller needs
+    // re-entry: export/restore/apply impls never call the lock.
     @MainActor
-    private static func withOperationLock<T>(
-        _ operation: @escaping () async throws -> T
-    ) async rethrows -> T {
-        if let token = operationToken, token == operationOwner {
-            return try await operation()
-        }
+    private static func acquireOperationLock() async -> UUID? {
+        // Idle fast path must honour cancellation too: a task
+        // cancelled before it even queued must not take the
+        // lock and run export/restore/replay anyway.
+        if Task.isCancelled { return nil }
         let token = UUID()
         if operationOwner == nil {
             operationOwner = token
+            return token
+        }
+        let acquired: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else {
+                    operationWaiters.append((token, continuation))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                cancelOperationWaiter(token)
+            }
+        }
+        guard acquired else { return nil }
+        if Task.isCancelled {
+            releaseOperationLock(token)
+            return nil
+        }
+        return token
+    }
+
+    @MainActor
+    private static func cancelOperationWaiter(_ token: UUID) {
+        guard let index = operationWaiters.firstIndex(
+            where: { $0.0 == token }
+        ) else { return }
+        let (_, continuation) = operationWaiters.remove(at: index)
+        continuation.resume(returning: false)
+    }
+
+    @MainActor
+    private static func releaseOperationLock(_ token: UUID) {
+        guard operationOwner == token else { return }
+        if operationWaiters.isEmpty {
+            operationOwner = nil
         } else {
-            await withCheckedContinuation { continuation in
-                operationWaiters.append((token, continuation))
-            }
+            let (next, continuation) = operationWaiters.removeFirst()
+            operationOwner = next
+            continuation.resume(returning: true)
         }
-        defer {
-            if operationWaiters.isEmpty {
-                operationOwner = nil
-            } else {
-                let (next, continuation) = operationWaiters.removeFirst()
-                operationOwner = next
-                continuation.resume()
-            }
+    }
+
+    @MainActor
+    private static func withBoolOperationLock(
+        _ operation: @escaping () async -> Bool
+    ) async -> Bool {
+        guard let token = await acquireOperationLock() else {
+            return false
         }
-        return try await $operationToken.withValue(token) {
-            try await operation()
-        }
+        let result = await operation()
+        releaseOperationLock(token)
+        return result
     }
 
     @MainActor
@@ -110,10 +155,18 @@ enum CredentialService {
 
     @MainActor
     static func export(accounts: [Account], store: AccountStore, password: String) async throws -> ExportResult {
-        try await withOperationLock {
-            try await exportImpl(
+        guard let token = await acquireOperationLock() else {
+            throw CancellationError()
+        }
+        do {
+            let result = try await exportImpl(
                 accounts: accounts, store: store, password: password
             )
+            releaseOperationLock(token)
+            return result
+        } catch {
+            releaseOperationLock(token)
+            throw error
         }
     }
 
@@ -584,7 +637,7 @@ enum CredentialService {
         _ archiveCookies: [CredentialArchive.ArchiveCookie],
         for accountID: UUID
     ) async -> Bool {
-        await withOperationLock {
+        await withBoolOperationLock {
             await restoreCookiesImpl(archiveCookies, for: accountID)
         }
     }
@@ -777,7 +830,7 @@ enum CredentialService {
     /// @MainActor for the same WebKit threading reason as restoreCookies.
     @MainActor
     static func applyPendingCookies(for accountID: UUID) async -> Bool {
-        await withOperationLock {
+        await withBoolOperationLock {
             await applyPendingCookiesImpl(for: accountID)
         }
     }
