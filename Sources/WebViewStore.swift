@@ -4475,7 +4475,7 @@ final class WebViewStore: ObservableObject {
                 || URLPolicy.isMetaIdentityHost(host) {
                 let raw = try? await webView.callAsyncJavaScript(
                     InjectedScripts.identityDiagnosticScript,
-                    arguments: [:], in: nil, contentWorld: .page, completionHandler: { result in
+                    arguments: [:], in: nil, contentWorld: .page
                 )
                 if webViews[accountID] === webView,
                    let json = raw as? String,
