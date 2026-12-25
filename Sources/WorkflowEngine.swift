@@ -3576,7 +3576,7 @@ extension WorkflowStore {
 
     private func setAttention(runID: UUID, attention: WorkflowAttention) {
         mutateRun(runID) { run in
-            run.attention = settledAttention
+            run.attention = attention
             run.status = .needsAttention
             run.currentStepText = attention.message
             if let nodeID = attention.nodeID {
