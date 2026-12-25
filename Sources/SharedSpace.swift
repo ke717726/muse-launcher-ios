@@ -1255,7 +1255,7 @@ final class SharedSpaceStore: ObservableObject {
         // success: the deletion's index job was submitted after
         // ours and wins on disk, and memory no longer has it.
         let manifestLanded = await persistManifest(spaceID: space.id)
-        let indexLanded = manifestLanded && await persistIndex()
+        let indexLanded = manifestLanded ? await persistIndex() : false
         guard indexLanded, self.space(id: space.id) != nil else {
             spaces.removeAll { $0.id == space.id }
             entriesBySpace.removeValue(forKey: space.id)
