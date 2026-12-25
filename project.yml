@@ -31,9 +31,9 @@ targets:
         buildPhase: resources
       - path: PrivacyInfo.xcprivacy
         buildPhase: resources
-      - path: en.lproj/InfoPlist.strings
+      - path: en.lproj
         buildPhase: resources
-      - path: zh-Hans.lproj/InfoPlist.strings
+      - path: zh-Hans.lproj
         buildPhase: resources
     settings:
       base:
