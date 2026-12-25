@@ -708,29 +708,52 @@ enum InjectedScripts {
       }
 
       function schedule(delay) {
+        // A hidden account can continue receiving DOM mutations
+        // (streaming/network updates) even though its WKWebView is
+        // not visible. Do not keep a trailing timer alive for work
+        // that scan() would immediately discard.
+        if (document.hidden) {
+          if (debounce) clearTimeout(debounce);
+          debounce = null;
+          return;
+        }
         if (debounce) clearTimeout(debounce);
-        debounce = setTimeout(scan, delay || 900);
+        debounce = setTimeout(function () {
+          debounce = null;
+          scan();
+        }, delay || 900);
       }
 
       // A load finishing after a scan (slow avatar CDN) gets
-      // the loaded-but-invisible check immediately.
+      // the loaded-but-invisible check immediately, but never
+      // performs layout reads for a hidden/background account.
       document.addEventListener("load", function (event) {
-        if (event.target && event.target.tagName === "IMG") {
+        if (!document.hidden && event.target
+            && event.target.tagName === "IMG") {
           repair(event.target);
         }
       }, true);
       document.addEventListener("error", function (event) {
-        if (event.target && event.target.tagName === "IMG") {
+        if (!document.hidden && event.target
+            && event.target.tagName === "IMG") {
           repair(event.target);
         }
       }, true);
       try {
         var observer = new MutationObserver(function () {
-          schedule(2500);
+          if (!document.hidden) schedule(2500);
         });
         observer.observe(document.documentElement, {
           childList: true, subtree: true
         });
+        document.addEventListener("visibilitychange", function () {
+          if (document.hidden) {
+            if (debounce) clearTimeout(debounce);
+            debounce = null;
+          } else {
+            schedule(300);
+          }
+        }, true);
       } catch (e) {}
       scan();
       setTimeout(scan, 2600);

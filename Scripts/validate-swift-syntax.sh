@@ -1,5 +1,5 @@
 #!/bin/sh
-# Static validation for MuseLauncher 1.5.5 (24). No iOS SDK required for
+# Static validation for MuseLauncher 1.5.5 (26). No iOS SDK required for
 # the structured checks; the default mode additionally parses every Swift
 # source with swiftc when available.
 #
@@ -55,7 +55,7 @@ from pathlib import Path
 
 MODE, DEFAULT_ROOT = sys.argv[1], Path(sys.argv[2])
 ARGS = sys.argv[3:]
-VERSION, BUILD, BUNDLE = "1.5.5", "24", "com.misskey24.muselauncher"
+VERSION, BUILD, BUNDLE = "1.5.5", "26", "com.misskey24.muselauncher"
 USAGE_KEYS = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
               "NSPhotoLibraryUsageDescription",
               "NSPhotoLibraryAddUsageDescription",

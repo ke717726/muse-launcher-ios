@@ -547,7 +547,6 @@ final class WebViewStore: ObservableObject {
     var onPageFinished: ((UUID) -> Void)?
 
     static let homeURL = URLPolicy.homeURL
-    static let safariUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
 
     func webView(for account: Account) -> WKWebView {
         touch(account.id)
@@ -945,7 +944,9 @@ final class WebViewStore: ObservableObject {
         installUserScripts(on: configuration.userContentController)
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.customUserAgent = Self.safariUserAgent
+        // Keep WKWebView on the OS-provided user agent. A hard-coded
+        // iOS 18.3 Safari UA misidentifies iOS 17.1.2 and can make sites
+        // select browser features that the installed WebKit does not have.
         webView.allowsBackForwardNavigationGestures = true
         // Dragging the page dismisses the keyboard (standard
         // chat behaviour); .onDrag, not .interactive, so the
@@ -1840,10 +1841,10 @@ final class WebViewStore: ObservableObject {
         DispatchQueue.main.asyncAfter(
             deadline: .now() + timeout, execute: work
         )
-        Task { do { let value = try await webView.callAsyncJavaScript(
+        webView.callAsyncJavaScript(
             script, arguments: [:], in: nil,
             contentWorld: .page
-        ); work.cancel(); box.resume(value) } catch { work.cancel(); box.resume(nil) } }; if false { let result: Result<Any, Error> = .failure(NSError(domain: "x", code: 0))
+        ) { result in
             work.cancel()
             switch result {
             case .success(let value): box.resume(value)
@@ -3532,7 +3533,7 @@ final class WebViewStore: ObservableObject {
             frame: CGRect(x: 0, y: 0, width: 390, height: 600),
             configuration: configuration
         )
-        hidden.customUserAgent = Self.safariUserAgent
+        // Hidden WebViews share the system WebKit UA with the visible page.
         hidden.isHidden = true
         // Restrict every navigation (redirects, window.open,
         // entry clicks) to Meta identity hosts over https;
@@ -4422,7 +4423,8 @@ final class WebViewStore: ObservableObject {
             url: url, cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: 10
         )
-        request.setValue(safariUserAgent, forHTTPHeaderField: "User-Agent")
+        // Let URLSession provide its normal request headers; do not
+        // impersonate a newer iOS Safari/WebKit on iOS 17 devices.
         request.setValue(
             "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8",
             forHTTPHeaderField: "Accept"

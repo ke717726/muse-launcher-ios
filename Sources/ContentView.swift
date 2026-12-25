@@ -1381,13 +1381,13 @@ struct ContentView: View {
         .padding(.vertical, 6)
     }
 
-    @ViewBuilder private var webViewArea: some View {
+    private var webViewArea: some View {
         // Visible (fallback-resolved) selection, not the raw
         // stored ID: stale/empty stored ID hid the page while
         // the chrome showed the fallback account (fixed8).
         let visibleSelectedID = selectedAccount?.id
         // Read so creation/removal always remounts slots.
-        let _ = webViewStore.webViewRevision
+        _ = webViewStore.webViewRevision
         // Body must stay side-effect free: web views are created from
         // onAppear/onChange (ensureActivatedWebViews), never here.
         // Creating a WKWebView + KVO observers during a SwiftUI update
