@@ -1,4 +1,4 @@
-name: Unpack MuseLauncher 1.5.5 (24) source
+name: Unpack MuseLauncher 1.5.5 (26) source
 "on":
   workflow_dispatch:
   push:
@@ -18,7 +18,7 @@ jobs:
         run: |
           set -e
           ZIP=MuseLauncher-1.5.5-source.zip
-          if ! unzip -t "$ZIP" >/dev/null 2>&1; then ZIP=MuseLauncher-1.5.5-24-source-fixed.zip; fi
+          if ! unzip -t "$ZIP" >/dev/null 2>&1; then ZIP=MuseLauncher-1.5.5-26-source-fixed.zip; fi
           test -f "$ZIP"
           echo "source zip: $ZIP"
           ls -l "$ZIP"
@@ -38,8 +38,8 @@ jobs:
           if [ -f /tmp/src/.github/workflows/build.yml ]; then echo "build.yml present in source zip"; grep -n "1.5" /tmp/src/.github/workflows/build.yml || true; fi
           find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github ! -name .gitignore -exec rm -rf {} +
           cp -a /tmp/src/. .
-          rm -rf hidden MuseLauncher-1.5.5-source.zip MuseLauncher-1.5.5-24-source-fixed.zip
-          if [ -f codemagic.yaml ]; then sed -i 's/CFBundleShortVersionString) = "1.5.4"/CFBundleShortVersionString) = "1.5.5"/g; s/CFBundleVersion) = "20"/CFBundleVersion) = "24"/g; s/CFBundleVersion) = "22"/CFBundleVersion) = "24"/g; s/1.5.5 (22)/1.5.5 (24)/g; s/MuseLauncher-1.5.4-unsigned/MuseLauncher-1.5.5-unsigned/g; s/1.5.4 (20)/1.5.5 (24)/g' codemagic.yaml; fi
+          rm -rf hidden MuseLauncher-1.5.5-source.zip MuseLauncher-1.5.5-26-source-fixed.zip
+          if [ -f codemagic.yaml ]; then sed -i 's/CFBundleShortVersionString) = "1.5.4"/CFBundleShortVersionString) = "1.5.5"/g; s/CFBundleVersion) = "20"/CFBundleVersion) = "26"/g; s/CFBundleVersion) = "22"/CFBundleVersion) = "26"/g; s/1.5.5 (22)/1.5.5 (26)/g; s/MuseLauncher-1.5.4-unsigned/MuseLauncher-1.5.5-unsigned/g; s/1.5.4 (20)/1.5.5 (26)/g; s/CFBundleVersion) = "24"/CFBundleVersion) = "26"/g; s/1.5.5 (24)/1.5.5 (26)/g' codemagic.yaml; fi
           grep -n "1.5" codemagic.yaml || true
           echo "=== build.yml in source zip vs repo (kept repo .github, token cannot edit workflows) ==="
           git diff HEAD -- .github/workflows/build.yml || true
@@ -53,5 +53,5 @@ jobs:
           git add -A
           git status --short
           git diff --cached --stat
-          git commit -m "MuseLauncher 1.5.5 (24) source, remove hidden (Bundle ID unchanged)"
+          git commit -m "MuseLauncher 1.5.5 (26) source, remove hidden (Bundle ID unchanged)"
           git push origin HEAD:main
