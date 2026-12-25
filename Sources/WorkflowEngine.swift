@@ -960,14 +960,10 @@ final class WorkflowStore: ObservableObject {
             run.baselineAssistantText = String(
                 run.baselineAssistantText.prefix(60_000)
             )
-            if run.attention != nil {
-                settledAttention.message = String(
-                    (settledAttention.message ?? "").prefix(2_000)
-                )
-                settledAttention.rawText = String(
-                    (settledAttention.rawText ?? "").prefix(200_000)
-            )
-            run.attention = settledAttention
+            if var att = run.attention {
+                att.message = String(att.message.prefix(2_000))
+                att.rawText = String(att.rawText.prefix(200_000))
+                run.attention = att
             }
             var seenParticipants: Set<UUID> = []
             run.participantIDs = Array(
@@ -1190,7 +1186,7 @@ final class WorkflowStore: ObservableObject {
                         accountID: run.currentAccountID,
                         message: "工作流数据已从备份恢复。重试前请先确认上一条消息是否已发送，以免重复发送。 / Workflow data was recovered from backup. Check whether the last prompt was already sent before retrying, to avoid a duplicate send."
                     )
-                    run.currentStepText = settledAttention.message ?? ""
+                    run.currentStepText = run.attention?.message ?? ""
                 }
                 return run
             }
@@ -1235,7 +1231,7 @@ final class WorkflowStore: ObservableObject {
     private nonisolated static func estimatedBytes(of run: WorkflowRun) -> Int {
         var total = 1_024 + run.title.utf8.count + run.task.utf8.count
             + run.summary.utf8.count + run.baselineAssistantText.utf8.count
-            + (settledAttention.rawText.utf8.count ?? 0)
+            + (run.attention?.rawText.utf8.count ?? 0)
         for node in run.nodes {
             total += 512 + node.title.utf8.count
                 + node.instructions.utf8.count + node.acceptance.utf8.count
