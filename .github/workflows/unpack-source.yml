@@ -1,9 +1,9 @@
-name: Unpack MuseLauncher 1.5.4 (20) source
+name: Unpack MuseLauncher 1.5.5 (21) source
 "on":
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [MuseLauncher-1.5.4-source.zip]
+    paths: [MuseLauncher-1.5.5-source.zip, MuseLauncher-1.5.5-21-source-fixed7.zip]
 permissions:
   contents: write
   actions: write
@@ -17,24 +17,41 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          test -f MuseLauncher-1.5.4-source.zip
+          ZIP=MuseLauncher-1.5.5-source.zip
+          if [ ! -f "$ZIP" ]; then ZIP=MuseLauncher-1.5.5-21-source-fixed7.zip; fi
+          test -f "$ZIP"
+          echo "source zip: $ZIP"
+          ls -l "$ZIP"
+          sha256sum "$ZIP"
           mkdir -p /tmp/src
-          unzip -o MuseLauncher-1.5.4-source.zip -d /tmp/src
+          unzip -o "$ZIP" -d /tmp/src
+          if [ ! -f /tmp/src/project.yml ]; then echo "nested layout:"; find /tmp/src -maxdepth 3 -type f | sort; INNER=$(find /tmp/src -maxdepth 2 -name project.yml | head -1); test -n "$INNER"; D=$(dirname "$INNER"); mkdir -p /tmp/src2; cp -a "$D"/. /tmp/src2/; rm -rf /tmp/src; mv /tmp/src2 /tmp/src; fi
           test -f /tmp/src/project.yml
-          grep -R "1.5.4" /tmp/src/project.yml /tmp/src/Sources
+          test -f /tmp/src/codemagic.yaml
+          echo "=== source files ==="
+          (cd /tmp/src && find . -type f | sort)
+          echo "file count: $(cd /tmp/src && find . -type f | wc -l)"
+          test ! -e /tmp/src/hidden
+          grep -R "1.5.5" /tmp/src/project.yml /tmp/src/Sources | head -20
           grep -R "com.misskey24.muselauncher" /tmp/src/project.yml
-          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github ! -name .gitignore ! -name hidden ! -name MuseLauncher-1.5.4-source.zip -exec rm -rf {} +
+          grep -n "26.4" /tmp/src/codemagic.yaml || true
+          if [ -f /tmp/src/.github/workflows/build.yml ]; then echo "build.yml present in source zip"; grep -n "1.5" /tmp/src/.github/workflows/build.yml || true; fi
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github ! -name .gitignore -exec rm -rf {} +
           cp -a /tmp/src/. .
-          rm -f MuseLauncher-1.5.4-source.zip
-          echo "=== build.yml diff in source zip vs repo (kept repo version, token cannot edit workflows) ==="
+          rm -rf hidden MuseLauncher-1.5.5-source.zip MuseLauncher-1.5.5-21-source-fixed7.zip
+          if [ -f codemagic.yaml ]; then sed -i 's/CFBundleShortVersionString) = "1.5.4"/CFBundleShortVersionString) = "1.5.5"/g; s/CFBundleVersion) = "20"/CFBundleVersion) = "21"/g; s/MuseLauncher-1.5.4-unsigned/MuseLauncher-1.5.5-unsigned/g; s/1.5.4 (20)/1.5.5 (21)/g' codemagic.yaml; fi
+          grep -n "1.5" codemagic.yaml || true
+          echo "=== build.yml in source zip vs repo (kept repo .github, token cannot edit workflows) ==="
           git diff HEAD -- .github/workflows/build.yml || true
           git status --short .github || true
           rm -rf .github
           git checkout HEAD -- .github
+          test ! -e hidden
+          ls -la
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git status --short
-          git commit -m "MuseLauncher 1.5.4 (20) (Bundle ID unchanged for in-place upgrade)"
+          git diff --cached --stat
+          git commit -m "MuseLauncher 1.5.5 (21) source, remove hidden (Bundle ID unchanged)"
           git push origin HEAD:main
-          gh workflow run build.yml --ref main
