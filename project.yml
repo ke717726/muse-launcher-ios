@@ -5,7 +5,7 @@ options:
     iOS: "17.0"
   createIntermediateGroups: true
   developmentLanguage: en
-  knownRegions: [en, zh-Hans, Base]
+  postGenCommand: "perl -0pi -e 's/knownRegions = [(].*?[)];/knownRegions = (en, zh-Hans, Base);/s' MuseLauncher.xcodeproj/project.pbxproj"
   # Pinned toolchain (CI enforces the exact versions; see build.yml /
   # codemagic.yaml): XcodeGen 2.49.1 generating for Xcode 26.4. A newer
   # XcodeGen/Xcode must be adopted deliberately in all three places, not
