@@ -2,7 +2,7 @@ name: Build unsigned IPA
 "on":
   push:
     branches: [main]
-    paths-ignore: [MuseLauncher-1.5.5-source.zip, MuseLauncher-1.5.5-28-source-fixed.zip]
+    paths-ignore: [MuseLauncher-1.5.5-source.zip]
   workflow_dispatch:
 permissions:
   contents: write
