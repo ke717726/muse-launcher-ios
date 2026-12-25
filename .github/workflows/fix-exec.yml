@@ -1,0 +1,16 @@
+name: Fix exec bits
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          chmod +x Scripts/*.sh Scripts/*.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Scripts
+          git commit -m "fix: make build scripts executable"
+          git push
