@@ -273,8 +273,9 @@ enum InjectedScripts {
           // Begin may already have reached native code; the
           // error aborts that partial transfer, and the
           // retained retry starts a fresh one.
-          if (!pendingRetry
-              || Date.now() > pendingRetry.expiresAt) {
+          if ((!pendingRetry
+              || Date.now() > pendingRetry.expiresAt)
+              && href.length <= 8 * 1024 * 1024) {
             pendingRetry = {
               id: id, href: href, name: name || "",
               expiresAt: Date.now() + RETRY_TTL_MS

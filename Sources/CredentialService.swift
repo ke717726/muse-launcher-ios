@@ -88,7 +88,16 @@ enum CredentialService {
             return token
         }
         operationQueue.append(token)
+        // Bounded queue wait (C-02): a leaked/long owner must
+        // not park waiters forever. 90s exceeds the longest
+        // legitimate holder (restore 60s + replay 30s budgets
+        // are per-operation, queueing behind one is normal).
+        let queueDeadline = Date().addingTimeInterval(90)
         while true {
+            if Date() >= queueDeadline {
+                operationQueue.removeAll { $0 == token }
+                return nil
+            }
             if Task.isCancelled {
                 operationQueue.removeAll { $0 == token }
                 return nil
@@ -103,7 +112,7 @@ enum CredentialService {
                 }
                 return token
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 

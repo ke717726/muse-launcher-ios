@@ -1580,7 +1580,7 @@ enum ProxyTester {
                 cancelSent = true
                 task.cancel()
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 
@@ -1612,7 +1612,7 @@ enum ProxyTester {
                 cancelSent = true
                 task.cancel()
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 
@@ -1966,7 +1966,7 @@ enum ProxyTester {
                 proxyTask.cancel()
                 directTask.cancel()
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 
@@ -2204,7 +2204,7 @@ enum ProxyTester {
                 cancelSent = true
                 probe.finish(false)
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 

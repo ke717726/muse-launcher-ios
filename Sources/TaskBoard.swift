@@ -251,7 +251,7 @@ final class TaskBoardStore: ObservableObject {
         ) { box.set(true) }
         while box.value == nil {
             if Task.isCancelled { token.cancel() }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 
@@ -635,7 +635,7 @@ final class TaskBoardStore: ObservableObject {
             box.set($0)
         }
         while box.value == nil {
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
         return box.value ?? .unavailable
     }

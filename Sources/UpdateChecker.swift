@@ -153,7 +153,7 @@ enum UpdateChecker {
         while true {
             if let result = box.poll() { return result }
             if Task.isCancelled { return (false, nil) }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 

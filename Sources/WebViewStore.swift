@@ -80,7 +80,7 @@ final class WebViewStore: ObservableObject {
     @Published private(set) var webViewRevision = 0
     /// Accounts whose stuck pending-cookie record the user
     /// explicitly chose to ignore this launch (fixed9 escape
-    /// hatch); makeWebView skips the replay gate for them.
+    /// hatch); makeWebView skips background replay for them.
     private var pendingCookieBypassedAccountIDs: Set<UUID> = []
     /// Ordinary navigation failures per account (offline, DNS,
     /// TLS, timeout, ...). The UI shows the selected account's
@@ -127,17 +127,11 @@ final class WebViewStore: ObservableObject {
     private var recentAccountIDs: [UUID] = []
     private var resumeURLs: [UUID: URL] = [:]
     /// Latest explicit load requested while the account could not
-    /// navigate yet (pending-cookie cleanup in flight, load
-    /// blocked, or no live web view). Latest wins; mirrored into
-    /// resumeURLs so a rebuild/retry lands on it instead of home.
-    /// Consumed by the makeWebView initial-load task once the
-    /// account is allowed to navigate.
+    /// navigate yet (load blocked or no live web view). Latest
+    /// wins; mirrored into resumeURLs so a rebuild/retry lands
+    /// on it instead of home. Consumed by makeWebView's
+    /// synchronous first navigation.
     private var queuedLoadURLs: [UUID: URL] = [:]
-    /// Accounts whose current web view is still inside the
-    /// pending-cookie gate before its first navigation. load()
-    /// queues during this window instead of navigating around
-    /// the cookie timing.
-    private var initialLoadPending: Set<UUID> = []
     /// Live web-view cap, adaptive to physical memory: <=3 GiB
     /// devices keep only the foreground page (a second WebContent
     /// process is what gets the app jetsammed there), larger
@@ -379,7 +373,6 @@ final class WebViewStore: ObservableObject {
         // native avatar download; without these keys it was
         // never forgotten and the download kept running
         // direct for a deleted/rolled-back account.
-        knownStateIDs.formUnion(initialLoadPending)
         knownStateIDs.formUnion(loadGenerations.keys)
         knownStateIDs.formUnion(assistantAvatarLastProbeAt.keys)
         knownStateIDs.formUnion(assistantAvatarInFlight.keys)
@@ -547,6 +540,11 @@ final class WebViewStore: ObservableObject {
     var onPageFinished: ((UUID) -> Void)?
 
     static let homeURL = URLPolicy.homeURL
+    /// Exact 1.5.4 (known-good on iOS 17.1.2) Safari UA.
+    /// Stage3 removed it and 27 replaced it with a dynamic
+    /// applicationName token; both are unproven against
+    /// muse.ai, so restore the proven string verbatim.
+    static let safariUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
 
     func webView(for account: Account) -> WKWebView {
         touch(account.id)
@@ -719,16 +717,6 @@ final class WebViewStore: ObservableObject {
         // Fail-closed: recovery must not navigate around the
         // blocked overlay (retry there rebuilds instead).
         guard loadBlockedReasons[account.id] == nil else { return }
-        // First navigation is still gated on pending-cookie
-        // cleanup: queue the recovery target for that task
-        // instead of navigating around the cookie timing.
-        if initialLoadPending.contains(account.id) {
-            let target = queuedLoadURLs[account.id]
-                ?? resumeURLs[account.id] ?? Self.homeURL
-            queuedLoadURLs[account.id] = target
-            resumeURLs[account.id] = target
-            return
-        }
         if terminatedAccountIDs.contains(account.id) { terminatedAccountIDs.remove(account.id) }
         deferredTerminatedAccountIDs.remove(account.id)
         pageLoadFailures.removeValue(forKey: account.id)
@@ -746,10 +734,8 @@ final class WebViewStore: ObservableObject {
     /// https target (a plain webView.reload() is a no-op on the
     /// blank page a failed first load leaves behind), falling
     /// back to the resume/home URL when the failed navigation
-    /// had no replayable target. Goes through load() so a
-    /// pending-cookie gate still queues instead of navigating
-    /// around it; a load-blocked account keeps its blocked
-    /// overlay (and its banner stays hidden) instead.
+    /// had no replayable target. A load-blocked account keeps
+    /// its blocked overlay instead.
     func retryPageLoad(for account: Account) {
         guard loadBlockedReasons[account.id] == nil else { return }
         let target = pageLoadFailures[account.id]?.retryURL
@@ -760,8 +746,7 @@ final class WebViewStore: ObservableObject {
 
     /// Toolbar refresh: reload() is a no-op on a url==nil
     /// blank page, so resend the target navigation instead
-    /// (fixed8). Blocked accounts keep their overlay;
-    /// initial-load-pending queues via load().
+    /// (fixed8). Blocked accounts keep their overlay.
     func reloadPage(for account: Account) {
         guard loadBlockedReasons[account.id] == nil else { return }
         if let webView = webViews[account.id], webView.url != nil {
@@ -777,8 +762,8 @@ final class WebViewStore: ObservableObject {
     /// Fixed9 escape hatch: user confirmed ignoring a stuck
     /// pending-cookie record (e.g. left by build 22 crashing
     /// inside replay). Invalidate in-flight replay, best-
-    /// effort delete the Keychain item, skip the gate for
-    /// this launch, and rebuild so the page loads.
+    /// effort delete the Keychain item, skip background
+    /// replay for this launch, and rebuild so the page loads.
     func bypassPendingCookieCleanup(for account: Account) {
         pendingCookieBypassedAccountIDs.insert(account.id)
         _ = CredentialService.clearPendingCookies(for: account.id)
@@ -944,9 +929,7 @@ final class WebViewStore: ObservableObject {
         installUserScripts(on: configuration.userContentController)
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        // Keep WKWebView on the OS-provided user agent. A hard-coded
-        // iOS 18.3 Safari UA misidentifies iOS 17.1.2 and can make sites
-        // select browser features that the installed WebKit does not have.
+        webView.customUserAgent = Self.safariUserAgent
         webView.allowsBackForwardNavigationGestures = true
         // Dragging the page dismisses the keyboard (standard
         // chat behaviour); .onDrag, not .interactive, so the
@@ -1092,140 +1075,120 @@ final class WebViewStore: ObservableObject {
             delegate,
             name: BrowserWebViewDelegate.downloadMessageHandlerName
         )
-        // Block may already be set (unusable proxy) before the
-        // delegate exists; later changes sync via the setter.
-        // Until the initial-load task below issues the first
-        // navigation, the delegate stays fail-closed either way:
-        // termination/refresh recovery must not navigate around
-        // the pending-cookie gate. The task clears this via
-        // setLoadBlockedReason(nil) when it loads, or keeps it
-        // set with a reason when blocked.
-        delegate.loadBlocked = true
+        // Only an unusable proxy blocks navigation (fail
+        // closed). Pending-cookie replay no longer gates the
+        // first load at all (build 28): the build 22 crash
+        // stack (withOperationLock in makeWebView) and the
+        // 23-27 white screens both came from that gate, so
+        // first navigation is synchronous below and replay
+        // runs in the background. A stale cookieCleanupFailed
+        // reason left by an older build is cleared here so
+        // its overlay cannot cover the page.
+        if proxyUsable,
+           loadBlockedReasons[account.id] == .cookieCleanupFailed {
+            loadBlockedReasons.removeValue(forKey: account.id)
+        }
+        delegate.loadBlocked = !proxyUsable
         delegates[account.id] = delegate
         webViews[account.id] = webView
         webViewRevision += 1
         evictExcessWebViews(keeping: account.id)
         delegate.attach(to: webView)
 
-        // Re-inject pending imported session cookies before first
-        // navigation; if they cannot be cleared afterwards, do not
-        // navigate (replay protection from the reference design).
+        // Synchronous first navigation (build 28, restoring
+        // the proven 1.5.4 behaviour): load BEFORE returning,
+        // with no lock, no completion callback and no gate.
+        // The build 22 crash log ends in
+        // CredentialService.withOperationLock called from
+        // makeWebView, and 23-27 kept that gate in GCD form
+        // and white-screened; navigation must never wait on
+        // cookie replay again.
         let accountID = account.id
         let generation = loadGenerations[accountID] ?? 0
-        initialLoadPending.insert(accountID)
-        // GCD + completion, no Swift Task frame: this is
-        // the exact cold-launch stack of the build 22
-        // crash (makeWebView -> applyPendingCookies).
-        // The pending gate above already queues explicit
-        // loads, and the generation/identity guard drops
-        // the result if a rebuild superseded the web view.
-        DispatchQueue.main.async { [weak self, weak webView] in
-            MainActor.assumeIsolated {
-                guard let self, let webView else { return }
-                let finishInitialLoad: (Bool) -> Void = {
-                    [weak self, weak webView] cleared in
-                    guard let self, let webView,
+        let target = queuedLoadURLs.removeValue(forKey: accountID)
+            ?? initialURL
+        resumeURLs[accountID] = target
+        if proxyUsable {
+            webView.load(URLRequest(url: target))
+            armFirstLoadWatchdogs(
+                accountID: accountID, webView: webView, target: target
+            )
+            // Pending imported cookies replay in the
+            // background, after navigation has started. On
+            // success reload once (only if the user is still
+            // on the initial target) so the restored session
+            // takes effect; on failure the pending record is
+            // retained for the next launch and the page keeps
+            // showing -- never a blocked overlay, never a
+            // blank page waiting on the lock.
+            if !pendingCookieBypassedAccountIDs.contains(accountID),
+               !CredentialService.hasNoPendingCookies(for: accountID) {
+                CredentialService.applyPendingCookies(
+                    for: accountID
+                ) { [weak self, weak webView] cleared in
+                    guard cleared, let self, let webView,
                           (self.loadGenerations[accountID] ?? 0)
                               == generation,
-                          self.webViews[accountID] === webView
+                          self.webViews[accountID] === webView,
+                          self.loadBlockedReasons[accountID] == nil,
+                          webView.url == target
                     else { return }
-                    self.initialLoadPending.remove(accountID)
-                    if !cleared {
-                        if proxyUsable {
-                            self.setLoadBlockedReason(
-                                .cookieCleanupFailed, for: accountID
-                            )
-                        }
-                        self.resumeURLs[accountID] =
-                            self.queuedLoadURLs[accountID] ?? initialURL
-                        return
-                    }
-                    guard proxyUsable else {
-                        self.resumeURLs[accountID] =
-                            self.queuedLoadURLs[accountID] ?? initialURL
-                        return
-                    }
-                    self.setLoadBlockedReason(nil, for: accountID)
-                    let target = self.queuedLoadURLs
-                        .removeValue(forKey: accountID) ?? initialURL
-                    self.resumeURLs[accountID] = target
-                    webView.load(URLRequest(url: target))
-                    // Blank-page watchdog: a first navigation
-                    // that never starts (url still nil, not
-                    // loading) is retried once, then surfaced
-                    // as a failure banner instead of silent
-                    // white. GCD only, no Swift Task frame.
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 8
-                    ) { [weak self, weak webView] in
-                        MainActor.assumeIsolated {
-                            guard let self, let webView,
-                                  self.webViews[accountID] === webView,
-                                  webView.url == nil,
-                                  !webView.isLoading else { return }
-                            webView.load(URLRequest(url: target))
-                            DispatchQueue.main.asyncAfter(
-                                deadline: .now() + 8
-                            ) { [weak self, weak webView] in
-                                MainActor.assumeIsolated {
-                                    guard let self, let webView,
-                                          self.webViews[accountID]
-                                              === webView,
-                                          webView.url == nil,
-                                          !webView.isLoading
-                                    else { return }
-                                    self.pageLoadFailures[accountID] =
-                                        PageLoadFailure(
-                                            message: "timeout",
-                                            retryURL: target
-                                        )
-                                }
-                            }
-                        }
-                    }
-                }
-                // No pending record (daily cold launch) or user
-                // bypass: navigate directly without the lock,
-                // exactly like 1.5.4. Only a real pending
-                // record enters the serialized replay gate.
-                if self.pendingCookieBypassedAccountIDs
-                    .contains(accountID)
-                    || CredentialService.hasNoPendingCookies(
-                        for: accountID
-                    ) {
-                    finishInitialLoad(true)
-                } else {
-                    CredentialService.applyPendingCookies(
-                        for: accountID,
-                        completion: finishInitialLoad
-                    )
-                }
-            }
-        }
-        // Pending-gate watchdog: if cookie replay never
-        // completes, surface the blocked overlay (retry)
-        // instead of a silent blank page forever.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
-            [weak self, weak webView] in
-            MainActor.assumeIsolated {
-                guard let self, let webView,
-                      self.initialLoadPending.contains(accountID),
-                      (self.loadGenerations[accountID] ?? 0)
-                          == generation,
-                      self.webViews[accountID] === webView
-                else { return }
-                self.loadGenerations[accountID] = generation + 1
-                self.initialLoadPending.remove(accountID)
-                self.resumeURLs[accountID] =
-                    self.queuedLoadURLs[accountID] ?? initialURL
-                if proxyUsable {
-                    self.setLoadBlockedReason(
-                        .cookieCleanupFailed, for: accountID
-                    )
+                    webView.reload()
                 }
             }
         }
         return webView
+    }
+
+    /// First-load watchdogs (build 28): a navigation that
+    /// never starts is retried once at 8s, then surfaced as
+    /// a timeout banner at 16s; a navigation still loading
+    /// with almost no progress at 25s (the white page with
+    /// a spinner) also surfaces the banner instead of
+    /// spinning forever. Banner retry goes through
+    /// retryPageLoad; a finished/started navigation clears
+    /// it in the delegate callbacks.
+    private func armFirstLoadWatchdogs(
+        accountID: UUID, webView: WKWebView, target: URL
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            [weak self, weak webView] in
+            MainActor.assumeIsolated {
+                guard let self, let webView,
+                      self.webViews[accountID] === webView,
+                      webView.url == nil,
+                      !webView.isLoading else { return }
+                webView.load(URLRequest(url: target))
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                    [weak self, weak webView] in
+                    MainActor.assumeIsolated {
+                        guard let self, let webView,
+                              self.webViews[accountID] === webView,
+                              webView.url == nil,
+                              !webView.isLoading
+                        else { return }
+                        self.pageLoadFailures[accountID] =
+                            PageLoadFailure(
+                                message: "timeout", retryURL: target
+                            )
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
+            [weak self, weak webView] in
+            MainActor.assumeIsolated {
+                guard let self, let webView,
+                      self.webViews[accountID] === webView,
+                      webView.isLoading,
+                      webView.estimatedProgress < 0.05
+                else { return }
+                self.pageLoadFailures[accountID] =
+                    PageLoadFailure(
+                        message: "timeout", retryURL: target
+                    )
+            }
+        }
     }
 
     func existingWebView(for accountID: UUID) -> WKWebView? {
@@ -1306,10 +1269,9 @@ final class WebViewStore: ObservableObject {
         if autoApprovePendingRestartID == accountID {
             autoApprovePendingRestartID = nil
         }
-        // The pending initial-load task for the removed view
-        // aborts on its generation/identity guard; a queued load
+        // Background cookie replay for the removed view aborts
+        // on its generation/identity guard; a queued load
         // survives as the resume target for the next creation.
-        initialLoadPending.remove(accountID)
         loadGenerations[accountID] = (loadGenerations[accountID] ?? 0) + 1
     }
 
@@ -1330,7 +1292,6 @@ final class WebViewStore: ObservableObject {
         latestKnownProxyFingerprints.removeValue(forKey: accountID)
         resumeURLs.removeValue(forKey: accountID)
         queuedLoadURLs.removeValue(forKey: accountID)
-        initialLoadPending.remove(accountID)
         pendingCookieBypassedAccountIDs.remove(accountID)
         recentAccountIDs.removeAll { $0 == accountID }
         setLoadBlockedReason(nil, for: accountID)
@@ -1843,13 +1804,14 @@ final class WebViewStore: ObservableObject {
         )
         webView.callAsyncJavaScript(
             script, arguments: [:], in: nil,
-            in: .page, completionHandler: { result in
+            contentWorld: .page
+        ) { result in
             work.cancel()
             switch result {
             case .success(let value): box.resume(value)
             case .failure: box.resume(nil)
+            }
         }
-        })
     }
 
     /// Async shells over the callback cores for the
@@ -1891,7 +1853,7 @@ final class WebViewStore: ObservableObject {
         while true {
             if let value = box.finishedValue() { return value }
             if Task.isCancelled { return nil }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 
@@ -2731,16 +2693,11 @@ final class WebViewStore: ObservableObject {
         // rolled-back account must not resurrect queued/
         // resume state for an ID outside the account list.
         guard isKnownAccount(accountID) else { return }
-        // Cannot navigate yet — fail-closed block (unusable proxy
-        // / cookie cleanup), pending-cookie cleanup still in
-        // flight, or no live web view: queue the request instead
-        // of bypassing the gate or swallowing it. The initial-
-        // load task (or the next creation/retry rebuild, via the
-        // resume mirror) navigates to it once allowed. The load
-        // generation is deliberately not bumped here, so the
-        // pending task that will consume the queue stays valid.
+        // Cannot navigate yet -- fail-closed proxy block or
+        // no live web view: queue the request instead of
+        // swallowing it; the next creation/retry rebuild
+        // navigates to it via the resume mirror.
         guard loadBlockedReasons[accountID] == nil,
-              !initialLoadPending.contains(accountID),
               let webView = webViews[accountID] else {
             queuedLoadURLs[accountID] = url
             resumeURLs[accountID] = url
@@ -3396,8 +3353,7 @@ final class WebViewStore: ObservableObject {
               hiddenMetaReservation?.accountID == accountID else {
             return "source-removed"
         }
-        if loadBlockedReasons[accountID] != nil
-            || initialLoadPending.contains(accountID) {
+        if loadBlockedReasons[accountID] != nil {
             return "load-blocked"
         }
         if webViews[accountID] !== sourceWebView {
@@ -3441,11 +3397,9 @@ final class WebViewStore: ObservableObject {
         // account's load is blocked (unusable proxy / forceProxy
         // with no proxy / cookie cleanup) its data store has NO
         // proxy configuration, so a hidden load here would go
-        // direct and expose the real IP. Same while the first
-        // navigation is still behind the pending-cookie gate,
-        // and if the source page was already replaced.
+        // direct and expose the real IP. Same if the source
+        // page was already replaced.
         guard loadBlockedReasons[accountID] == nil,
-              !initialLoadPending.contains(accountID),
               webViews[accountID] === sourceWebView else {
             identityMetaFallbackResults[accountID] =
                 "skipped:load-blocked"
@@ -3532,7 +3486,7 @@ final class WebViewStore: ObservableObject {
             frame: CGRect(x: 0, y: 0, width: 390, height: 600),
             configuration: configuration
         )
-        // Hidden WebViews share the system WebKit UA with the visible page.
+        hidden.customUserAgent = Self.safariUserAgent
         hidden.isHidden = true
         // Restrict every navigation (redirects, window.open,
         // entry clicks) to Meta identity hosts over https;
@@ -4448,7 +4402,7 @@ final class WebViewStore: ObservableObject {
                 delegate.cancel()
                 return nil
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 

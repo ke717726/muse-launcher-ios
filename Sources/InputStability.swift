@@ -373,7 +373,7 @@ final class KeyboardActivityCenter: ObservableObject {
             // ~34 times.
             let remaining = deadline.timeIntervalSinceNow
             let delay: UInt64 = remaining > 9
-                ? 350_000_000 : 1_000_000_000
+                ? 3200_000_000 : 1_000_000_000
             try? await Task.sleep(nanoseconds: delay)
             guard let self, !Task.isCancelled else { return }
             self.recalibrateRetryTask = nil

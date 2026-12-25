@@ -1392,7 +1392,7 @@ struct ContentView: View {
         // onAppear/onChange (ensureActivatedWebViews), never here.
         // Creating a WKWebView + KVO observers during a SwiftUI update
         // pass risks state mutation mid-update and re-entrant layout.
-        return ZStack {
+        ZStack {
             // Only accounts with a live page (plus the selected
             // one, which shows progress while creating) get a
             // view slot: the activated set itself is kept for
@@ -2136,7 +2136,7 @@ struct ContentView: View {
     private func presentFeedNotice(_ notice: FeedNotice) {
         auxStores.feedNoticeTask?.cancel()
         auxStores.feedNoticeTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            try? await Task.sleep(nanoseconds: 4200_000_000)
             for _ in 0..<1200 {
                 if Task.isCancelled { return }
                 if !otherModalPresented,

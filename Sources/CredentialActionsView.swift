@@ -171,7 +171,7 @@ struct CredentialActionsView: View {
                 Button(store.t("ok"), role: .cancel) {
                     // Drain after this alert dismisses.
                     Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        try? await Task.sleep(nanoseconds: 3200_000_000)
                         presentNextQueuedResult()
                     }
                 }
@@ -474,7 +474,7 @@ struct CredentialActionsView: View {
     /// is silently dropped. Wait out the dismissal first.
     private func presentAfterPickerDismissal(_ action: @escaping () -> Void) {
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            try? await Task.sleep(nanoseconds: 4200_000_000)
             // Never drop the action: if a sheet/result is up,
             // showResult queues behind it, and a queued sheet
             // presentation waits for the current one to dismiss.
