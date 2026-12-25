@@ -1516,7 +1516,7 @@ final class AccountStore: ObservableObject {
     /// written back by the first commit, destroying the only
     /// copy. Overflow past the caps is corrupt too: the excess
     /// must not vanish silently.
-    private static func decodeWorkGroups(
+    private nonisolated static func decodeWorkGroups(
         _ raw: String?
     ) -> (values: [WorkGroup], corruptRaw: String?, isCorrupt: Bool) {
         guard let raw, !raw.isEmpty else { return ([], nil, false) }
@@ -1559,7 +1559,7 @@ final class AccountStore: ObservableObject {
             : (values, nil, false)
     }
 
-    private static func decodeMergedThreads(
+    private nonisolated static func decodeMergedThreads(
         _ raw: String?
     ) -> (values: [MergedThreadRecord], corruptRaw: String?, isCorrupt: Bool) {
         guard let raw, !raw.isEmpty else { return ([], nil, false) }
