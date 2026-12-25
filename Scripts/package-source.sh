@@ -82,10 +82,10 @@ command -v python3 >/dev/null 2>&1 || { echo "error: python3 required" >&2; exit
 # privacy category<->reason pairing/permission keys/document types/
 # bilingual strings/L10n/icon/manifest-vs-tree/script exec bits).
 sh Scripts/validate-swift-syntax.sh --structured "$ROOT"
-# Manifest hygiene: sorted, unique, exactly the 1.5.5 (23) 46-file set.
+# Manifest hygiene: sorted, unique, exactly the 1.5.5 (24) 46-file set.
 LIST="$(grep -v '^#' "$MANIFEST" | grep -v '^$')"
 COUNT="$(printf '%s\n' "$LIST" | wc -l | tr -d ' ')"
-[ "$COUNT" -eq 46 ] || { echo "error: manifest has $COUNT entries, expected exactly 46 for 1.5.5 (23)" >&2; exit 1; }
+[ "$COUNT" -eq 46 ] || { echo "error: manifest has $COUNT entries, expected exactly 46 for 1.5.5 (24)" >&2; exit 1; }
 printf '%s\n' "$LIST" | LC_ALL=C sort -c 2>/dev/null \
   || { echo "error: $MANIFEST list is not sorted" >&2; exit 1; }
 DUPES="$(printf '%s\n' "$LIST" | uniq -d)"

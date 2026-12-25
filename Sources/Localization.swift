@@ -68,6 +68,22 @@ enum L10n {
             zh: "Cookie 未就绪，已阻止加载",
             en: "Cookies are not ready; loading blocked"
         ),
+        "cookie_bypass_button": Entry(
+            zh: "忽略待恢复登录并继续",
+            en: "Ignore pending sign-in and continue"
+        ),
+        "cookie_bypass_title": Entry(
+            zh: "忽略待恢复登录？",
+            en: "Ignore pending sign-in?"
+        ),
+        "cookie_bypass_confirm": Entry(
+            zh: "删除并继续",
+            en: "Delete and continue"
+        ),
+        "cookie_bypass_message": Entry(
+            zh: "将删除这条无法恢复的待恢复登录记录并加载页面，之后可能需要重新登录。",
+            en: "The unrecoverable pending sign-in record will be deleted and the page will load. You may need to sign in again."
+        ),
         // Downloads
         "download_failed": Entry(zh: "下载失败", en: "Download failed"),
         "download_blocked": Entry(

@@ -103,7 +103,7 @@ enum CredentialService {
                 }
                 return token
             }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -113,7 +113,7 @@ enum CredentialService {
     /// cancellable); FIFO order matches the async form.
     @MainActor
     private static func acquireOperationLock(
-        completion: @escaping @MainActor (UUID) -> Void
+        completion: @escaping @MainActor (UUID?) -> Void
     ) {
         let token = UUID()
         if operationOwner == nil, operationQueue.isEmpty {
@@ -122,9 +122,14 @@ enum CredentialService {
             return
         }
         operationQueue.append(token)
+        // Bounded wait: a leaked owner must not leave the
+        // first page blank forever (build 23 blank page).
+        // 0.2s polling also keeps wakeups far below the
+        // 150/s resource limit (0.01s was 100/s alone).
+        let deadline = Date().addingTimeInterval(10)
         func poll() {
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.01
+                deadline: .now() + 0.2
             ) {
                 MainActor.assumeIsolated {
                     if operationOwner == nil,
@@ -132,6 +137,9 @@ enum CredentialService {
                         operationQueue.removeFirst()
                         operationOwner = token
                         completion(token)
+                    } else if Date() >= deadline {
+                        operationQueue.removeAll { $0 == token }
+                        completion(nil)
                     } else {
                         poll()
                     }
@@ -1024,6 +1032,18 @@ enum CredentialService {
         return KeychainHelper.delete(account: accountID.uuidString)
     }
 
+    /// True only when Keychain positively reports no pending
+    /// record: first navigation may then skip the operation
+    /// lock entirely (1.5.4 direct path). A failed read is
+    /// NOT "no pending" and must go through the gate.
+    @MainActor
+    static func hasNoPendingCookies(for accountID: UUID) -> Bool {
+        if case .notFound = KeychainHelper.loadResult(
+            account: accountID.uuidString
+        ) { return true }
+        return false
+    }
+
     /// Completion form for first navigation (cold-launch
     /// chain, P1-1): GCD + callbacks only, no Swift Task
     /// frame. Same semantics and 30s total batch deadline
@@ -1035,6 +1055,10 @@ enum CredentialService {
         completion: @escaping @MainActor (Bool) -> Void
     ) {
         acquireOperationLock { token in
+            guard let token else {
+                completion(false)
+                return
+            }
             applyPendingCookiesImpl(
                 for: accountID
             ) { result in

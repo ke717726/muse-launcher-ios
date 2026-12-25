@@ -4373,7 +4373,7 @@ final class AccountStore: ObservableObject {
             if Task.isCancelled {
                 await Task.yield()
             } else {
-                try? await Task.sleep(nanoseconds: 10_000_000)
+                try? await Task.sleep(nanoseconds: 50_000_000)
             }
         }
         let durable = durableResult ?? false

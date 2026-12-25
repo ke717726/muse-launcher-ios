@@ -74,6 +74,14 @@ final class WebViewStore: ObservableObject {
     /// the reason with retry / edit-proxy actions instead of
     /// leaving a silent blank page.
     @Published private(set) var loadBlockedReasons: [UUID: LoadBlockedReason] = [:]
+    /// Bumped on every web-view creation/removal so SwiftUI
+    /// remounts slots even when navigation state dedupes to
+    /// its default (fixed8: late-created page never mounted).
+    @Published private(set) var webViewRevision = 0
+    /// Accounts whose stuck pending-cookie record the user
+    /// explicitly chose to ignore this launch (fixed9 escape
+    /// hatch); makeWebView skips the replay gate for them.
+    private var pendingCookieBypassedAccountIDs: Set<UUID> = []
     /// Ordinary navigation failures per account (offline, DNS,
     /// TLS, timeout, ...). The UI shows the selected account's
     /// as a bottom banner with retry/dismiss; cleared when a
@@ -751,6 +759,34 @@ final class WebViewStore: ObservableObject {
         load(accountID: account.id, url: target)
     }
 
+    /// Toolbar refresh: reload() is a no-op on a url==nil
+    /// blank page, so resend the target navigation instead
+    /// (fixed8). Blocked accounts keep their overlay;
+    /// initial-load-pending queues via load().
+    func reloadPage(for account: Account) {
+        guard loadBlockedReasons[account.id] == nil else { return }
+        if let webView = webViews[account.id], webView.url != nil {
+            webView.reload()
+            return
+        }
+        load(
+            accountID: account.id,
+            url: resumeURLs[account.id] ?? Self.homeURL
+        )
+    }
+
+    /// Fixed9 escape hatch: user confirmed ignoring a stuck
+    /// pending-cookie record (e.g. left by build 22 crashing
+    /// inside replay). Invalidate in-flight replay, best-
+    /// effort delete the Keychain item, skip the gate for
+    /// this launch, and rebuild so the page loads.
+    func bypassPendingCookieCleanup(for account: Account) {
+        pendingCookieBypassedAccountIDs.insert(account.id)
+        _ = CredentialService.clearPendingCookies(for: account.id)
+        setLoadBlockedReason(nil, for: account.id)
+        _ = rebuildWebView(for: account)
+    }
+
     func dismissPageLoadFailure(accountID: UUID) {
         pageLoadFailures.removeValue(forKey: accountID)
     }
@@ -1066,6 +1102,7 @@ final class WebViewStore: ObservableObject {
         delegate.loadBlocked = true
         delegates[account.id] = delegate
         webViews[account.id] = webView
+        webViewRevision += 1
         evictExcessWebViews(keeping: account.id)
         delegate.attach(to: webView)
 
@@ -1084,9 +1121,8 @@ final class WebViewStore: ObservableObject {
         DispatchQueue.main.async { [weak self, weak webView] in
             MainActor.assumeIsolated {
                 guard let self, let webView else { return }
-                CredentialService.applyPendingCookies(
-                    for: accountID
-                ) { [weak self, weak webView] cleared in
+                let finishInitialLoad: (Bool) -> Void = {
+                    [weak self, weak webView] cleared in
                     guard let self, let webView,
                           (self.loadGenerations[accountID] ?? 0)
                               == generation,
@@ -1113,6 +1149,78 @@ final class WebViewStore: ObservableObject {
                         .removeValue(forKey: accountID) ?? initialURL
                     self.resumeURLs[accountID] = target
                     webView.load(URLRequest(url: target))
+                    // Blank-page watchdog: a first navigation
+                    // that never starts (url still nil, not
+                    // loading) is retried once, then surfaced
+                    // as a failure banner instead of silent
+                    // white. GCD only, no Swift Task frame.
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 8
+                    ) { [weak self, weak webView] in
+                        MainActor.assumeIsolated {
+                            guard let self, let webView,
+                                  self.webViews[accountID] === webView,
+                                  webView.url == nil,
+                                  !webView.isLoading else { return }
+                            webView.load(URLRequest(url: target))
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 8
+                            ) { [weak self, weak webView] in
+                                MainActor.assumeIsolated {
+                                    guard let self, let webView,
+                                          self.webViews[accountID]
+                                              === webView,
+                                          webView.url == nil,
+                                          !webView.isLoading
+                                    else { return }
+                                    self.pageLoadFailures[accountID] =
+                                        PageLoadFailure(
+                                            message: "timeout",
+                                            retryURL: target
+                                        )
+                                }
+                            }
+                        }
+                    }
+                }
+                // No pending record (daily cold launch) or user
+                // bypass: navigate directly without the lock,
+                // exactly like 1.5.4. Only a real pending
+                // record enters the serialized replay gate.
+                if self.pendingCookieBypassedAccountIDs
+                    .contains(accountID)
+                    || CredentialService.hasNoPendingCookies(
+                        for: accountID
+                    ) {
+                    finishInitialLoad(true)
+                } else {
+                    CredentialService.applyPendingCookies(
+                        for: accountID,
+                        completion: finishInitialLoad
+                    )
+                }
+            }
+        }
+        // Pending-gate watchdog: if cookie replay never
+        // completes, surface the blocked overlay (retry)
+        // instead of a silent blank page forever.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
+            [weak self, weak webView] in
+            MainActor.assumeIsolated {
+                guard let self, let webView,
+                      self.initialLoadPending.contains(accountID),
+                      (self.loadGenerations[accountID] ?? 0)
+                          == generation,
+                      self.webViews[accountID] === webView
+                else { return }
+                self.loadGenerations[accountID] = generation + 1
+                self.initialLoadPending.remove(accountID)
+                self.resumeURLs[accountID] =
+                    self.queuedLoadURLs[accountID] ?? initialURL
+                if proxyUsable {
+                    self.setLoadBlockedReason(
+                        .cookieCleanupFailed, for: accountID
+                    )
                 }
             }
         }
@@ -1157,6 +1265,7 @@ final class WebViewStore: ObservableObject {
             // not just discard its result on completion.
             cancelAvatarDownload(accountID: accountID)
         }
+        if webViews[accountID] != nil { webViewRevision += 1 }
         if let webView = webViews.removeValue(forKey: accountID) {
             webView.stopLoading()
             webView.evaluateJavaScript(InjectedScripts.autoApproveStopScript, completionHandler: nil)
@@ -1221,6 +1330,7 @@ final class WebViewStore: ObservableObject {
         resumeURLs.removeValue(forKey: accountID)
         queuedLoadURLs.removeValue(forKey: accountID)
         initialLoadPending.remove(accountID)
+        pendingCookieBypassedAccountIDs.remove(accountID)
         recentAccountIDs.removeAll { $0 == accountID }
         setLoadBlockedReason(nil, for: accountID)
         loadGenerations.removeValue(forKey: accountID)
@@ -1730,10 +1840,10 @@ final class WebViewStore: ObservableObject {
         DispatchQueue.main.asyncAfter(
             deadline: .now() + timeout, execute: work
         )
-        Task { do { let value = try await webView.callAsyncJavaScript(
+        webView.callAsyncJavaScript(
             script, arguments: [:], in: nil,
             contentWorld: .page
-        ); work.cancel(); box.resume(value) } catch { work.cancel(); box.resume(nil) } }; if false { let result: Result<Any?, Error> = .failure(NSError(domain: "unused", code: 0))
+        ) { result in
             work.cancel()
             switch result {
             case .success(let value): box.resume(value)
@@ -1781,7 +1891,7 @@ final class WebViewStore: ObservableObject {
         while true {
             if let value = box.finishedValue() { return value }
             if Task.isCancelled { return nil }
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -4337,7 +4447,7 @@ final class WebViewStore: ObservableObject {
                 delegate.cancel()
                 return nil
             }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 

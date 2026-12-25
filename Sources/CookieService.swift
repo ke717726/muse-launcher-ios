@@ -197,7 +197,7 @@ enum CookieService {
         once.startTimeout(seconds: timeout, value: [])
         while true {
             if let value = once.finishedValue() { return value }
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -216,7 +216,7 @@ enum CookieService {
         once.startTimeout(seconds: timeout)
         while true {
             if let value = once.finishedValue() { return value }
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 

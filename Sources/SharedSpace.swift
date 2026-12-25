@@ -275,7 +275,7 @@ final class SharedSpaceStore: ObservableObject {
                 cancelSent = true
                 task.cancel()
             }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -295,7 +295,7 @@ final class SharedSpaceStore: ObservableObject {
                 cancelSent = true
                 task.cancel()
             }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -314,7 +314,7 @@ final class SharedSpaceStore: ObservableObject {
                 cancelSent = true
                 task.cancel()
             }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -333,7 +333,7 @@ final class SharedSpaceStore: ObservableObject {
                 cancelSent = true
                 task.cancel()
             }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -353,7 +353,7 @@ final class SharedSpaceStore: ObservableObject {
                 cancelSent = true
                 task.cancel()
             }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -1098,7 +1098,7 @@ final class SharedSpaceStore: ObservableObject {
                 }
                 return token
             }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -1245,7 +1245,7 @@ final class SharedSpaceStore: ObservableObject {
         while true {
             if let ok = box.poll() { return ok }
             if Task.isCancelled { cancelFlag.markCancelled() }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -1326,7 +1326,7 @@ final class SharedSpaceStore: ObservableObject {
         while true {
             if let ok = box.poll() { return ok }
             if Task.isCancelled { cancelFlag.markCancelled() }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -1528,7 +1528,7 @@ final class SharedSpaceStore: ObservableObject {
         // success: the deletion's index job was submitted after
         // ours and wins on disk, and memory no longer has it.
         let manifestLanded = await persistManifest(spaceID: space.id)
-        let persistedIndex = await persistIndex(); let indexLanded = manifestLanded && persistedIndex
+        let indexLanded = manifestLanded && await persistIndex()
         guard indexLanded, self.space(id: space.id) != nil else {
             spaces.removeAll { $0.id == space.id }
             entriesBySpace.removeValue(forKey: space.id)

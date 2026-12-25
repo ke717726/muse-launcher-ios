@@ -200,6 +200,8 @@ struct ContentView: View {
     @State private var feedNotice: FeedNotice?
     /// URL awaiting the Safari proxy-bypass warning confirm.
     @State private var safariWarningURL: URL?
+    /// Account awaiting pending-cookie bypass confirm (fixed9).
+    @State private var pendingCookieBypassAccount: Account?
     /// Externally opened .musecred waiting to be imported, and
     /// whether its import sheet is up. The sheet is only
     /// presented when no other modal is, so a file opened while
@@ -831,6 +833,7 @@ struct ContentView: View {
             || showingSharedSpaces || showingWorkflows
             || feedNotice != nil || feedShareBox != nil
             || safariWarningURL != nil
+            || pendingCookieBypassAccount != nil
             || !presentedContextMenuIDs.isEmpty
             || addAccountMenuPresented
             || accountStore.recoveryNotice != nil
@@ -1089,6 +1092,31 @@ struct ContentView: View {
                 }
             } message: {
                 Text(accountStore.t("safari_proxy_warning_message"))
+            }
+            .confirmationDialog(
+                accountStore.t("cookie_bypass_title"),
+                isPresented: Binding(
+                    get: { pendingCookieBypassAccount != nil },
+                    set: { if !$0 { pendingCookieBypassAccount = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button(
+                    accountStore.t("cookie_bypass_confirm"),
+                    role: .destructive
+                ) {
+                    if let account = pendingCookieBypassAccount {
+                        webViewStore.bypassPendingCookieCleanup(
+                            for: account
+                        )
+                    }
+                    pendingCookieBypassAccount = nil
+                }
+                Button(accountStore.t("cancel"), role: .cancel) {
+                    pendingCookieBypassAccount = nil
+                }
+            } message: {
+                Text(accountStore.t("cookie_bypass_message"))
             }
     }
 
@@ -1354,6 +1382,12 @@ struct ContentView: View {
     }
 
     private var webViewArea: some View {
+        // Visible (fallback-resolved) selection, not the raw
+        // stored ID: stale/empty stored ID hid the page while
+        // the chrome showed the fallback account (fixed8).
+        let visibleSelectedID = selectedAccount?.id
+        // Read so creation/removal always remounts slots.
+        _ = webViewStore.webViewRevision
         // Body must stay side-effect free: web views are created from
         // onAppear/onChange (ensureActivatedWebViews), never here.
         // Creating a WKWebView + KVO observers during a SwiftUI update
@@ -1368,11 +1402,11 @@ struct ContentView: View {
             ForEach(accountStore.accounts.filter {
                 activatedAccountIDs.contains($0.id)
                     && (webViewStore.existingWebView(for: $0.id) != nil
-                        || $0.id == accountStore.selectedAccountID)
+                        || $0.id == visibleSelectedID)
             }) { account in
                 if let webView = webViewStore.existingWebView(for: account.id) {
                     BrowserWebView(webView: webView,
-                                   isActive: account.id == accountStore.selectedAccountID)
+                                   isActive: account.id == visibleSelectedID)
                         .equatable()
                         // Identity follows the WKWebView instance:
                         // a rebuild (blocked retry, proxy edit,
@@ -1384,10 +1418,10 @@ struct ContentView: View {
                         // instance change, covering address reuse
                         // after the old instance deallocates.
                         .id(ObjectIdentifier(webView))
-                        .opacity(account.id == accountStore.selectedAccountID ? 1 : 0)
-                        .allowsHitTesting(account.id == accountStore.selectedAccountID)
-                        .accessibilityHidden(account.id != accountStore.selectedAccountID)
-                } else if account.id == accountStore.selectedAccountID {
+                        .opacity(account.id == visibleSelectedID ? 1 : 0)
+                        .allowsHitTesting(account.id == visibleSelectedID)
+                        .accessibilityHidden(account.id != visibleSelectedID)
+                } else if account.id == visibleSelectedID {
                     ProgressView()
                 }
             }
@@ -1416,6 +1450,15 @@ struct ContentView: View {
                         }
                         .buttonStyle(.bordered)
                     }
+                    if blockedReason == .cookieCleanupFailed {
+                        Button(
+                            accountStore.t("cookie_bypass_button"),
+                            role: .destructive
+                        ) {
+                            pendingCookieBypassAccount = account
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
                 .padding(20)
                 .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
@@ -1441,6 +1484,12 @@ struct ContentView: View {
                 }
                 .padding(20)
                 .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
+            } else if let account = selectedAccount,
+               webViewStore.existingWebView(for: account.id) != nil,
+               webViewStore.navigationState(for: account.id).currentURL == nil {
+                // First navigation still gated/loading: show
+                // progress instead of a silent blank page.
+                ProgressView()
             } else if let account = selectedAccount,
                webViewStore.recoveringAccountIDs.contains(account.id) {
                 // Automatic recovery reload in flight: say so
@@ -2011,7 +2060,7 @@ struct ContentView: View {
 
     private func reload() {
         guard let selectedAccount else { return }
-        webViewStore.existingWebView(for: selectedAccount.id)?.reload()
+        webViewStore.reloadPage(for: selectedAccount)
     }
 
     private func returnToClaude() {
