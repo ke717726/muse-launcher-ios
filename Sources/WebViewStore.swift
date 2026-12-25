@@ -329,14 +329,14 @@ final class WebViewStore: ObservableObject {
             fallbackURL: resumeURLs[accountID] ?? Self.homeURL
         ) {
             deferredTerminatedAccountIDs.remove(accountID)
-            if self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.remove(accountID) }
+            if terminatedAccountIDs.contains(accountID) { terminatedAccountIDs.remove(accountID) }
             pageLoadFailures.removeValue(forKey: accountID)
         } else if !delegate.hasDeferredRecovery {
             // Store/delegate disagreement (delegate already
             // exhausted or was reset): never leave a black
             // page with no entry -- show manual recovery.
             deferredTerminatedAccountIDs.remove(accountID)
-            if !self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.insert(accountID) }
+            if !terminatedAccountIDs.contains(accountID) { terminatedAccountIDs.insert(accountID) }
         }
     }
 
@@ -722,7 +722,7 @@ final class WebViewStore: ObservableObject {
             resumeURLs[account.id] = target
             return
         }
-        if self.terminatedAccountIDs.contains(account.id) { self.terminatedAccountIDs.remove(account.id) }
+        if terminatedAccountIDs.contains(account.id) { terminatedAccountIDs.remove(account.id) }
         deferredTerminatedAccountIDs.remove(account.id)
         pageLoadFailures.removeValue(forKey: account.id)
         delegates[account.id]?.beginManualRecovery()
@@ -1066,6 +1066,14 @@ final class WebViewStore: ObservableObject {
         let generation = loadGenerations[accountID] ?? 0
         initialLoadPending.insert(accountID)
         Task { @MainActor in
+            // Let the first frame paint before cookie work +
+            // first navigation compete with it. The pending
+            // gate above already queues explicit loads, and
+            // the generation/identity guard below drops this
+            // task if a rebuild superseded the web view in
+            // the meantime, so the yield cannot navigate a
+            // stale page or skip the cookie gate.
+            await Task.yield()
             let cleared = await CredentialService.applyPendingCookies(for: accountID)
             // A newer web view superseded this one; it owns the
             // pending/blocked state now. (Explicit loads during
@@ -1159,9 +1167,9 @@ final class WebViewStore: ObservableObject {
         }
         delegates[accountID]?.detach()
         delegates.removeValue(forKey: accountID)
-        if self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.remove(accountID) }
+        if terminatedAccountIDs.contains(accountID) { terminatedAccountIDs.remove(accountID) }
         deferredTerminatedAccountIDs.remove(accountID)
-        if self.recoveringAccountIDs.contains(accountID) { self.recoveringAccountIDs.remove(accountID) }
+        if recoveringAccountIDs.contains(accountID) { recoveringAccountIDs.remove(accountID) }
         pageLoadFailures.removeValue(forKey: accountID)
         navigationStates.removeValue(forKey: accountID)
         if accountID == selectedAccountID {
@@ -1243,7 +1251,7 @@ final class WebViewStore: ObservableObject {
     // MARK: - Theme / auto-approve application
 
     private func handlePageFinished(accountID: UUID) {
-        if self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.remove(accountID) }
+        if terminatedAccountIDs.contains(accountID) { terminatedAccountIDs.remove(accountID) }
         pageLoadFailures.removeValue(forKey: accountID)
         // No theme re-injection here: the atDocumentEnd user
         // script already applied it to this document, and
@@ -1673,7 +1681,8 @@ final class WebViewStore: ObservableObject {
         }
         let box = JSResumeBox()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Any?, Never>) in
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<Any?, Never>) in
                 box.setContinuation(continuation)
                 let work = DispatchWorkItem { box.resume(nil) }
                 DispatchQueue.main.asyncAfter(
@@ -1702,17 +1711,23 @@ final class WebViewStore: ObservableObject {
         }
         let box = JSResumeBox()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Any?, Never>) in
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<Any?, Never>) in
                 box.setContinuation(continuation)
                 let work = DispatchWorkItem { box.resume(nil) }
                 DispatchQueue.main.asyncAfter(
                     deadline: .now() + timeout, execute: work
                 )
-                Task { @MainActor in
-                let value = try? await webView.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .page)
-                work.cancel()
-                box.resume(value)
-            }
+                webView.callAsyncJavaScript(
+                    script, arguments: [:], in: nil,
+                    contentWorld: .page
+                ) { result in
+                    work.cancel()
+                    switch result {
+                    case .success(let value): box.resume(value)
+                    case .failure: box.resume(nil)
+                    }
+                }
             }
         } onCancel: {
             box.resume(nil)
@@ -4891,7 +4906,8 @@ private final class AvatarDownloadDelegate: NSObject,
         _ request: URLRequest,
         in session: URLSession
     ) async -> Data? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
+        await withCheckedContinuation {
+            (continuation: CheckedContinuation<Data?, Never>) in
             lock.lock()
             if cancelled {
                 lock.unlock()

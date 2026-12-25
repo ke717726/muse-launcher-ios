@@ -54,23 +54,15 @@ extension EnvironmentValues {
 // MARK: - Surfaces
 
 /// Shape variants for glass surfaces, mapped to the matching
-/// fallback material shape on older systems.
+/// fallback material shape on older systems. Each case is
+/// rendered with its concrete shape type (see
+/// GlassSurfaceModifier): no `AnyShape` type erasure on
+/// either path, so the iOS 17 fallback never goes through
+/// the erased-shape layout/render path.
 enum GlassSurfaceShape {
     case roundedRect(cornerRadius: CGFloat)
     case capsule
     case circle
-
-    var fallbackShape: AnyShape {
-        switch self {
-        case .roundedRect(let cornerRadius):
-            let radius = LiquidGlass.clampedMetric(cornerRadius)
-            return AnyShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-        case .capsule:
-            return AnyShape(Capsule())
-        case .circle:
-            return AnyShape(Circle())
-        }
-    }
 }
 
 private struct GlassSurfaceModifier: ViewModifier {
@@ -81,29 +73,52 @@ private struct GlassSurfaceModifier: ViewModifier {
     var tint: Color?
     var interactive: Bool
 
+    @ViewBuilder
     func body(content: Content) -> some View {
+        // Concrete shape per case on both paths: the iOS 17
+        // fallback in particular must not route through
+        // AnyShape, whose erased layout path is one of the
+        // suspected launch/render crash surfaces on 17.x.
+        switch shape {
+        case .roundedRect(let cornerRadius):
+            surface(
+                content,
+                shape: RoundedRectangle(
+                    cornerRadius: LiquidGlass.clampedMetric(cornerRadius),
+                    style: .continuous
+                )
+            )
+        case .capsule:
+            surface(content, shape: Capsule())
+        case .circle:
+            surface(content, shape: Circle())
+        }
+    }
+
+    @ViewBuilder
+    private func surface<S: Shape>(
+        _ content: Content, shape: S
+    ) -> some View {
         if glassEnabled, !reduceTransparency, #available(iOS 26, *) {
-            content.glassEffect(glass, in: glassShape)
+            content.glassEffect(glass, in: shape)
         } else {
             // iOS 17 fallback: solid fill + hairline stroke, no
             // shadow. A radius-8 shadow over the constantly
             // repainting WKWebView forces offscreen rendering for
             // every capsule/banner on every frame (sheet
             // presentation, account-bar scroll); the stroke keeps
-            // the surface legible without it. The AnyShape is
-            // built once, not once per layer.
-            let fallback = shape.fallbackShape
+            // the surface legible without it.
             content
                 .background {
                     ZStack {
-                        fallback.fill(LegacySurface.fill)
+                        shape.fill(LegacySurface.fill)
                         if let tint {
-                            fallback.fill(tint.opacity(LiquidGlass.clampedOpacity(0.16)))
+                            shape.fill(tint.opacity(LiquidGlass.clampedOpacity(0.16)))
                         }
                     }
                 }
                 .overlay {
-                    fallback.stroke(
+                    shape.stroke(
                         Color.primary.opacity(LiquidGlass.clampedOpacity(0.08)),
                         lineWidth: 0.5
                     )
@@ -121,13 +136,6 @@ private struct GlassSurfaceModifier: ViewModifier {
             glass = glass.interactive()
         }
         return glass
-    }
-
-    /// The concrete shape handed to `glassEffect`. The three cases
-    /// have different static types, so erase to `AnyShape` — the
-    /// modifier accepts any `Shape`.
-    private var glassShape: AnyShape {
-        shape.fallbackShape
     }
 }
 
@@ -195,8 +203,11 @@ struct GlassContainer<Content: View>: View {
 // MARK: - Selection pill
 
 /// Selected-item pill for the account bar: tinted interactive glass
-/// that morphs between items on iOS 26, tinted material capsule
-/// with matched-geometry morphing on the fallback path.
+/// that morphs between items on iOS 26; on the fallback path a
+/// plain tinted capsule with no matched-geometry morphing (that
+/// animation path is a suspected iOS 17 crash/hitch surface in
+/// the scrolling account bar, and the bar's scroll ease already
+/// animates the selection change).
 private struct GlassSelectionPillModifier: ViewModifier {
     @Environment(\.liquidGlassEnabled) private var glassEnabled
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -225,7 +236,7 @@ private struct GlassSelectionPillModifier: ViewModifier {
                         .overlay {
                             Capsule().strokeBorder(tint.opacity(LiquidGlass.clampedOpacity(0.45)), lineWidth: 1)
                         }
-                        .matchedGeometryEffect(id: "accountSelection", in: namespace)
+                        .transition(.opacity)
                 }
             }
         }

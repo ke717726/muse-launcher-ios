@@ -230,8 +230,11 @@ final class SharedSpaceStore: ObservableObject {
     nonisolated static let maxFileSize: Int64 = 256 * 1024 * 1024
     /// In-page JS feed cap (base64 through evaluateJavaScript).
     nonisolated static let maxFeedSize: Int64 = 10 * 1024 * 1024
-    static let maxSpaces = 100
-    static let maxEntriesPerSpace = 500
+    // nonisolated: read by the nonisolated background
+    // loadSnapshot; MainActor-isolated statics there are a
+    // compile error under strict concurrency.
+    nonisolated static let maxSpaces = 100
+    nonisolated static let maxEntriesPerSpace = 500
     /// Per-space total bytes cap, matching the export/import
     /// cap so a space can always be exported whole. Imports
     /// that would cross it are refused as space-full;
@@ -289,7 +292,13 @@ final class SharedSpaceStore: ObservableObject {
         mutationLockOwner = loadToken
         let root = rootDirectory
         let pickDirectory = manualPickDirectory
-        Task.detached(priority: .userInitiated) { [weak self] in
+        // Utility priority: decoding every manifest must not
+        // compete with first paint / first web view for CPU.
+        // isLoaded stays false (loading placeholder, not a
+        // false empty list) and the mutation lock queues every
+        // mutation behind this load, so nothing can persist
+        // over the not-yet-loaded state meanwhile.
+        Task.detached(priority: .utility) { [weak self] in
             let snapshot = Self.loadSnapshot(root: root)
             await self?.applyLoadSnapshot(
                 snapshot,
@@ -1255,7 +1264,7 @@ final class SharedSpaceStore: ObservableObject {
         // success: the deletion's index job was submitted after
         // ours and wins on disk, and memory no longer has it.
         let manifestLanded = await persistManifest(spaceID: space.id)
-        let indexLanded = manifestLanded ? await persistIndex() : false
+        let indexLanded = manifestLanded && await persistIndex()
         guard indexLanded, self.space(id: space.id) != nil else {
             spaces.removeAll { $0.id == space.id }
             entriesBySpace.removeValue(forKey: space.id)

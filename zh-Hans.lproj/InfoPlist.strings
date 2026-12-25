@@ -2,4 +2,5 @@
 "NSCameraUsageDescription" = "用于在 Muse 网页中拍摄或上传图片。";
 "NSMicrophoneUsageDescription" = "用于在 Muse 网页中进行语音输入或语音通话。";
 "NSPhotoLibraryUsageDescription" = "用于选择账号头像图片，以及把图片或视频导入共享空间。";
+"NSPhotoLibraryAddUsageDescription" = "用于把图片或视频保存到相册。";
 "NSLocalNetworkUsageDescription" = "用于连接你为账号配置的局域网代理服务器。";

@@ -5,13 +5,23 @@ options:
     iOS: "17.0"
   createIntermediateGroups: true
   developmentLanguage: en
-  postGenCommand: "perl -0pi -e 's/knownRegions = [(].*?[)];/knownRegions = (en, zh-Hans, Base);/s' MuseLauncher.xcodeproj/project.pbxproj"
   # Pinned toolchain (CI enforces the exact versions; see build.yml /
   # codemagic.yaml): XcodeGen 2.49.1 generating for Xcode 26.4. A newer
   # XcodeGen/Xcode must be adopted deliberately in all three places, not
   # picked up silently when a runner image moves to Xcode 27.
   minimumXcodeGenVersion: "2.49.1"
   xcodeVersion: "26.4"
+  # No Base.lproj exists; do not let XcodeGen add Base to knownRegions.
+  useBaseInternationalization: false
+  # The .lproj directories below are directory resources (not per-file
+  # InfoPlist.strings entries, which XcodeGen could flatten/collide or
+  # drop from knownRegions). Directory resources alone do not reliably
+  # register zh-Hans in the generated project's knownRegions, so pin
+  # knownRegions to exactly the shipped localizations after generation;
+  # fail generation if the setting is not found instead of silently
+  # shipping a project whose regions drifted. The validator's --pbx
+  # mode requires exactly {en, zh-Hans} here.
+  postGenCommand: perl -0777 -i -pe 's/knownRegions = \([^)]*\);/knownRegions = (\n\t\t\t\ten,\n\t\t\t\t"zh-Hans",\n\t\t\t);/s or die "knownRegions not found\n"' MuseLauncher.xcodeproj/project.pbxproj
 
 targets:
   MuseLauncher:
@@ -19,12 +29,13 @@ targets:
     platform: iOS
     # Explicit build phases for every entry: do not rely on XcodeGen
     # guessing from the file extension. PrivacyInfo.xcprivacy and the
-    # .lproj InfoPlist.strings must land in Copy Bundle Resources (the
-    # strings as a localized variant group, i.e. en.lproj/ and
-    # zh-Hans.lproj/ inside the .app, never flattened to the bundle root
-    # where the two InfoPlist.strings would collide), and the asset
-    # catalog must be compiled as a resource. CI verifies the generated
-    # project and the packaged IPA contain all of them.
+    # .lproj directories must land in Copy Bundle Resources as whole
+    # directories (en.lproj/ and zh-Hans.lproj/ inside the .app, never
+    # per-file InfoPlist.strings entries flattened to the bundle root
+    # where the two files would collide), and the asset catalog must be
+    # compiled as a resource. knownRegions is pinned by postGenCommand
+    # above. CI verifies the generated project and the packaged IPA
+    # contain all of them.
     sources:
       - path: Sources
         buildPhase: sources
@@ -41,7 +52,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.misskey24.muselauncher
         PRODUCT_NAME: MuseLauncher
         MARKETING_VERSION: "1.5.5"
-        CURRENT_PROJECT_VERSION: "21"
+        CURRENT_PROJECT_VERSION: "22"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Static validation for MuseLauncher 1.5.5 (21). No iOS SDK required for
+# Static validation for MuseLauncher 1.5.5 (22). No iOS SDK required for
 # the structured checks; the default mode additionally parses every Swift
 # source with swiftc when available.
 #
@@ -22,9 +22,11 @@
 #       min iOS 17.0, no provisioning profile / zip traversal / symlink
 #       entries, and the MuseLauncherSourceCommit stamp when expected.
 #   validate-swift-syntax.sh --pbx PATH [repo-root]
-#       Generated-project checks: PrivacyInfo/Assets/InfoPlist.strings
-#       variant group really in Copy Bundle Resources, every Swift file
-#       in Sources phase, knownRegions, pinned build settings.
+#       Generated-project checks: PrivacyInfo/Assets and the
+#       en.lproj/zh-Hans.lproj directory resources (or the variant
+#       group XcodeGen derives from them) really in Copy Bundle
+#       Resources, every Swift file in Sources phase, knownRegions
+#       exactly {en, zh-Hans}, pinned build settings.
 #   validate-swift-syntax.sh --build-settings PATH
 #       `xcodebuild -showBuildSettings` output checks (resolved values,
 #       not just project.yml declarations).
@@ -53,9 +55,11 @@ from pathlib import Path
 
 MODE, DEFAULT_ROOT = sys.argv[1], Path(sys.argv[2])
 ARGS = sys.argv[3:]
-VERSION, BUILD, BUNDLE = "1.5.5", "21", "com.misskey24.muselauncher"
+VERSION, BUILD, BUNDLE = "1.5.5", "22", "com.misskey24.muselauncher"
 USAGE_KEYS = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
-              "NSPhotoLibraryUsageDescription", "NSLocalNetworkUsageDescription"]
+              "NSPhotoLibraryUsageDescription",
+              "NSPhotoLibraryAddUsageDescription",
+              "NSLocalNetworkUsageDescription"]
 PRIVACY = {
     "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
     "NSPrivacyAccessedAPICategoryFileTimestamp": ["C617.1"],
@@ -250,6 +254,12 @@ def check_project_yml(root):
     expect_scalar(s, ("options", "developmentLanguage"), "en", "project.yml")
     expect_scalar(s, ("options", "minimumXcodeGenVersion"), "2.49.1", "project.yml", quoted=True)
     expect_scalar(s, ("options", "xcodeVersion"), "26.4", "project.yml", quoted=True)
+    expect_scalar(s, ("options", "useBaseInternationalization"), "false", "project.yml")
+    post_gen = s.get(("options", "postGenCommand"), ("", False))[0]
+    for needle in ("knownRegions", "zh-Hans",
+                   "MuseLauncher.xcodeproj/project.pbxproj"):
+        check(needle in post_gen,
+              f"project.yml postGenCommand lacks {needle}: {post_gen!r}")
     base = ("targets", "MuseLauncher", "settings", "base")
     for key, want in [
         ("PRODUCT_BUNDLE_IDENTIFIER", BUNDLE), ("PRODUCT_NAME", "MuseLauncher"),
@@ -294,7 +304,8 @@ def check_project_yml(root):
             ("en.lproj", "resources"),
             ("zh-Hans.lproj", "resources")]
     check(got == want, f"project.yml sources/resources {got} != {want} "
-                       "(localized strings must stay per-lproj resources, never flattened)")
+                       "(.lproj directories must stay whole-directory resources, "
+                       "never per-file InfoPlist.strings entries that can flatten)")
 
 def check_icon(root):
     appicon = root / "Assets.xcassets/AppIcon.appiconset"
@@ -522,7 +533,7 @@ def check_ipa(path, expect_commit):
         info = plistlib.loads(z.read(base + "Info.plist"))
         check_info_common(info, "IPA")
         check(info.get("CFBundleShortVersionString") == VERSION, "IPA version != 1.5.5")
-        check(info.get("CFBundleVersion") == BUILD, "IPA build != 21")
+        check(info.get("CFBundleVersion") == BUILD, f"IPA build != {BUILD}")
         check(info.get("CFBundleIdentifier") == BUNDLE, "IPA Bundle ID changed")
         check(info.get("MinimumOSVersion") == "17.0", "IPA MinimumOSVersion != 17.0")
         check(info.get("UIDeviceFamily") == [1], "IPA UIDeviceFamily != [1] (iPhone only)")
@@ -574,35 +585,52 @@ def check_pbx(path, root):
         return re.findall(r"([0-9A-F]{24}) /\* (.+?) \*/", m.group(1))
     resources = phase_files("PBXResourcesBuildPhase")
     resource_names = {name.split(" in ")[0] for _, name in resources}
-    for needed in ("PrivacyInfo.xcprivacy", "Assets.xcassets", "en.lproj", "zh-Hans.lproj"):
+    for needed in ("PrivacyInfo.xcprivacy", "Assets.xcassets"):
         check(needed in resource_names,
               f"generated project Copy Bundle Resources lacks {needed}: {sorted(resource_names)}")
+    # project.yml lists the .lproj directories as whole-directory
+    # resources. XcodeGen may keep them as en.lproj/zh-Hans.lproj folder
+    # references in Copy Bundle Resources, or derive the classic
+    # InfoPlist.strings variant group (en + zh-Hans children) from them;
+    # either lands en.lproj/ and zh-Hans.lproj/ inside the .app. A bare
+    # flattened InfoPlist.strings resource (no directories, no variant
+    # group) is the failure this guards against.
+    directory_resources = {"en.lproj", "zh-Hans.lproj"} <= resource_names
     strings_groups = [(gid, kids) for gid, (name, kids) in variants.items()
                       if name == "InfoPlist.strings"]
-    check(len(strings_groups) <= 1,
-          f"expected one InfoPlist.strings variant group, got {len(strings_groups)}")
-    kid_labels = []
-    for kid_id, kid_name in (strings_groups[0][1] if strings_groups else []):
-        ref_name, ref_path = file_refs.get(kid_id, (kid_name, ""))
-        kid_labels.append(f"{kid_name}|{ref_name}|{ref_path}")
-    joined = " ".join(kid_labels)
-    check(not strings_groups or ("en" in joined and "zh-Hans" in joined),
-          f"InfoPlist.strings variant group children wrong: {kid_labels}")
+    variant_ok = False
+    if len(strings_groups) == 1 and "InfoPlist.strings" in resource_names:
+        kid_labels = []
+        for kid_id, kid_name in strings_groups[0][1]:
+            ref_name, ref_path = file_refs.get(kid_id, (kid_name, ""))
+            kid_labels.append(f"{kid_name}|{ref_name}|{ref_path}")
+        joined = " ".join(kid_labels)
+        variant_ok = ("en" in joined and "zh-Hans" in joined
+                      and joined.count("InfoPlist.strings") >= 2)
+    check(directory_resources or variant_ok,
+          "generated project Copy Bundle Resources lacks the bilingual "
+          f".lproj resources (directory refs or variant group): {sorted(resource_names)}")
     sources = phase_files("PBXSourcesBuildPhase")
     source_names = {name.split(" in ")[0] for _, name in sources}
     expected_swift = {p.name for p in (root / "Sources").glob("*.swift")}
     check(expected_swift <= source_names,
           f"generated project Sources phase missing {sorted(expected_swift - source_names)}")
     regions = re.search(r"knownRegions = \((.*?)\);", text, re.S)
-    check(regions and "en" in regions.group(1) and "zh-Hans" in regions.group(1),
-          "generated project knownRegions must include en and zh-Hans")
+    region_tokens = []
+    if regions:
+        region_tokens = [a or b for a, b in re.findall(
+            r'"([^"]+)"|([A-Za-z][A-Za-z0-9-]*)', regions.group(1))]
+    check(sorted(region_tokens) == ["en", "zh-Hans"],
+          f"generated project knownRegions {region_tokens} != [en, zh-Hans] "
+          "(project.yml postGenCommand must pin exactly the shipped "
+          "localizations; Base or a missing zh-Hans means it did not run)")
     for key, want in [("IPHONEOS_DEPLOYMENT_TARGET", "17.0"),
                       ("PRODUCT_BUNDLE_IDENTIFIER", BUNDLE),
                       ("MARKETING_VERSION", VERSION),
                       ("CURRENT_PROJECT_VERSION", BUILD)]:
         values = set(re.findall(rf"\b{key} = \"?([^\";]+)\"?;", text))
         check(values == {want}, f"generated project {key} values {values} != {{{want}}}")
-    print("Generated project verified: resources phase, bilingual variant group, "
+    print("Generated project verified: resources phase, bilingual .lproj resources, "
           f"{len(expected_swift)} Swift sources, knownRegions, pinned settings.")
 
 def check_build_settings(path):

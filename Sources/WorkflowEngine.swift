@@ -180,6 +180,12 @@ final class WorkflowStore: ObservableObject {
     /// user confirmation instead of resuming (and possibly
     /// re-sending) silently. Surfaced in the workflow list.
     @Published private(set) var recoveredFromBackup = false
+    /// False until the background launch load lands. The
+    /// store file (up to 32MB) no longer decodes synchronously
+    /// on the main actor in `init`; until this flips, empty
+    /// templates/runs mean "still loading", not "none exist",
+    /// and persist/start stay gated by `loadPending`.
+    @Published private(set) var isLoaded = false
 
     // Wired by ContentView once the other stores exist.
     private weak var accountStore: AccountStore?
@@ -212,7 +218,7 @@ final class WorkflowStore: ObservableObject {
     /// load: persist() then refuses to write rather than overwrite
     /// the only (damaged but possibly recoverable) copy.
     private var persistenceBlocked = false
-    /// True while a large store file is still being read off the
+    /// True while the store file is still being read off the
     /// main actor at launch; persist is refused until it lands
     /// so the empty in-memory state cannot overwrite it.
     private var loadPending = false
@@ -797,13 +803,6 @@ final class WorkflowStore: ObservableObject {
         return file
     }
 
-    /// On-disk size via stat, without reading the file. Nil when
-    /// the attributes cannot be read (treated as corrupt by load).
-    private func fileSize(at url: URL) -> Int? {
-        let attributes = try? fileManager.attributesOfItem(atPath: url.path)
-        return (attributes?[.size] as? NSNumber)?.intValue
-    }
-
     /// Outcome of reading one store file, classified instead of
     /// collapsing "missing" and "corrupt" into one nil: a corrupt
     /// file is quarantined (renamed aside, contents preserved) so
@@ -960,10 +959,18 @@ final class WorkflowStore: ObservableObject {
             run.baselineAssistantText = String(
                 run.baselineAssistantText.prefix(60_000)
             )
-            if var att = run.attention {
-                att.message = String(att.message.prefix(2_000))
-                att.rawText = String(att.rawText.prefix(200_000))
-                run.attention = att
+            if var attention = run.attention {
+                // Copy out, cap, assign back: writing
+                // run.attention?.message while reading
+                // run.attention?.message in the RHS is an
+                // overlapping access to run.attention.
+                attention.message = String(
+                    attention.message.prefix(2_000)
+                )
+                attention.rawText = String(
+                    attention.rawText.prefix(200_000)
+                )
+                run.attention = attention
             }
             var seenParticipants: Set<UUID> = []
             run.participantIDs = Array(
@@ -1060,29 +1067,22 @@ final class WorkflowStore: ObservableObject {
         return normalized
     }
 
-    /// Above this size the launch read (file IO + JSON decode +
-    /// normalization of up to 32MB) moves off the main actor;
-    /// the typical small store still loads synchronously in
-    /// `init`, exactly as before, with no state-race window.
-    private static let asyncLoadThresholdBytes = 2 * 1024 * 1024
-
+    /// Launch load is always asynchronous: even a sub-2MB
+    /// store cost file IO + JSON decode + normalization on
+    /// the main actor inside `init`, stacked on top of the
+    /// account load and first web-view creation. `loadPending`
+    /// is set synchronously here, before init returns, so
+    /// persist stays refused (the empty placeholder can never
+    /// overwrite the not-yet-loaded file) and anything created
+    /// in the window merges by ID when the load lands (see
+    /// loadAsynchronously / applyLoadOutcome).
     private func load() {
-        let backupURL = fileURL.appendingPathExtension("bak")
-        let mainSize = fileSize(at: fileURL)
-        let backupSize = fileSize(at: backupURL)
-        let largest = max(mainSize ?? 0, backupSize ?? 0)
-        if largest > Self.asyncLoadThresholdBytes {
-            loadAsynchronously(backupURL: backupURL)
-            return
-        }
-        applyLoadOutcome(
-            main: Self.readStoreFile(at: fileURL),
-            backupURL: backupURL,
-            readBackup: { Self.readStoreFile(at: backupURL) }
+        loadAsynchronously(
+            backupURL: fileURL.appendingPathExtension("bak")
         )
     }
 
-    /// Large-store launch path: read/decode/normalize in the
+    /// Launch path: read/decode/normalize in the
     /// background while the UI comes up. `loadPending` blocks
     /// persist (an empty in-memory state must never overwrite
     /// the not-yet-loaded file); anything the user creates in
@@ -1093,7 +1093,9 @@ final class WorkflowStore: ObservableObject {
     private func loadAsynchronously(backupURL: URL) {
         loadPending = true
         let mainURL = fileURL
-        Task.detached(priority: .userInitiated) { [weak self] in
+        // Utility priority so decoding up to 32MB does not
+        // compete with first paint / first web view.
+        Task.detached(priority: .utility) { [weak self] in
             let main = Self.readStoreFile(at: mainURL)
             let backup: StoreReadOutcome?
             if case .loaded = main {
@@ -1104,6 +1106,7 @@ final class WorkflowStore: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.loadPending = false
+                self.isLoaded = true
                 self.applyLoadOutcome(
                     main: main, backupURL: backupURL,
                     readBackup: { backup ?? .missing }

@@ -41,6 +41,8 @@
 	<string>用于连接你为账号配置的局域网代理服务器。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>用于选择账号头像图片，以及把图片或视频导入共享空间。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>用于把图片或视频保存到相册。</string>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>

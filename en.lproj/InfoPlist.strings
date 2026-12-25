@@ -2,4 +2,5 @@
 "NSCameraUsageDescription" = "Used to take or upload photos in Muse web pages.";
 "NSMicrophoneUsageDescription" = "Used for voice input or voice calls in Muse web pages.";
 "NSPhotoLibraryUsageDescription" = "Used to choose an account avatar image, and to import photos or videos into Shared Space.";
+"NSPhotoLibraryAddUsageDescription" = "Used to save photos or videos to your photo library.";
 "NSLocalNetworkUsageDescription" = "Used to connect to the local-network proxy server you configured for an account.";

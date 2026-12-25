@@ -2,20 +2,67 @@ import Combine
 import SwiftUI
 import UIKit
 
-/// Owns the auxiliary stores without publishing anything itself.
-/// ContentView used to @StateObject all three directly, so every
-/// task-board poll, shared-space import tick and workflow
-/// transition redrew the entire root view (toolbar, web-view
-/// representables, account bar, sheet wrappers). Now only the
-/// small subviews that display their state observe them
-/// (badges, workflow banner, save-error alert, the sheets);
-/// ContentView reads them imperatively in handlers, which does
-/// not subscribe.
+/// Owns the auxiliary stores without publishing anything
+/// itself. ContentView used to @StateObject all three
+/// directly, so every task-board poll, shared-space import
+/// tick and workflow transition redrew the entire root view
+/// (toolbar, web-view representables, account bar, sheet
+/// wrappers). Now only the small subviews that display their
+/// state observe them (badges, workflow banner, save-error
+/// alert, the sheets); ContentView reads them imperatively
+/// in handlers, which does not subscribe.
 @MainActor
 final class ContentAuxStores: ObservableObject {
-    let taskBoard = TaskBoardStore()
-    let sharedSpaceStore = SharedSpaceStore()
-    let workflowStore = WorkflowStore()
+    /// Auxiliary stores are built lazily, on first actual use,
+    /// not synchronously in ContentView's init: WorkflowStore
+    /// and SharedSpaceStore both start disk loads in `init`,
+    /// and building all three before the first frame was part
+    /// of the launch-crash surface. The `…IfCreated` peeks let
+    /// view bodies render (badge/banner/button absent) without
+    /// forcing construction; the `make…()` accessors are for
+    /// handlers/sheets/deferred activation, where creating the
+    /// store is the point. Plain vars, deliberately not
+    /// @Published: a sheet that creates its store does so
+    /// while its content body is evaluating, and publishing
+    /// into the root view from there is exactly the
+    /// view-update mutation SwiftUI warns about. Deferred
+    /// activation bumps a ContentView @State tick after each
+    /// creation so the badge/banner/button appear; a store
+    /// created by a sheet is picked up by the root redraw
+    /// that sheet's dismissal already causes.
+    private(set) var taskBoardIfCreated: TaskBoardStore?
+    private(set) var sharedSpaceStoreIfCreated: SharedSpaceStore?
+    private(set) var workflowStoreIfCreated: WorkflowStore?
+
+    func makeTaskBoard() -> TaskBoardStore {
+        if let taskBoardIfCreated { return taskBoardIfCreated }
+        let store = TaskBoardStore()
+        taskBoardIfCreated = store
+        return store
+    }
+
+    func makeSharedSpaceStore() -> SharedSpaceStore {
+        if let sharedSpaceStoreIfCreated {
+            return sharedSpaceStoreIfCreated
+        }
+        let store = SharedSpaceStore()
+        sharedSpaceStoreIfCreated = store
+        return store
+    }
+
+    func makeWorkflowStore() -> WorkflowStore {
+        if let workflowStoreIfCreated { return workflowStoreIfCreated }
+        let store = WorkflowStore()
+        workflowStoreIfCreated = store
+        return store
+    }
+
+    /// Deferred post-first-frame activation has been scheduled
+    /// (see ContentView.scheduleDeferredAuxActivation); also
+    /// guards workflow configure() to exactly once. Plain
+    /// vars: publishing them would redraw the root view.
+    var deferredActivationScheduled = false
+    var workflowConfigured = false
     /// Latest identity/avatar probe chain. Rapid account
     /// switching used to stack one chain per switch (plus
     /// page-finish chains), all evaluating DOM scans in
@@ -32,6 +79,22 @@ final class ContentAuxStores: ObservableObject {
     var themeSyncTask: Task<Void, Never>?
 }
 
+/// Defers sheet-content construction until the sheet
+/// actually renders: the wrapped builder (which may create
+/// an auxiliary store) runs in this view's body, not when
+/// the `.sheet` closure is evaluated.
+private struct LazySheetContent<Content: View>: View {
+    private let make: () -> Content
+
+    init(@ViewBuilder make: @escaping () -> Content) {
+        self.make = make
+    }
+
+    var body: some View {
+        make()
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var accountStore: AccountStore
     @ObservedObject var webViewStore: WebViewStore
@@ -41,11 +104,16 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var auxStores = ContentAuxStores()
-    private var taskBoard: TaskBoardStore { auxStores.taskBoard }
+    /// Creating accessors: handlers, sheets and deferred
+    /// activation only. View bodies must use the `…IfCreated`
+    /// peeks below so rendering never constructs a store.
+    private var taskBoard: TaskBoardStore { auxStores.makeTaskBoard() }
     private var sharedSpaceStore: SharedSpaceStore {
-        auxStores.sharedSpaceStore
+        auxStores.makeSharedSpaceStore()
     }
-    private var workflowStore: WorkflowStore { auxStores.workflowStore }
+    private var workflowStore: WorkflowStore {
+        auxStores.makeWorkflowStore()
+    }
 
     @State private var activatedAccountIDs: Set<UUID> = []
     /// Activation recency for pruning: the set alone only
@@ -80,6 +148,18 @@ struct ContentView: View {
     /// the edit sheet changes no Account value, and the
     /// 24h outcome freshness expiry changes nothing at all.
     @State private var statusRefreshTick = 0
+    /// Heavy root content (toolbar, account bar, web-view
+    /// area, the full sheet/dialog/lifecycle modifier chain)
+    /// is only attached after a lightweight placeholder frame
+    /// has committed, so store construction, first body
+    /// evaluation and first WKWebView creation never share
+    /// the launch frame. See `body`.
+    @State private var isHeavyContentReady = false
+    /// Bumped by deferred auxiliary-store activation after
+    /// each store lands, so the root re-renders and the
+    /// workflow banner/badge, shared-spaces button and
+    /// task-board badge appear. Read in `body`.
+    @State private var auxStoresVersion = 0
     @State private var showingAccountList = false
     @State private var showingSettings = false
     @State private var showingAddAccount = false
@@ -147,6 +227,23 @@ struct ContentView: View {
         webViewStore.selectedNavigationState
     }
 
+    /// Settings whose change re-syncs the web-view store,
+    /// combined so the lifecycle chain carries one onChange
+    /// for all three instead of three identical ones.
+    private struct WebViewSyncKey: Equatable {
+        var autoApproveLevel: Int
+        var taskBoardEnabled: Bool
+        var languageMode: LanguageMode
+    }
+
+    private var webViewSyncKey: WebViewSyncKey {
+        WebViewSyncKey(
+            autoApproveLevel: accountStore.autoApproveLevel,
+            taskBoardEnabled: accountStore.taskBoardEnabled,
+            languageMode: accountStore.languageMode
+        )
+    }
+
     private var effectiveDark: Bool {
         switch accountStore.themeMode {
         case .dark: return true
@@ -156,8 +253,45 @@ struct ContentView: View {
     }
 
     var body: some View {
-        withDialogs(withSheets(withLifecycle(rootContent)))
-            .environment(\.liquidGlassEnabled, accountStore.liquidGlassEnabled)
+        // Dependency read for deferred aux-store activation
+        // (see auxStoresVersion); the value itself is unused.
+        let _ = auxStoresVersion
+        return Group {
+            if isHeavyContentReady {
+                // The sheet/dialog/lifecycle modifier chain is
+                // attached only from this frame on: delaying it
+                // past the placeholder keeps ~30 modifiers (and
+                // their bindings/closures) out of the launch
+                // update pass without changing presentation
+                // behaviour once attached. A .musecred opened
+                // during the placeholder waits in the inbox and
+                // presents from onAppear below.
+                withDialogs(withSheets(withLifecycle(rootContent)))
+            } else {
+                launchPlaceholder
+                    .task {
+                        await Task.yield()
+                        try? await Task.sleep(
+                            nanoseconds: 50_000_000
+                        )
+                        isHeavyContentReady = true
+                    }
+            }
+        }
+        .environment(\.liquidGlassEnabled, accountStore.liquidGlassEnabled)
+    }
+
+    /// Lightweight first frame: system background + spinner,
+    /// honouring the saved theme. No glass, no account-bar /
+    /// avatar / proxy-health work, no web view.
+    private var launchPlaceholder: some View {
+        ZStack {
+            Color(.systemBackground)
+                .ignoresSafeArea()
+            ProgressView()
+        }
+        .preferredColorScheme(preferredScheme)
+        .accessibilityLabel("Muse")
     }
 
     private var rootContent: some View {
@@ -183,27 +317,28 @@ struct ContentView: View {
                     accountStore.accounts
                 )
                 syncWebViewStore()
-                ensureActivatedWebViews()
-                workflowStore.configure(
-                    accountStore: accountStore,
-                    webViewStore: webViewStore,
-                    onActivateAccounts: { ids in
-                        activateAccountIDs(ids)
-                        ensureActivatedWebViews()
-                    },
-                    onSelectAccount: { id in
-                        activateAccountID(id)
-                        // Sync the web-view store first so its
-                        // selection side effects (stop old probe/
-                        // auto-approve, publish nav state) target
-                        // the new account before anything creates
-                        // or loads its web view.
-                        webViewStore.selectedAccountID = id
-                        accountStore.selectAccount(id: id)
-                        ensureActivatedWebViews()
-                    }
-                )
-                workflowStore.setForeground(scenePhase == .active)
+                // First WKWebView creation is deferred past
+                // this first heavy frame (the web area shows
+                // its ProgressView slot meanwhile): chrome,
+                // account bar and page creation no longer share
+                // one launch turn. An account switch before
+                // this lands creates its page via onChange, and
+                // this call then finds it already built.
+                Task { @MainActor in
+                    await Task.yield()
+                    try? await Task.sleep(
+                        nanoseconds: 50_000_000
+                    )
+                    ensureActivatedWebViews()
+                }
+                // Auxiliary stores are NOT built here: they are
+                // created staggered after this first heavy frame
+                // (workflow first, for banner/badge/save-error
+                // and run resume; then shared spaces; task
+                // board only when enabled). A sheet opened
+                // before its deferred slot creates+configures
+                // its store on use instead.
+                scheduleDeferredAuxActivation()
                 let store = accountStore
                 let webStore = webViewStore
                 let aux = auxStores
@@ -274,19 +409,17 @@ struct ContentView: View {
                 updatePageInteractionSuspension()
                 presentExternalImportIfPossible()
             }
-            .onChange(of: showingExternalImport) { _, _ in
-                updatePageInteractionSuspension()
-            }
-            .onChange(of: accountStore.loadFailure == nil) { _, _ in
-                presentExternalImportIfPossible()
-            }
             .onChange(of: showingExternalImport) { _, showing in
+                updatePageInteractionSuspension()
                 // A second file opened while the import sheet
                 // was up is still in the inbox; present it now
                 // that the sheet is gone.
                 if !showing {
                     presentExternalImportIfPossible()
                 }
+            }
+            .onChange(of: accountStore.loadFailure == nil) { _, _ in
+                presentExternalImportIfPossible()
             }
             .onChange(of: accountStore.selectedAccountID) { _, newID in
                 // Switching away from a feed target cancels
@@ -347,13 +480,11 @@ struct ContentView: View {
                     syncWebViewStore()
                 }
             }
-            .onChange(of: accountStore.autoApproveLevel) { _, _ in
-                syncWebViewStore()
-            }
-            .onChange(of: accountStore.taskBoardEnabled) { _, _ in
-                syncWebViewStore()
-            }
-            .onChange(of: accountStore.languageMode) { _, _ in
+            // One combined key instead of three onChange
+            // modifiers all doing the same sync: any of the
+            // three settings flipping re-syncs the web-view
+            // store exactly as before.
+            .onChange(of: webViewSyncKey) { _, _ in
                 syncWebViewStore()
             }
             .onChange(of: scenePhase) { _, phase in
@@ -379,7 +510,8 @@ struct ContentView: View {
                         .noteResignActive()
                 }
                 if phase == .background {
-                    workflowStore.setForeground(false)
+                    auxStores.workflowStoreIfCreated?
+                        .setForeground(false)
                     webViewStore.pauseAllMedia()
                     // Menus do not survive backgrounding, but
                     // their onDisappear is not guaranteed:
@@ -389,7 +521,8 @@ struct ContentView: View {
                     presentedContextMenuIDs.removeAll()
                     addAccountMenuPresented = false
                 } else if phase == .active {
-                    workflowStore.setForeground(true)
+                    auxStores.workflowStoreIfCreated?
+                        .setForeground(true)
                     statusRefreshTick += 1
                     // Resume a WebContent recovery deferred
                     // while backgrounded/inactive.
@@ -488,13 +621,20 @@ struct ContentView: View {
                 )
             }
             .sheet(isPresented: $showingTaskBoard) {
-                TaskBoardView(
-                    store: accountStore,
-                    taskBoard: taskBoard,
-                    webViewStore: webViewStore,
-                    activatedIDs: activatedAccountIDs,
-                    onOpen: { account, url in openThread(account: account, url: url) }
-                )
+                // Lazy wrapper: the store is created when the
+                // sheet content renders, never if SwiftUI
+                // evaluates the sheet closure early.
+                LazySheetContent {
+                    TaskBoardView(
+                        store: accountStore,
+                        taskBoard: taskBoard,
+                        webViewStore: webViewStore,
+                        activatedIDs: activatedAccountIDs,
+                        onOpen: { account, url in
+                            openThread(account: account, url: url)
+                        }
+                    )
+                }
             }
             .sheet(isPresented: $showingCreateGroup) {
                 WorkGroupEditView(store: accountStore, group: nil)
@@ -527,14 +667,19 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showingSharedSpaces) {
-                SharedSpaceListView(
-                    store: accountStore,
-                    spaceStore: sharedSpaceStore,
-                    onFeed: { spaceID, entryIDs, target in
-                        performFeed(spaceID: spaceID, entryIDs: entryIDs, target: target)
-                    },
-                    onSelectAccount: { selectAccount($0) }
-                )
+                LazySheetContent {
+                    SharedSpaceListView(
+                        store: accountStore,
+                        spaceStore: sharedSpaceStore,
+                        onFeed: { spaceID, entryIDs, target in
+                            performFeed(
+                                spaceID: spaceID,
+                                entryIDs: entryIDs, target: target
+                            )
+                        },
+                        onSelectAccount: { selectAccount($0) }
+                    )
+                }
             }
             .sheet(item: feedShareBinding) { box in
                 NavigationStack {
@@ -559,10 +704,20 @@ struct ContentView: View {
                 .presentationDetents([.medium])
             }
             .sheet(isPresented: $showingWorkflows) {
-                WorkflowListView(store: accountStore, workflowStore: workflowStore)
+                LazySheetContent {
+                    WorkflowListView(
+                        store: accountStore,
+                        workflowStore: configuredWorkflowStore()
+                    )
+                }
             }
             .sheet(isPresented: $showingSettings) {
-                SettingsView(store: accountStore, spaceStore: sharedSpaceStore)
+                LazySheetContent {
+                    SettingsView(
+                        store: accountStore,
+                        spaceStore: sharedSpaceStore
+                    )
+                }
             }
             .sheet(isPresented: $showingAddAccount) {
                 AccountEditView(store: accountStore, webViewStore: webViewStore, account: nil)
@@ -631,7 +786,7 @@ struct ContentView: View {
     private var anyModalPresented: Bool {
         otherModalPresented
             || workflowSaveErrorPresented
-            || workflowStore.saveError != nil
+            || auxStores.workflowStoreIfCreated?.saveError != nil
     }
 
     private func presentExternalImportIfPossible() {
@@ -663,6 +818,73 @@ struct ContentView: View {
         webViewStore.setPageInteractionSuspended(
             anyModalPresented || showingExternalImport
         )
+    }
+
+    /// Workflow store, created and configured on first use.
+    /// Every creation path that can drive the engine (deferred
+    /// activation, the workflows sheet) goes through here so
+    /// configure() runs exactly once and never before the
+    /// store is actually needed.
+    private func configuredWorkflowStore() -> WorkflowStore {
+        let store = workflowStore
+        if !auxStores.workflowConfigured {
+            auxStores.workflowConfigured = true
+            store.configure(
+                accountStore: accountStore,
+                webViewStore: webViewStore,
+                onActivateAccounts: { ids in
+                    activateAccountIDs(ids)
+                    ensureActivatedWebViews()
+                },
+                onSelectAccount: { id in
+                    activateAccountID(id)
+                    // Sync the web-view store first so its
+                    // selection side effects (stop old probe/
+                    // auto-approve, publish nav state) target
+                    // the new account before anything creates
+                    // or loads its web view.
+                    webViewStore.selectedAccountID = id
+                    accountStore.selectAccount(id: id)
+                    ensureActivatedWebViews()
+                }
+            )
+            // Live foreground state, not a captured scenePhase
+            // snapshot: deferred activation may land after a
+            // backgrounding, and the scenePhase handler only
+            // touches an already-created store.
+            store.setForeground(
+                KeyboardActivityCenter.shared.isForeground
+            )
+        }
+        return store
+    }
+
+    /// Staggered auxiliary-store activation after the first
+    /// heavy frame: one store per runloop turn, workflow
+    /// first (active-run banner/badge, save-error alert and
+    /// engine resume are launch-visible), then shared spaces
+    /// (toolbar button / context-menu entry), then the task
+    /// board only when enabled (its badge; polling already
+    /// waits 4s). Anything the user opens before its slot
+    /// creates the store on use, and this sequence then finds
+    /// it already built.
+    private func scheduleDeferredAuxActivation() {
+        guard !auxStores.deferredActivationScheduled else { return }
+        auxStores.deferredActivationScheduled = true
+        Task { @MainActor in
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            _ = configuredWorkflowStore()
+            auxStoresVersion += 1
+            await Task.yield()
+            _ = sharedSpaceStore
+            auxStoresVersion += 1
+            if accountStore.taskBoardEnabled {
+                await Task.yield()
+                _ = taskBoard
+                auxStoresVersion += 1
+            }
+        }
     }
 
     private func withDialogs<V: View>(_ view: V) -> some View {
@@ -759,8 +981,8 @@ struct ContentView: View {
             } message: {
                 Text(accountStore.saveError ?? "")
             }
-            .modifier(WorkflowSaveErrorAlert(
-                workflowStore: workflowStore,
+            .modifier(WorkflowSaveErrorAlertGate(
+                workflowStore: auxStores.workflowStoreIfCreated,
                 accountStore: accountStore,
                 canPresent: !otherModalPresented
                     && !showingExternalImport,
@@ -817,11 +1039,15 @@ struct ContentView: View {
     private var mainView: some View {
         VStack(spacing: 0) {
             toolbar
-            WorkflowBannerView(
-                workflowStore: workflowStore,
-                accountStore: accountStore,
-                onOpen: { presentModal { showingWorkflows = true } }
-            )
+            // Peek, not create: the banner appears once
+            // deferred activation builds the workflow store.
+            if let workflowStore = auxStores.workflowStoreIfCreated {
+                WorkflowBannerView(
+                    workflowStore: workflowStore,
+                    accountStore: accountStore,
+                    onOpen: { presentModal { showingWorkflows = true } }
+                )
+            }
             if selectedNavigationState.isExternalPage {
                 externalBar
             }
@@ -907,7 +1133,12 @@ struct ContentView: View {
                         } label: {
                             toolbarIcon("list.bullet.rectangle")
                                 .overlay(alignment: .topTrailing) {
-                                    TaskBoardBadgeView(taskBoard: taskBoard)
+                                    if let taskBoard =
+                                        auxStores.taskBoardIfCreated {
+                                        TaskBoardBadgeView(
+                                            taskBoard: taskBoard
+                                        )
+                                    }
                                 }
                         }
                         .glassIconButton()
@@ -919,13 +1150,18 @@ struct ContentView: View {
                     } label: {
                         toolbarIcon("arrow.triangle.branch")
                             .overlay(alignment: .topTrailing) {
-                                WorkflowBadgeView(workflowStore: workflowStore)
+                                if let workflowStore =
+                                    auxStores.workflowStoreIfCreated {
+                                    WorkflowBadgeView(
+                                        workflowStore: workflowStore
+                                    )
+                                }
                             }
                     }
                     .glassIconButton()
                     .accessibilityLabel(accountStore.t("workflows"))
 
-                    if sharedSpaceStore.isEnabled {
+                    if auxStores.sharedSpaceStoreIfCreated?.isEnabled == true {
                         Button {
                             presentModal { showingSharedSpaces = true }
                         } label: {
@@ -1417,7 +1653,7 @@ struct ContentView: View {
                 ?? .unknown,
             avatarCacheVersion: accountStore.avatarCacheVersion,
             languageMode: accountStore.languageMode,
-            sharedSpacesEnabled: sharedSpaceStore.isEnabled,
+            sharedSpacesEnabled: auxStores.sharedSpaceStoreIfCreated?.isEnabled ?? false,
             namespace: accountBarNamespace,
             onSelect: { selectAccount(account) },
             onOpenSharedSpaces: {
@@ -1779,7 +2015,7 @@ struct ContentView: View {
                 if Task.isCancelled { return }
                 if !otherModalPresented,
                    !showingExternalImport,
-                   workflowStore.saveError == nil {
+                   auxStores.workflowStoreIfCreated?.saveError == nil {
                     feedNotice = notice
                     return
                 }
@@ -2173,9 +2409,62 @@ private struct WorkflowBannerView: View {
 /// modal opens over it the binding drops, the error
 /// stays queued, and it re-presents when the modal
 /// clears.
-private struct WorkflowSaveErrorAlert: ViewModifier {
-    @ObservedObject var workflowStore: WorkflowStore
+///
+/// The store is optional so the root dialog chain never
+/// constructs it during body evaluation. The alert itself
+/// is always attached (a conditional branch around the
+/// whole root content would remount the web-view area when
+/// the store lands); a zero-size background observer owns
+/// the store subscription and reports presentation flips,
+/// which re-render the root and re-derive the binding. A
+/// save error already present at creation presents as
+/// soon as the observer appears.
+private struct WorkflowSaveErrorAlertGate: ViewModifier {
+    var workflowStore: WorkflowStore?
     let accountStore: AccountStore
+    var canPresent: Bool
+    var onPresentedChanged: (Bool) -> Void
+
+    private var isPresented: Bool {
+        workflowStore?.saveError != nil && canPresent
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .alert(
+                accountStore.t("workflows"),
+                isPresented: Binding(
+                    get: { isPresented },
+                    set: { if !$0 { workflowStore?.saveError = nil } }
+                )
+            ) {
+                Button(accountStore.t("ok"), role: .cancel) {
+                    workflowStore?.saveError = nil
+                }
+            } message: {
+                Text(accountStore.t(
+                    workflowStore?.saveError ?? "save_failed"
+                ))
+            }
+            .background {
+                if let workflowStore {
+                    WorkflowSaveErrorObserver(
+                        workflowStore: workflowStore,
+                        canPresent: canPresent,
+                        onPresentedChanged: onPresentedChanged
+                    )
+                }
+            }
+            .onChange(of: isPresented) { _, presented in
+                onPresentedChanged(presented)
+            }
+    }
+}
+
+/// Zero-size observer for the workflow save error; see
+/// WorkflowSaveErrorAlertGate.
+private struct WorkflowSaveErrorObserver: View {
+    @ObservedObject var workflowStore: WorkflowStore
     var canPresent: Bool
     var onPresentedChanged: (Bool) -> Void
 
@@ -2183,40 +2472,32 @@ private struct WorkflowSaveErrorAlert: ViewModifier {
         workflowStore.saveError != nil && canPresent
     }
 
-    func body(content: Content) -> some View {
-        content.alert(
-            accountStore.t("workflows"),
-            isPresented: Binding(
-                get: { isPresented },
-                set: { if !$0 { workflowStore.saveError = nil } }
-            )
-        ) {
-            Button(accountStore.t("ok"), role: .cancel) {
-                workflowStore.saveError = nil
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: isPresented) { _, presented in
+                onPresentedChanged(presented)
             }
-        } message: {
-            Text(accountStore.t(workflowStore.saveError ?? "save_failed"))
-        }
-        .onChange(of: isPresented) { _, presented in
-            onPresentedChanged(presented)
-        }
-        .onAppear {
-            if isPresented {
-                onPresentedChanged(true)
+            .onAppear {
+                if isPresented {
+                    onPresentedChanged(true)
+                }
             }
-        }
-        .onDisappear {
-            onPresentedChanged(false)
-        }
+            .onDisappear {
+                onPresentedChanged(false)
+            }
     }
 }
 
 /// Account-bar capsule as an Equatable subview: ContentView
 /// observes the whole AccountStore (selection, sheets,
 /// dialogs all read it), so every publish re-ran every
-/// account button's body -- proxy-health Keychain/outcome
-/// lookups included. Now the body (and health computation)
-/// only re-runs when this account's own inputs change.
+/// account button's body. Now the body only re-runs when
+/// this account's own inputs change, and it performs no
+/// Keychain/outcome/avatar-file work at all: proxy health
+/// is computed detached and cached (see displayedProxyHealth),
+/// the avatar loads asynchronously behind a letter
+/// placeholder (see AccountBarAvatarView).
 /// Every value the body derives the status dot / avatar
 /// from is an input -- proxy revision, test-outcome
 /// revision, the status-refresh tick, load-blocked,
@@ -2250,6 +2531,16 @@ private struct AccountBarButtonView: View, Equatable {
     var onDelete: () -> Void
     var onContextMenuPresentedChanged: (Bool) -> Void
 
+    /// Last asynchronously computed proxy health, keyed by
+    /// the configuration it was computed for. Internal state,
+    /// deliberately excluded from equality below.
+    @State private var cachedHealth: CachedProxyHealth?
+
+    private struct CachedProxyHealth {
+        var configKey: String
+        var health: ProxyHealth
+    }
+
     static func == (
         lhs: AccountBarButtonView, rhs: AccountBarButtonView
     ) -> Bool {
@@ -2274,27 +2565,89 @@ private struct AccountBarButtonView: View, Equatable {
         L10n.text(key, language: languageMode)
     }
 
-    var body: some View {
-        // Proxy health drives the dot. Blocked (fail-closed
-        // unusable/invalid proxy, forceProxy with none
-        // configured, or an unreadable Keychain password) must
-        // never render as the gray "direct" dot. A live
-        // load-block also forces .blocked (e.g. pending-cookie
-        // cleanup), matching the overlay the user sees.
-        let proxyHealth: ProxyHealth = loadBlocked
-            ? .blocked
-            : ProxySettings.health(
-                settings: account.proxySettings,
-                forceProxy: account.forceProxy,
-                passwordState: account.proxySettings == nil
-                    ? .noPassword
-                    : ProxyCredentialStore.passwordState(
-                        for: account.id
-                    ),
-                outcomes: account.proxySettings == nil
-                    ? []
-                    : ProxyOutcomeStore.outcomes(for: account.id)
+    /// Identity of the proxy configuration health is derived
+    /// from: account, endpoint, forceProxy and the proxy
+    /// revision (which bumps on password-only changes the
+    /// endpoint fields cannot see).
+    private var healthConfigKey: String {
+        [
+            account.id.uuidString,
+            String(proxyRevision),
+            account.forceProxy ? "1" : "0",
+            account.proxySettings?.scheme.rawValue ?? "-",
+            account.proxySettings?.host ?? "-",
+            String(account.proxySettings?.port ?? 0),
+            account.proxySettings?.username ?? "-"
+        ].joined(separator: "|")
+    }
+
+    /// Config identity plus the refresh triggers that do not
+    /// change the configuration (a recorded test outcome, the
+    /// foreground/modal-dismiss tick, a live load-block).
+    private var healthRefreshKey: String {
+        healthConfigKey
+            + "|\(outcomeRevision)|\(statusRefreshTick)"
+            + "|\(loadBlocked ? 1 : 0)"
+    }
+
+    /// Health shown by the dot, derived without touching the
+    /// Keychain or the outcome store in body. Fail-closed
+    /// display semantics are preserved: a live load-block and
+    /// forceProxy-with-no-proxy are .blocked immediately; a
+    /// configured proxy whose async verdict has not landed
+    /// for the *current* configuration shows .blocked --
+    /// never the gray "direct" dot and never a stale green
+    /// from a previous endpoint/password. A refresh for the
+    /// same configuration (outcome recorded, foreground tick)
+    /// keeps showing the cached verdict until the new one
+    /// lands, so the dot does not flash blocked on every
+    /// foreground.
+    private var displayedProxyHealth: ProxyHealth {
+        if loadBlocked { return .blocked }
+        guard account.proxySettings != nil else {
+            return account.forceProxy ? .blocked : .notConfigured
+        }
+        if let cachedHealth,
+           cachedHealth.configKey == healthConfigKey {
+            return cachedHealth.health
+        }
+        return .blocked
+    }
+
+    /// Detached health computation: both credential/outcome
+    /// stores are lock-guarded and designed for off-main
+    /// reads, so the Keychain lookup never blocks a body
+    /// pass. Cancelled/re-keyed by .task(id:) when any
+    /// refresh input flips; a superseded result is dropped.
+    private func refreshProxyHealth() async {
+        guard !loadBlocked,
+              let settings = account.proxySettings else {
+            return
+        }
+        let accountID = account.id
+        let forceProxy = account.forceProxy
+        let configKey = healthConfigKey
+        let health = await Task.detached(priority: .utility) {
+            ProxySettings.health(
+                settings: settings,
+                forceProxy: forceProxy,
+                passwordState: ProxyCredentialStore
+                    .passwordState(for: accountID),
+                outcomes: ProxyOutcomeStore
+                    .outcomes(for: accountID)
             )
+        }.value
+        guard !Task.isCancelled else { return }
+        cachedHealth = CachedProxyHealth(
+            configKey: configKey, health: health
+        )
+    }
+
+    var body: some View {
+        // Proxy health drives the dot; see
+        // displayedProxyHealth for the fail-closed,
+        // no-Keychain-in-body derivation.
+        let proxyHealth = displayedProxyHealth
         let proxyDotColor: Color
         switch proxyHealth {
         case .notConfigured:
@@ -2313,9 +2666,11 @@ private struct AccountBarButtonView: View, Equatable {
         let proxyDotLabel = t(proxyHealth.localizationKey)
         return Button(action: onSelect) {
             HStack(spacing: isSelected ? 8 : 0) {
-                AccountAvatarView(
+                AccountBarAvatarView(
                     store: store, account: account,
-                    size: 44, circular: true
+                    loginState: loginState,
+                    avatarCacheVersion: avatarCacheVersion,
+                    size: 44
                 )
                 .overlay(alignment: .topTrailing) {
                     Circle()
@@ -2381,6 +2736,139 @@ private struct AccountBarButtonView: View, Equatable {
             // (counted into ContentView.anyModalPresented).
             .onAppear { onContextMenuPresentedChanged(true) }
             .onDisappear { onContextMenuPresentedChanged(false) }
+        }
+        .task(id: healthRefreshKey) {
+            await refreshProxyHealth()
+        }
+    }
+}
+
+/// In-memory avatar images already loaded for the account
+/// bar, keyed by the content-addressed avatar file name.
+/// Body reads are dictionary lookups only -- no file stat,
+/// read or decode -- so a re-created button shows the image
+/// immediately instead of flashing the letter placeholder.
+/// Main-actor confined like every view body that reads it.
+@MainActor
+private enum AccountBarAvatarCache {
+    private static var images: [String: UIImage] = [:]
+
+    static func image(for fileName: String) -> UIImage? {
+        images[fileName]
+    }
+
+    static func store(_ image: UIImage?, for fileName: String) {
+        guard let image else { return }
+        if images.count >= 96 {
+            images.removeAll()
+        }
+        images[fileName] = image
+    }
+}
+
+/// Account-bar avatar with no synchronous file/decode work
+/// in body: the letter placeholder (or the in-memory cached
+/// image) renders first, then a task loads through the
+/// store's existing cache/downsample path -- which itself
+/// decodes large files off-main and bumps
+/// avatarCacheVersion when they land, re-keying this task.
+/// Login state is an input, not a store read, matching the
+/// Equatable button that hosts this view.
+private struct AccountBarAvatarView: View {
+    let store: AccountStore
+    let account: Account
+    let loginState: LoginState
+    let avatarCacheVersion: Int
+    var size: CGFloat = 44
+
+    @State private var loadedImage: UIImage?
+    @State private var loadedKey: String?
+
+    private var loadKey: String {
+        "\(account.id.uuidString)"
+            + "|\(account.avatarImageFileName ?? "")"
+            + "|\(avatarCacheVersion)"
+    }
+
+    private var displayedImage: UIImage? {
+        if loadedKey == loadKey, let loadedImage {
+            return loadedImage
+        }
+        if let fileName = account.avatarImageFileName {
+            return AccountBarAvatarCache.image(for: fileName)
+        }
+        return nil
+    }
+
+    var body: some View {
+        ZStack {
+            if let image = displayedImage {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                account.color
+                Text(account.avatarDisplayText)
+                    .font(.system(
+                        size: size * 0.42, weight: .semibold
+                    ))
+                    .foregroundColor(.white)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay(alignment: .bottomTrailing) {
+            loginDot
+        }
+        .task(id: loadKey) {
+            guard let fileName = account.avatarImageFileName
+            else {
+                loadedImage = nil
+                loadedKey = loadKey
+                return
+            }
+            // Placeholder/cache frame first; the store lookup
+            // (cache hit, or a small-file decode) runs after.
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            let image = store.avatarImage(for: account)
+            AccountBarAvatarCache.store(image, for: fileName)
+            guard !Task.isCancelled else { return }
+            loadedImage = image
+            loadedKey = loadKey
+        }
+    }
+
+    @ViewBuilder
+    private var loginDot: some View {
+        switch loginState {
+        case .loggedIn:
+            Circle()
+                .fill(Color(red: 0.20, green: 0.78, blue: 0.35))
+                .frame(width: 11, height: 11)
+                .overlay(
+                    Circle().stroke(
+                        Color(.systemBackground), lineWidth: 2
+                    )
+                )
+        case .loggedOut:
+            Circle()
+                .fill(Color.secondary.opacity(0.55))
+                .frame(width: 11, height: 11)
+                .overlay(
+                    Circle().stroke(
+                        Color(.systemBackground), lineWidth: 2
+                    )
+                )
+        case .unknown:
+            Circle()
+                .fill(Color.orange.opacity(0.85))
+                .frame(width: 11, height: 11)
+                .overlay(
+                    Circle().stroke(
+                        Color(.systemBackground), lineWidth: 2
+                    )
+                )
         }
     }
 }

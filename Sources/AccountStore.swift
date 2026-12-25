@@ -143,7 +143,7 @@ final class AccountStore: ObservableObject {
     /// Seq values are ordering/default-name counters only; a
     /// hostile or damaged file carrying Int64.max must not trap
     /// the next `seq + 1`. Loaded/persisted values clamp here.
-    static let maxSeq: Int64 = 1_000_000_000
+    nonisolated static let maxSeq: Int64 = 1_000_000_000
 
     /// Hard cap on accounts.json itself, enforced on both sides:
     /// loading refuses anything larger, and commit() refuses to
@@ -305,13 +305,18 @@ final class AccountStore: ObservableObject {
         // with the empty placeholder. That data-safety risk
         // outweighs shaving a bounded one-off parse at launch.
         // Everything not needed to decide the adopted state is
-        // already off this path: corrupt-archive copies and
-        // pruning run on background queues, the orphan sweep
-        // enumerates detached, login-state reads are bounded-
-        // concurrency async, large avatars decode async, and
-        // proxy-marker reconciliation enumerates the marker
-        // service once instead of reading the Keychain per
-        // account.
+        // kept off this path: corrupt-archive copies run on
+        // the persistence queue, login-state reads are bounded-
+        // concurrency async, avatars decode async, and proxy-
+        // marker reconciliation (which must finish before any
+        // page can load under a possibly mispaired password)
+        // enumerates the marker service once instead of reading
+        // the Keychain per account. The remaining launch chores
+        // (pruning, orphan sweep, website-data deletion queue,
+        // Keychain sentinel, avatar pruning, first persist) are
+        // deferred past the first frame below: none of them may
+        // delay or destabilise first paint, and none is needed
+        // to decide the adopted state.
         persistence.onResult = { [weak self] generation, success in
             // Engine always calls back on the main queue.
             MainActor.assumeIsolated {
@@ -332,12 +337,13 @@ final class AccountStore: ObservableObject {
             threads: mergedThreads, taskBoard: taskBoardEnabled,
             frozen: backupRotationFrozen
         )
-        pruneStaleArtifacts()
-        scheduleOrphanCredentialSweep()
         // Persistent website-data deletion queue: retry
         // removals a previous launch could not finish (kill
         // mid-delete, WebKit still holding the store). The
         // live check keeps a restored account's data intact.
+        // Only the (cheap) live-check closure is installed
+        // synchronously; processing the queue touches WebKit
+        // and is deferred with the other launch chores below.
         CookieService.websiteDataLiveCheck = { [weak self] id in
             // Store gone (termination): queued IDs were
             // already proven deleted; let removal proceed
@@ -351,17 +357,33 @@ final class AccountStore: ObservableObject {
                     $0.snapshot.accounts.contains { $0.id == id }
                 }
         }
-        CookieService.processPendingWebsiteDataDeletions()
-        checkKeychainSentinel()
-        pruneOrphanAvatarFiles()
-        if needsInitialPersist {
-            needsInitialPersist = false
-            // If this persist fails (or the app is killed first),
-            // legacy migration keys stay in place for the next
-            // launch; commit() removes them only after the new
-            // file has landed.
-            Task { @MainActor [weak self] in
-                self?.persist()
+        // Deferred launch chores, past the first frame: the
+        // yield + short sleep lets SwiftUI paint the account
+        // list (and create the first web view through its own
+        // gated path) before any of this competes for the main
+        // actor, the Keychain, or WebKit. Order matters only
+        // for the first persist: it stays last so a slow
+        // sentinel/sweep scheduling step cannot delay it
+        // further, and if it fails (or the app is killed
+        // first) legacy migration keys stay in place for the
+        // next launch; commit() removes them only after the
+        // new file has landed. Each chore re-checks its own
+        // guards (loadFailure / backup freeze / protected IDs)
+        // at run time, so state changed in the window is
+        // honoured instead of the init-time snapshot.
+        let shouldPersistInitially = needsInitialPersist
+        needsInitialPersist = false
+        Task { @MainActor [weak self] in
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard let self else { return }
+            self.pruneStaleArtifacts()
+            self.scheduleOrphanCredentialSweep()
+            CookieService.processPendingWebsiteDataDeletions()
+            self.checkKeychainSentinel()
+            self.pruneOrphanAvatarFiles()
+            if shouldPersistInitially {
+                self.persist()
             }
         }
     }
@@ -985,7 +1007,7 @@ final class AccountStore: ObservableObject {
     }
 
     /// Bounded name list for notices: first 10, then a count.
-    static func nameList(_ names: [String]) -> String {
+    nonisolated static func nameList(_ names: [String]) -> String {
         let shown = names.prefix(10).joined(separator: ", ")
         return names.count > 10
             ? shown + " (+" + String(names.count - 10) + ")"
@@ -1392,7 +1414,7 @@ final class AccountStore: ObservableObject {
     /// Absent forceProxy (older records) means false; a
     /// present-but-damaged value (string/number/null) must
     /// fail closed as true, never silently become direct.
-    private static func forceProxyValue(from object: [String: Any]) -> Bool {
+    nonisolated private static func forceProxyValue(from object: [String: Any]) -> Bool {
         guard let raw = object["forceProxy"] else { return false }
         if let number = raw as? NSNumber,
            CFGetTypeID(number as CFTypeRef) == CFBooleanGetTypeID() {
@@ -1401,7 +1423,7 @@ final class AccountStore: ObservableObject {
         return true
     }
 
-    private static func proxySettings(
+    nonisolated private static func proxySettings(
         from object: [String: Any]
     ) -> (settings: ProxySettings?, legacyPassword: String?) {
         let structuredKeys = [
@@ -1499,7 +1521,7 @@ final class AccountStore: ObservableObject {
         return (settings, parsed.password)
     }
 
-    private static func retainedInvalidProxySettings(
+    nonisolated private static func retainedInvalidProxySettings(
         schemeText: String?, hostText: String?,
         portValue: Int?, usernameText: String?
     ) -> ProxySettings {
@@ -1516,7 +1538,7 @@ final class AccountStore: ObservableObject {
     /// written back by the first commit, destroying the only
     /// copy. Overflow past the caps is corrupt too: the excess
     /// must not vanish silently.
-    private nonisolated static func decodeWorkGroups(
+    nonisolated private static func decodeWorkGroups(
         _ raw: String?
     ) -> (values: [WorkGroup], corruptRaw: String?, isCorrupt: Bool) {
         guard let raw, !raw.isEmpty else { return ([], nil, false) }
@@ -1559,7 +1581,7 @@ final class AccountStore: ObservableObject {
             : (values, nil, false)
     }
 
-    private nonisolated static func decodeMergedThreads(
+    nonisolated private static func decodeMergedThreads(
         _ raw: String?
     ) -> (values: [MergedThreadRecord], corruptRaw: String?, isCorrupt: Bool) {
         guard let raw, !raw.isEmpty else { return ([], nil, false) }
@@ -5163,12 +5185,16 @@ final class AccountStore: ObservableObject {
     /// content-addressed file name; misses are negative-cached so
     /// a missing file is not re-stat'ed on every render.
     ///
-    /// Cache misses for large files (>256KB) decode off the main
-    /// thread and return nil for now (letter placeholder); the
-    /// tile re-renders when avatarCacheVersion bumps. Small
-    /// files -- the normalised auto avatars are a few KB --
-    /// still decode synchronously so the account bar does not
-    /// flash letters on every launch.
+    /// Every cache miss decodes off the main thread and
+    /// returns nil for now (letter placeholder); the tile
+    /// re-renders when avatarCacheVersion bumps. This used to
+    /// decode small files synchronously in view bodies to
+    /// avoid a letter flash, but that put a stat + file read
+    /// + ImageIO decode per visible tile on the launch path
+    /// (and on every account-bar rebuild after eviction).
+    /// A brief placeholder is cheaper than main-thread IO in
+    /// `body`; the async load is bounded and negative-cached
+    /// exactly as before.
     func avatarImage(for account: Account) -> UIImage? {
         guard let fileName = account.avatarImageFileName else { return nil }
         return avatarImage(fileName: fileName)
@@ -5184,17 +5210,8 @@ final class AccountStore: ObservableObject {
         let url = avatarsDirectory.appendingPathComponent(
             (fileName as NSString).lastPathComponent
         )
-        if let size = fileSize(at: url), size > 64 * 1024 {
-            loadAvatarAsync(fileName: fileName, url: url)
-            return nil
-        }
-        guard let data = avatarImageData(fileName: fileName),
-              let image = Self.downsampledAvatar(data) else {
-            rememberMissingAvatar(fileName)
-            return nil
-        }
-        cacheAvatar(image, fileName: fileName)
-        return image
+        loadAvatarAsync(fileName: fileName, url: url)
+        return nil
     }
 
     private func cacheAvatar(_ image: UIImage, fileName: String) {
