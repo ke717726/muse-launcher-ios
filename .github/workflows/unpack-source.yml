@@ -3,7 +3,7 @@ name: Unpack MuseLauncher 1.5.5 (28) source
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [MuseLauncher-1.5.5-source.zip, MuseLauncher-1.5.5-28-source-fixed.zip]
+    paths: [MuseLauncher-1.5.5-source.zip]
 permissions:
   contents: write
   actions: write
