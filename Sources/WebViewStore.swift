@@ -1721,13 +1721,13 @@ final class WebViewStore: ObservableObject {
                 webView.callAsyncJavaScript(
                     script, arguments: [:], in: nil,
                     contentWorld: .page
-                ) { result in
+                , completionHandler: { result in
                     work.cancel()
                     switch result {
                     case .success(let value): box.resume(value)
                     case .failure: box.resume(nil)
                     }
-                }
+                })
             }
         } onCancel: {
             box.resume(nil)
