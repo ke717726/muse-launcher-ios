@@ -4,34 +4,156 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
-      xcode: 26.4
+      # Pinned to Xcode 26.4, matching .github/workflows/build.yml.
+      # Adopting a new Xcode means updating both, project.yml
+      # (xcodeVersion) and README.md together.
+      # Quoted: unquoted 26.4 is a YAML float, and a future
+      # 26.10 would silently parse as 26.1.
+      xcode: "26.4"
     scripts:
-      - name: Build unsigned IPA 1.5.4 (20)
+      - name: Build unsigned IPA 1.5.5 (21)
         script: |
           set -euo pipefail
-          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          xcodegen generate
-          xcodebuild -project MuseLauncher.xcodeproj -scheme MuseLauncher -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          # Same tree-state guard as build.yml: a tree still containing the
+          # source zip is pre-unpack old source and must not be built; a
+          # tree containing hidden/ is pre-removal. Manual Codemagic runs
+          # on such a commit fail here instead of producing a stale IPA.
+          if [ -e MuseLauncher-1.5.5-source.zip ] || [ -L MuseLauncher-1.5.5-source.zip ]; then
+            echo "Source zip still in tree: unpack has not committed yet; refusing to build the old source" >&2
+            exit 1
+          fi
+          if [ -e hidden ] || [ -L hidden ]; then
+            echo "hidden/ must not be in the repository" >&2
+            exit 1
+          fi
+          grep -qx 'hidden/' .gitignore
+          # File-set whitelist (46 files), same hard-coded list as
+          # build.yml's guard and unpack-source.yml: tracked files, the
+          # manifest file and this list must agree exactly, so a direct
+          # push cannot bypass the manifest on this path either.
+          EXPECTED_FILES=".github/workflows/build.yml
+          .github/workflows/unpack-source.yml
+          .gitignore
+          Assets.xcassets/AppIcon.appiconset/Contents.json
+          Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          Assets.xcassets/Contents.json
+          Info.plist
+          PrivacyInfo.xcprivacy
+          README.md
+          Scripts/package-source.sh
+          Scripts/source-manifest.txt
+          Scripts/validate-swift-syntax.sh
+          Sources/Account.swift
+          Sources/AccountEditView.swift
+          Sources/AccountListView.swift
+          Sources/AccountStore.swift
+          Sources/BrowserWebView.swift
+          Sources/ContentView.swift
+          Sources/CookieService.swift
+          Sources/CredentialActionsView.swift
+          Sources/CredentialArchive.swift
+          Sources/CredentialService.swift
+          Sources/GlassStyle.swift
+          Sources/InputStability.swift
+          Sources/KeychainHelper.swift
+          Sources/Localization.swift
+          Sources/MuseLauncherApp.swift
+          Sources/ProxySettings.swift
+          Sources/Scripts.swift
+          Sources/SettingsView.swift
+          Sources/SharedSpace.swift
+          Sources/SharedSpaceViews.swift
+          Sources/TaskBoard.swift
+          Sources/URLPolicy.swift
+          Sources/UpdateChecker.swift
+          Sources/WebViewStore.swift
+          Sources/WorkGroup.swift
+          Sources/WorkGroupViews.swift
+          Sources/Workflow.swift
+          Sources/WorkflowEngine.swift
+          Sources/WorkflowViews.swift
+          Sources/ZipArchive.swift
+          codemagic.yaml
+          en.lproj/InfoPlist.strings
+          project.yml
+          zh-Hans.lproj/InfoPlist.strings"
+          printf '%s\n' "$EXPECTED_FILES" | LC_ALL=C sort > /tmp/expected-files.txt
+          test "$(wc -l < /tmp/expected-files.txt | tr -d ' ')" = "46"
+          git ls-files | LC_ALL=C sort > /tmp/tracked-files.txt
+          diff -u /tmp/expected-files.txt /tmp/tracked-files.txt \
+            || { echo "Tracked file set differs from the 46-file manifest whitelist; refusing to build" >&2; exit 1; }
+          grep -v '^#' Scripts/source-manifest.txt | grep -v '^$' | LC_ALL=C sort > /tmp/manifest-files.txt
+          diff -u /tmp/expected-files.txt /tmp/manifest-files.txt \
+            || { echo "Scripts/source-manifest.txt differs from the 46-file whitelist in codemagic.yaml" >&2; exit 1; }
+          if find . -path ./.git -prune -o \( -type l -o \( ! -type f ! -type d \) \) -print | grep -q .; then
+            echo "Refusing tree with symlink/special files" >&2
+            exit 1
+          fi
+          # Fail fast (before the mac build) with the same structured
+          # validator as build.yml's guard (plist/privacy pairing/
+          # strings/L10n/icon/project values/action pins/exec bits),
+          # not grep substrings. Same checks, same verdict, both CIs.
+          sh Scripts/validate-swift-syntax.sh --structured .
+          COMMIT_SHA=$(git rev-parse HEAD)
+          echo "Building commit: $COMMIT_SHA"
+          # Pinned Xcode 26.4 (environment.xcode above), verified: fail
+          # explicitly rather than building with whatever the image
+          # default moved to.
+          XCODE_VERSION=$(xcodebuild -version | head -1)
+          echo "$XCODE_VERSION"
+          case "$XCODE_VERSION" in
+            "Xcode 26.4"|"Xcode 26.4.1") ;;
+            *) echo "Pinned Xcode 26.4 required, got: $XCODE_VERSION" >&2; exit 1 ;;
+          esac
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK: $SDK"
+          case "$SDK" in
+            26.4|26.4.*) ;;
+            *) echo "iOS 26.4 SDK required (pinned Xcode 26.4), got $SDK" >&2; exit 1 ;;
+          esac
+          # Pinned XcodeGen 2.49.1 official release zip, SHA-256 verified;
+          # never an unpinned `brew install xcodegen`.
+          XCODEGEN_VERSION=2.49.1
+          XCODEGEN_SHA256=85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o /tmp/xcodegen.zip \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  /tmp/xcodegen.zip" | shasum -a 256 -c -
+          rm -rf /tmp/xcodegen-pinned && mkdir -p /tmp/xcodegen-pinned
+          ditto -x -k /tmp/xcodegen.zip /tmp/xcodegen-pinned
+          XCODEGEN_BIN=$(find /tmp/xcodegen-pinned -maxdepth 3 -type f -name xcodegen | head -1)
+          test -n "$XCODEGEN_BIN" || { echo "xcodegen binary not found in release zip" >&2; exit 1; }
+          chmod +x "$XCODEGEN_BIN"
+          "$XCODEGEN_BIN" --version
+          "$XCODEGEN_BIN" --version | grep -q "$XCODEGEN_VERSION" \
+            || { echo "XcodeGen version is not $XCODEGEN_VERSION" >&2; exit 1; }
+          "$XCODEGEN_BIN" generate --spec project.yml
+          test -d MuseLauncher.xcodeproj
+          sh Scripts/validate-swift-syntax.sh --pbx MuseLauncher.xcodeproj/project.pbxproj .
+          xcodebuild -project MuseLauncher.xcodeproj -scheme MuseLauncher -configuration Release -sdk iphoneos SOURCE_COMMIT="$COMMIT_SHA" -showBuildSettings > /tmp/build-settings.txt
+          sh Scripts/validate-swift-syntax.sh --build-settings /tmp/build-settings.txt
+          xcodebuild -project MuseLauncher.xcodeproj -scheme MuseLauncher -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" SOURCE_COMMIT="$COMMIT_SHA" build
           APP="build/Build/Products/Release-iphoneos/MuseLauncher.app"
           test -d "$APP"
-          PLIST="$APP/Info.plist"
-          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")
-          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")
-          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")
-          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")
-          echo "Version: $VERSION ($BUILD)"
-          echo "Bundle ID: $BUNDLE_ID"
-          file "$APP/$EXECUTABLE"
-          test "$VERSION" = "1.5.4"
-          test "$BUILD" = "20"
-          test "$BUNDLE_ID" = "com.misskey24.muselauncher"
-          file "$APP/$EXECUTABLE" | grep -q "arm64"
           mkdir -p Payload build/artifacts
           rm -rf Payload/MuseLauncher.app
           cp -R "$APP" Payload/
-          rm -f build/artifacts/MuseLauncher-unsigned.ipa
-          zip -r build/artifacts/MuseLauncher-unsigned.ipa Payload >/dev/null
-          ls -lh build/artifacts/MuseLauncher-unsigned.ipa
-          unzip -l build/artifacts/MuseLauncher-unsigned.ipa | head -30
+          # Artifact name carries the short commit SHA so manual
+          # Codemagic builds of the same version from different commits
+          # are distinguishable; the stamp inside the IPA is the full
+          # SHA and is verified below.
+          SHORT_SHA=$(printf '%s' "$COMMIT_SHA" | cut -c1-12)
+          IPA="build/artifacts/MuseLauncher-unsigned-$SHORT_SHA.ipa"
+          rm -f build/artifacts/MuseLauncher-unsigned*.ipa build/artifacts/MuseLauncher-unsigned*.ipa.sha256
+          # ditto, same as build.yml, so both CI paths produce the same
+          # IPA layout (zip -r stored host timestamps/extra fields).
+          ditto -c -k --sequesterRsrc --keepParent Payload "$IPA"
+          ls -lh "$IPA"
+          shasum -a 256 "$IPA" | tee "$IPA.sha256"
+          unzip -l "$IPA" | head -30
+          # Same deep IPA verification as build.yml (icon/document
+          # types/parseable strings/privacy pairing/thin arm64 Mach-O
+          # min iOS 17.0/source-commit stamp).
+          sh Scripts/validate-swift-syntax.sh --ipa "$IPA" --expect-commit "$COMMIT_SHA"
     artifacts:
       - build/artifacts/*.ipa
+      - build/artifacts/*.ipa.sha256

@@ -1,7 +1,20 @@
 .DS_Store
 build/
+.build/
 Payload/
 *.ipa
+*.ipa.sha256
 *.xcodeproj/
+*.xcresult/
+*.xcarchive/
+.swiftpm/
 xcuserdata/
 DerivedData/
+*.dSYM/
+*.moved-aside
+# NOTE: MuseLauncher-1.5.5-source.zip is deliberately NOT ignored: the
+# unpack flow is triggered by pushing that exact zip to main, and ignoring
+# it would make `git add` silently skip it. Other zips are not ignored
+# either, so a stray archive shows up in `git status` instead of hiding.
+# Internal log tooling removed from the repo; never re-add it.
+hidden/

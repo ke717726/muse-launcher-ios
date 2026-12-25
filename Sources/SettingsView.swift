@@ -13,7 +13,10 @@ struct SettingsView: View {
     @Environment(\.openURL) private var openURL
 
     @State private var showingAutoApproveConfirm = false
+    /// Download page waiting on the Safari proxy-bypass warning.
+    @State private var pendingExternalURL: URL?
     @State private var updateStatus: UpdateStatus = .idle
+    @State private var updateTask: Task<Void, Never>?
 
     private enum UpdateStatus: Equatable {
         case idle
@@ -43,7 +46,7 @@ struct SettingsView: View {
                         ? "liquid_glass_note"
                         : "liquid_glass_unavailable"))
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section {
@@ -53,7 +56,7 @@ struct SettingsView: View {
                     }
                     Text(store.t("auto_approve_note"))
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 } header: {
                     Text(store.t("auto_approve"))
                 }
@@ -62,7 +65,7 @@ struct SettingsView: View {
                     Toggle(store.t("task_board_enabled"), isOn: taskBoardBinding)
                     Text(store.t("task_board_note"))
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 } header: {
                     Text(store.t("task_board"))
                 }
@@ -74,7 +77,7 @@ struct SettingsView: View {
                     )
                     Text(store.t("space_enabled_note"))
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 } header: {
                     Text(store.t("shared_spaces"))
                 }
@@ -83,7 +86,7 @@ struct SettingsView: View {
                     CredentialActionsView(store: store)
                     Text(store.t("credentials_note"))
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 } header: {
                     Text(store.t("credentials"))
                 }
@@ -107,16 +110,26 @@ struct SettingsView: View {
                         EmptyView()
                     case .upToDate:
                         Text(store.t("up_to_date"))
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                     case .failed:
                         Text(store.t("update_check_failed"))
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                     case .available(let version, let url):
                         HStack {
                             Text("\(store.t("update_available")): \(version)")
                             Spacer()
                             Button(store.t("open_download_page")) {
-                                openURL(url)
+                                // Safari uses neither the selected
+                                // account's proxy nor its isolation:
+                                // warn first when a proxy is in play
+                                // instead of silently going direct.
+                                if let account = store.selectedAccount,
+                                   account.proxySettings != nil
+                                       || account.forceProxy {
+                                    pendingExternalURL = url
+                                } else {
+                                    openURL(url)
+                                }
                             }
                         }
                     }
@@ -127,7 +140,8 @@ struct SettingsView: View {
                         Text(store.t("version"))
                         Spacer()
                         Text(UpdateChecker.currentVersion)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                 }
             }
@@ -137,6 +151,25 @@ struct SettingsView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(store.t("done")) { dismiss() }
                 }
+            }
+            .alert(
+                store.t("safari_proxy_warning_title"),
+                isPresented: Binding(
+                    get: { pendingExternalURL != nil },
+                    set: { if !$0 { pendingExternalURL = nil } }
+                )
+            ) {
+                Button(store.t("cancel"), role: .cancel) {
+                    pendingExternalURL = nil
+                }
+                Button(store.t("safari_open_anyway")) {
+                    if let pendingExternalURL {
+                        openURL(pendingExternalURL)
+                    }
+                    pendingExternalURL = nil
+                }
+            } message: {
+                Text(store.t("safari_proxy_warning_message"))
             }
             .alert(
                 store.t("auto_approve_confirm_title"),
@@ -150,8 +183,18 @@ struct SettingsView: View {
                 Text(store.t("auto_approve_confirm_message"))
             }
             .onAppear {
-                if let info = store.updateInfo {
+                // Only seed from the last automatic check; never
+                // overwrite a fresher manual result (up-to-date /
+                // failed) with a stale available banner.
+                if updateStatus == .idle, let info = store.updateInfo {
                     updateStatus = .available(info.version, info.downloadPageURL)
+                }
+            }
+            .onDisappear {
+                updateTask?.cancel()
+                updateTask = nil
+                if updateStatus == .checking {
+                    updateStatus = .idle
                 }
             }
         }
@@ -199,10 +242,32 @@ struct SettingsView: View {
     }
 
     private func checkUpdates() {
+        guard updateStatus != .checking else { return }
+        // Capture the account whose proxy the check must use;
+        // switching accounts mid-check must not reroute it.
+        let account = store.selectedAccount
+        // No selected account but a force-proxy account
+        // exists: never fall back to a direct check (real-IP
+        // leak past the forced proxy). Report the check as
+        // failed -- it did not run -- and do not stamp the
+        // 24h timestamp.
+        guard account != nil
+                || !store.accounts.contains(where: \.forceProxy)
+        else {
+            updateStatus = .failed
+            return
+        }
         updateStatus = .checking
-        Task {
-            let result = await UpdateChecker.checkWithStatus()
-            store.noteUpdateCheck(info: result.update)
+        updateTask?.cancel()
+        updateTask = Task {
+            let result = await UpdateChecker.checkWithStatus(account: account)
+            guard !Task.isCancelled else { return }
+            // Only a successful check stamps the 24h timestamp:
+            // stamping a failure suppressed the automatic retry
+            // for a day after a transient network error.
+            if result.succeeded {
+                store.noteUpdateCheck(info: result.update)
+            }
             if !result.succeeded {
                 updateStatus = .failed
             } else if let info = result.update {

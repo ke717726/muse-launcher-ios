@@ -20,6 +20,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>MuseLauncherSourceCommit</key>
+	<string>$(SOURCE_COMMIT)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSAppTransportSecurity</key>
@@ -35,6 +37,8 @@
 	<string>用于在 Muse 网页中拍摄或上传图片。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于在 Muse 网页中进行语音输入或语音通话。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于连接你为账号配置的局域网代理服务器。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>用于选择账号头像图片，以及把图片或视频导入共享空间。</string>
 	<key>UTExportedTypeDeclarations</key>
@@ -55,6 +59,30 @@
 					<string>musecred</string>
 				</array>
 			</dict>
+		</dict>
+	</array>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hans</string>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Muse Encrypted Credentials</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.misskey24.musecred</string>
+			</array>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>musecred</string>
+			</array>
 		</dict>
 	</array>
 	<key>UIFileSharingEnabled</key>

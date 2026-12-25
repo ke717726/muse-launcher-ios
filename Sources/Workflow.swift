@@ -9,7 +9,7 @@ import Foundation
 // text. Every step is visible and cancellable, and any failure stops
 // the run at that step for a retry / skip / abort decision.
 
-enum WorkflowCapability: String, Codable, CaseIterable, Equatable {
+enum WorkflowCapability: String, Codable, CaseIterable, Equatable, Sendable {
     case research
     case browser
     case writing
@@ -42,7 +42,7 @@ enum WorkflowCapability: String, Codable, CaseIterable, Equatable {
     var localizationKey: String { "workflow_capability_\(rawValue)" }
 }
 
-enum WorkflowNodeStatus: String, Codable, Equatable {
+enum WorkflowNodeStatus: String, Codable, Equatable, Sendable {
     case pending
     case ready
     case running
@@ -66,7 +66,7 @@ enum WorkflowNodeStatus: String, Codable, Equatable {
     var localizationKey: String { "workflow_node_\(rawValue)" }
 }
 
-enum WorkflowRunStatus: String, Codable, Equatable {
+enum WorkflowRunStatus: String, Codable, Equatable, Sendable {
     case draft
     case planning
     case planReview
@@ -92,20 +92,20 @@ enum WorkflowRunStatus: String, Codable, Equatable {
 /// Which automated step the engine is currently performing. Persisted
 /// so a run interrupted by relaunch can resume at the right place
 /// instead of re-sending a message blindly.
-enum WorkflowPhase: String, Codable, Equatable {
+enum WorkflowPhase: String, Codable, Equatable, Sendable {
     case planning
     case executing
     case reviewing
     case replanning
 }
 
-enum WorkflowVerdict: String, Codable, Equatable {
+enum WorkflowVerdict: String, Codable, Equatable, Sendable {
     case pass
     case rework
     case replan
 }
 
-struct WorkflowNode: Identifiable, Codable, Equatable {
+struct WorkflowNode: Identifiable, Codable, Equatable, Sendable {
     /// Planner-supplied stable id (sanitized, unique within the run).
     var id: String
     var title: String
@@ -178,8 +178,8 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
 
 /// A point where the engine stopped and needs a user decision.
 /// Persisted with the run so the decision survives relaunch.
-struct WorkflowAttention: Codable, Equatable {
-    enum Kind: String, Codable, Equatable {
+struct WorkflowAttention: Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Equatable, Sendable {
         /// Planner reply could not be parsed into a DAG.
         case planParseFailed
         /// Composer already holds an unrelated draft.
@@ -212,7 +212,7 @@ struct WorkflowAttention: Codable, Equatable {
     var createdAt: Date = Date()
 }
 
-struct WorkflowRun: Identifiable, Codable, Equatable {
+struct WorkflowRun: Identifiable, Codable, Equatable, Sendable {
     var id: UUID = UUID()
     var title: String
     var task: String
@@ -266,7 +266,7 @@ struct WorkflowRun: Identifiable, Codable, Equatable {
     }
 }
 
-struct WorkflowTemplate: Identifiable, Codable, Equatable {
+struct WorkflowTemplate: Identifiable, Codable, Equatable, Sendable {
     var id: UUID = UUID()
     var name: String
     var task: String
@@ -279,7 +279,7 @@ struct WorkflowTemplate: Identifiable, Codable, Equatable {
 /// Capability circuit breaker: after repeated failures the same
 /// account stops receiving nodes of that capability for a cooldown;
 /// the node itself returns to the pool with no penalty.
-struct WorkflowBreaker: Codable, Equatable {
+struct WorkflowBreaker: Codable, Equatable, Sendable {
     var accountID: UUID
     var capability: WorkflowCapability
     var cooldownUntil: Date
@@ -386,14 +386,25 @@ enum WorkflowPlanParser {
                     dependencies.append(dep)
                 }
             }
+            guard dependencies.count <= maxNodes + 64 else {
+                return .failure(ParseFailure(message: "bad_dependency"))
+            }
+            // Over-long fields fail the parse instead of being
+            // silently truncated into a different task.
+            guard title.count <= 200,
+                  instructions.count <= maxTextLength,
+                  acceptance.count <= 2_000,
+                  role.count <= 80 else {
+                return .failure(ParseFailure(message: "field_too_long"))
+            }
             nodes.append(WorkflowNode(
                 id: id,
-                title: String(title.prefix(200)),
-                instructions: String(instructions.prefix(maxTextLength)),
-                acceptance: String(acceptance.prefix(2_000)),
+                title: title,
+                instructions: instructions,
+                acceptance: acceptance,
                 capability: capability,
                 dependencies: dependencies,
-                suggestedRole: String(role.prefix(80))
+                suggestedRole: role
             ))
         }
 
@@ -432,12 +443,21 @@ enum WorkflowPlanParser {
     /// single id, a comma/semicolon separated string, a numeric id,
     /// or {"id": ...} objects. Returns nil when any part is present
     /// but unreadable, so the caller fails instead of dropping it.
-    private static func dependencyIDs(from value: Any) -> [String]? {
+    private static func dependencyIDs(
+        from value: Any, depth: Int = 0
+    ) -> [String]? {
+        // Planner JSON is untrusted: nested arrays/objects
+        // recursed without bound, and a huge dependency list
+        // made the dedupe scan quadratic.
+        guard depth <= 8 else { return nil }
         switch value {
         case let list as [Any]:
+            guard list.count <= 128 else { return nil }
             var result: [String] = []
             for item in list {
-                guard let parsed = dependencyIDs(from: item) else { return nil }
+                guard let parsed = dependencyIDs(
+                    from: item, depth: depth + 1
+                ) else { return nil }
                 for dep in parsed where !result.contains(dep) {
                     result.append(dep)
                 }
@@ -446,11 +466,12 @@ enum WorkflowPlanParser {
         case let object as [String: Any]:
             for key in ["id", "key", "node_id", "nodeId", "name"] {
                 if let raw = object[key] {
-                    return dependencyIDs(from: raw)
+                    return dependencyIDs(from: raw, depth: depth + 1)
                 }
             }
             return nil
         case let string as String:
+            guard string.count <= 4096 else { return nil }
             let parts = string
                 .split(whereSeparator: { ",;、\n".contains($0) })
                 .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -495,7 +516,8 @@ enum WorkflowPlanParser {
             return true
         }
         if let mapValue = root["dependencies"] {
-            guard let map = mapValue as? [String: Any] else { return false }
+            guard let map = mapValue as? [String: Any],
+                  map.count <= 128 else { return false }
             for (rawNodeID, value) in map {
                 guard let nodeID = sanitizeID(rawNodeID),
                       let deps = dependencyIDs(from: value) else {
@@ -508,7 +530,8 @@ enum WorkflowPlanParser {
         }
         for key in ["edges", "links", "connections"] {
             guard let value = root[key] else { continue }
-            guard let edges = value as? [Any] else { return false }
+            guard let edges = value as? [Any],
+                  edges.count <= 512 else { return false }
             for edge in edges {
                 if let pair = edge as? [Any] {
                     guard pair.count == 2,
@@ -563,20 +586,39 @@ enum WorkflowPlanParser {
     }
 
     /// Three-colour DFS cycle check over in-graph edges.
+    /// Iterative and duplicate-tolerant: the old recursive
+    /// version trapped on duplicate ids
+    /// (Dictionary(uniqueKeysWithValues:)) and could stack-
+    /// overflow on a long dependency chain from a corrupt
+    /// persisted run. Duplicate ids count as a cycle-class
+    /// failure (true) so callers reject the graph.
     static func hasCycle(nodes: [WorkflowNode]) -> Bool {
-        let byID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
-        var state: [String: Int] = [:] // 0 unvisited, 1 in stack, 2 done
-        func visit(_ id: String) -> Bool {
-            state[id] = 1
-            for dep in byID[id]?.dependencies ?? [] where byID[dep] != nil {
-                if state[dep] == 1 { return true }
-                if state[dep] == nil, visit(dep) { return true }
-            }
-            state[id] = 2
-            return false
+        guard nodes.count <= 1_000 else { return true }
+        var byID: [String: WorkflowNode] = [:]
+        for node in nodes {
+            guard byID[node.id] == nil else { return true }
+            byID[node.id] = node
         }
+        var state: [String: Int] = [:] // 1 in stack, 2 done
         for node in nodes where state[node.id] == nil {
-            if visit(node.id) { return true }
+            var stack: [(id: String, childIndex: Int)] = [(node.id, 0)]
+            state[node.id] = 1
+            while let top = stack.last {
+                let deps = (byID[top.id]?.dependencies ?? [])
+                    .filter { byID[$0] != nil }
+                if top.childIndex < deps.count {
+                    stack[stack.count - 1].childIndex += 1
+                    let dep = deps[top.childIndex]
+                    if state[dep] == 1 { return true }
+                    if state[dep] == nil {
+                        state[dep] = 1
+                        stack.append((dep, 0))
+                    }
+                } else {
+                    state[top.id] = 2
+                    stack.removeLast()
+                }
+            }
         }
         return false
     }
@@ -599,9 +641,20 @@ enum WorkflowPlanParser {
                 || node.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return "empty_node"
             }
+            if node.title.count > 200
+                || node.instructions.count > maxTextLength
+                || node.acceptance.count > 2_000
+                || node.suggestedRole.count > 80 {
+                return "field_too_long"
+            }
         }
         let known = seen.union(allowedExternalIDs)
         for node in nodes {
+            guard node.dependencies.count <= maxNodes + 64,
+                  Set(node.dependencies).count
+                      == node.dependencies.count else {
+                return "bad_dependency"
+            }
             for dep in node.dependencies where dep == node.id || !known.contains(dep) {
                 return "bad_dependency"
             }
@@ -745,6 +798,16 @@ enum WorkflowPlanParser {
     /// (last one wins, replies often end with the payload), then the
     /// outermost brace/bracket span.
     static func extractJSONText(from text: String) -> String? {
+        // Long replies put the JSON payload at the end; searching
+        // only the head silently lost it. Search the tail first
+        // when the reply exceeds the cap.
+        if text.count > 200_000 {
+            if let tail = extractJSONText(
+                from: String(text.suffix(200_000))
+            ) {
+                return tail
+            }
+        }
         let capped = String(text.prefix(200_000))
         var blocks: [String] = []
         var searchStart = capped.startIndex
@@ -818,7 +881,8 @@ enum WorkflowPlanParser {
                !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return value
             }
-            if let number = object[key] as? NSNumber {
+            if let number = object[key] as? NSNumber,
+               CFGetTypeID(number as CFTypeRef) != CFBooleanGetTypeID() {
                 return number.stringValue
             }
         }
@@ -840,7 +904,7 @@ enum WorkflowPrompts {
             请把下面的总任务拆解成一个可执行的子任务图。每个子任务之后会由不同的执行者独立完成，并由另一位审查者按验收标准盲审，所以每个子任务的说明必须自包含、验收标准必须可核查。
 
             总任务：
-            \(task)
+            \(String(task.prefix(20_000)))
 
             输出要求（务必遵守）：
             1. 只输出一个 JSON 代码块，不要输出任何其他文字。
@@ -856,7 +920,7 @@ enum WorkflowPrompts {
         Break the overall task below into an executable graph of subtasks. Each subtask will later be done independently by a different executor and blind-reviewed by another reviewer against its acceptance criteria, so every subtask description must be self-contained and every acceptance criterion must be checkable.
 
         Overall task:
-        \(task)
+        \(String(task.prefix(20_000)))
 
         Output rules (follow exactly):
         1. Output exactly one JSON code block and nothing else.
@@ -884,13 +948,13 @@ enum WorkflowPrompts {
             一个多账号工作流执行到一半需要调整剩余计划。已完成并固化的节点不要重做、不要在新图中重复定义；新节点可以依赖这些已完成节点的 id。
 
             总任务：
-            \(task)
+            \(String(task.prefix(20_000)))
 
             已完成节点：
             \(committedText)
 
-            出问题的节点：\(problemNode.id)「\(problemNode.title)」
-            节点说明：\(problemNode.instructions)
+            出问题的节点：\(String(problemNode.id.prefix(64)))「\(String(problemNode.title.prefix(200)))」
+            节点说明：\(String(problemNode.instructions.prefix(8_000)))
             审查意见：\(criticReason.isEmpty ? "（无）" : criticReason)
 
             输出要求（务必遵守）：
@@ -906,13 +970,13 @@ enum WorkflowPrompts {
         A multi-account workflow needs its remaining plan revised mid-run. Completed nodes are locked: do not redo them and do not redefine them in the new graph; new nodes may depend on their ids.
 
         Overall task:
-        \(task)
+        \(String(task.prefix(20_000)))
 
         Completed nodes:
         \(committedText)
 
-        Problem node: \(problemNode.id) "\(problemNode.title)"
-        Node instructions: \(problemNode.instructions)
+        Problem node: \(String(problemNode.id.prefix(64))) "\(String(problemNode.title.prefix(200)))"
+        Node instructions: \(String(problemNode.instructions.prefix(8_000)))
         Reviewer feedback: \(criticReason.isEmpty ? "(none)" : criticReason)
 
         Output rules (follow exactly):
@@ -932,28 +996,41 @@ enum WorkflowPrompts {
     ) -> String {
         var upstreamText = ""
         if !upstream.isEmpty {
-            let parts = upstream.map { item -> String in
+            let parts = upstream.prefix(30).map { item -> String in
                 let body = item.output.isEmpty ? item.summary : item.output
-                return "### \(item.title)\n\(String(body.prefix(6_000)))"
+                let excerpt = String(body.prefix(6_000))
+                let note = body.count > 6_000
+                    ? (chinese
+                        ? "\n[上游产出共 \(body.count) 字，此处仅节录前 6000 字]"
+                        : "\n[Upstream output is \(body.count) characters; excerpt of first 6000 only]")
+                    : ""
+                return "### \(item.title)\n\(excerpt)\(note)"
             }
             upstreamText = (chinese ? "\n上游产出（供参考，不要复述全文）：\n" : "\nUpstream output (for reference; do not repeat it in full):\n")
                 + parts.joined(separator: "\n\n") + "\n"
         }
-        let feedback = node.reworkFeedback.isEmpty
+        let taskExcerpt = String(task.prefix(2_000))
+            + (task.count > 2_000
+                ? (chinese
+                    ? "\n[总任务共 \(task.count) 字，此处仅节录前 2000 字]"
+                    : "\n[Overall task is \(task.count) characters; excerpt of first 2000 only]")
+                : "")
+        let feedbackText = String(node.reworkFeedback.prefix(2_000))
+        let feedback = feedbackText.isEmpty
             ? ""
             : (chinese
-                ? "\n上一版审查意见（必须逐条修正）：\n\(node.reworkFeedback)\n"
-                : "\nReviewer feedback on the previous attempt (address every point):\n\(node.reworkFeedback)\n")
+                ? "\n上一版审查意见（必须逐条修正）：\n\(feedbackText)\n"
+                : "\nReviewer feedback on the previous attempt (address every point):\n\(feedbackText)\n")
         if chinese {
             return """
             \(marker) 子任务执行
             你正在完成一个大任务中的一个子任务。只做这个子任务，不要扩展到其他部分。
 
-            总任务背景：\(String(task.prefix(2_000)))
+            总任务背景：\(taskExcerpt)
 
-            子任务：\(node.title)
-            执行说明：\(node.instructions)
-            验收标准：\(node.acceptance.isEmpty ? "完整、准确地完成执行说明" : node.acceptance)
+            子任务：\(String(node.title.prefix(200)))
+            执行说明：\(String(node.instructions.prefix(8_000)))
+            验收标准：\(node.acceptance.isEmpty ? "完整、准确地完成执行说明" : String(node.acceptance.prefix(2_000)))
             \(upstreamText)\(feedback)
             交付要求：
             1. 先给出完整产出正文。
@@ -965,11 +1042,11 @@ enum WorkflowPrompts {
         \(marker) Subtask execution
         You are completing one subtask of a larger task. Do only this subtask; do not expand into other parts.
 
-        Overall task background: \(String(task.prefix(2_000)))
+        Overall task background: \(taskExcerpt)
 
-        Subtask: \(node.title)
-        Instructions: \(node.instructions)
-        Acceptance criteria: \(node.acceptance.isEmpty ? "Complete the instructions fully and accurately" : node.acceptance)
+        Subtask: \(String(node.title.prefix(200)))
+        Instructions: \(String(node.instructions.prefix(8_000)))
+        Acceptance criteria: \(node.acceptance.isEmpty ? "Complete the instructions fully and accurately" : String(node.acceptance.prefix(2_000)))
         \(upstreamText)\(feedback)
         Delivery rules:
         1. Give the full deliverable first.
@@ -979,6 +1056,16 @@ enum WorkflowPrompts {
     }
 
     static func criticPrompt(node: WorkflowNode, chinese: Bool) -> String {
+        let outputExcerpt: String
+        if node.output.count > 24_000 {
+            let note = chinese
+                ? "\n[产出共 \(node.output.count) 字，中间部分已省略；若无法据此核查验收标准，请判 REWORK 并说明，不要 PASS]\n"
+                : "\n[Deliverable is \(node.output.count) characters; the middle is omitted. If acceptance cannot be verified from this excerpt, verdict REWORK, not PASS.]\n"
+            outputExcerpt = String(node.output.prefix(16_000))
+                + note + String(node.output.suffix(8_000))
+        } else {
+            outputExcerpt = node.output
+        }
         // Blind review: acceptance criteria + deliverable only. No
         // executor identity, no upstream process, no overall chatter.
         if chinese {
@@ -986,12 +1073,12 @@ enum WorkflowPrompts {
             \(marker) 独立审查
             请独立审查下面这份子任务产出是否达到验收标准。只依据验收标准和产出本身判断，不要假设执行过程。
 
-            子任务：\(node.title)
-            执行说明：\(node.instructions)
-            验收标准：\(node.acceptance.isEmpty ? "完整、准确地完成执行说明" : node.acceptance)
+            子任务：\(String(node.title.prefix(200)))
+            执行说明：\(String(node.instructions.prefix(8_000)))
+            验收标准：\(node.acceptance.isEmpty ? "完整、准确地完成执行说明" : String(node.acceptance.prefix(2_000)))
 
             待审查产出：
-            \(String(node.output.prefix(24_000)))
+            \(outputExcerpt)
 
             输出要求（务必遵守）：
             1. 只输出一个 JSON 代码块，不要输出任何其他文字。
@@ -1003,12 +1090,12 @@ enum WorkflowPrompts {
         \(marker) Independent review
         Independently review whether the subtask deliverable below meets its acceptance criteria. Judge only from the criteria and the deliverable itself; do not assume anything about how it was produced.
 
-        Subtask: \(node.title)
-        Instructions: \(node.instructions)
-        Acceptance criteria: \(node.acceptance.isEmpty ? "Complete the instructions fully and accurately" : node.acceptance)
+        Subtask: \(String(node.title.prefix(200)))
+        Instructions: \(String(node.instructions.prefix(8_000)))
+        Acceptance criteria: \(node.acceptance.isEmpty ? "Complete the instructions fully and accurately" : String(node.acceptance.prefix(2_000)))
 
         Deliverable under review:
-        \(String(node.output.prefix(24_000)))
+        \(outputExcerpt)
 
         Output rules (follow exactly):
         1. Output exactly one JSON code block and nothing else.
@@ -1044,8 +1131,8 @@ enum WorkflowPrompts {
             ? "总任务：\(taskExcerpt)\(taskNote)"
             : "Overall task: \(taskExcerpt)\(taskNote)")
         lines.append("")
-        for node in run.nodes {
-            lines.append("## \(String(node.title.prefix(200)))（\(node.id)）")
+        for node in run.nodes.prefix(100) {
+            lines.append("## \(String(node.title.prefix(200)))（\(String(node.id.prefix(64)))）")
             let executor = accountName(node.executorAccountID)
             let critic = accountName(node.criticAccountID)
             if chinese {

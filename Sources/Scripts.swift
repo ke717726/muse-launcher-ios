@@ -10,12 +10,50 @@ enum InjectedScripts {
       if (window.__mlIME) return;
       var ime = { composing: false, lastCompositionEndAt: 0 };
       window.__mlIME = ime;
-      try {
-        document.addEventListener("compositionstart", function () { ime.composing = true; }, true);
-        document.addEventListener("compositionend", function () {
+      // A compositionstart whose compositionend never arrives
+      // (focus stolen mid-composition, page re-render replacing
+      // the editor, WebContent hiccup) used to leave composing
+      // true for the life of the document: header-avatar repair,
+      // auto-approve and the fill scripts then deferred forever.
+      // Reset on blur/focusout of the composing element, on
+      // page hide, and after 20s without a compositionupdate
+      // (an actively composing user emits updates; 20s of
+      // silence is a stuck state, not a long composition).
+      var target = null;
+      var timer = null;
+      function reset() {
+        if (timer) { clearTimeout(timer); timer = null; }
+        target = null;
+        if (ime.composing) {
           ime.composing = false;
           ime.lastCompositionEndAt = Date.now();
+        }
+      }
+      function armTimer() {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(reset, 20000);
+      }
+      try {
+        document.addEventListener("compositionstart", function (event) {
+          ime.composing = true;
+          target = event.target || null;
+          armTimer();
         }, true);
+        document.addEventListener("compositionupdate", function () {
+          if (ime.composing) armTimer();
+        }, true);
+        document.addEventListener("compositionend", reset, true);
+        document.addEventListener("focusout", function (event) {
+          if (ime.composing && target && event.target === target) reset();
+        }, true);
+        document.addEventListener("blur", function (event) {
+          if (ime.composing && (!target || event.target === target)) reset();
+        }, true);
+        document.addEventListener("visibilitychange", function () {
+          if (document.hidden) reset();
+        }, true);
+        window.addEventListener("pagehide", reset, true);
+        window.addEventListener("blur", reset, true);
       } catch (e) {}
     })();
     """
@@ -28,23 +66,27 @@ enum InjectedScripts {
     /// http is upgraded to https by the navigation delegate
     /// (ATS grants no exception -- see URLPolicy).
     ///
-    /// Host boundary: muse.ai keeps the original behaviour,
-    /// including programmatic anchor.click() (the app itself
-    /// generates the blob after a tap elsewhere). External
-    /// https main frames are now covered too, but only for a
+    /// Host boundary: every host, muse.ai included, needs a
     /// download the user actually asked for: a trusted click
-    /// on the anchor, or a programmatic click within 15 s of
-    /// a trusted pointer/key gesture (the common
-    /// tap-export -> generate-blob -> anchor.click() flow).
-    /// One external download consumes the gesture, so a page
-    /// cannot turn one tap into a stream of downloads; an
-    /// untrusted click with no recent gesture is blocked
-    /// outright instead of falling through to a native
-    /// WKDownload attempt. Subframes never install the hook
+    /// on the anchor, or a programmatic click shortly after a
+    /// trusted pointer gesture (the common tap-export ->
+    /// generate-blob -> anchor.click() flow; 60 s on muse.ai
+    /// where generation can be slow, 15 s external). Muse
+    /// programmatic clicks used to be unlimited, so page
+    /// script could stream 32 MiB blob downloads with no
+    /// gesture at all. One external download consumes the
+    /// gesture; muse.ai allows up to 3 per gesture (download
+    /// -all flows). On top of the gesture gate: at most one
+    /// send per second, 5 per minute, and the same href+name
+    /// is deduped for 10 s, so even a gestured page cannot
+    /// turn one tap into a download stream. An untrusted
+    /// click with no recent gesture is blocked outright
+    /// instead of falling through to a native WKDownload
+    /// attempt. Subframes never install the hook
     /// (forMainFrameOnly at injection, re-checked here), and
     /// blob: URLs must belong to this page's own origin.
-    /// Native side enforces the same 32 MiB cap, accepts
-    /// messages only from an https main frame, and allows a
+    /// Native side enforces the same 32 MiB cap, a begin rate
+    /// limit, messages only from an https main frame, and a
     /// single concurrent external transfer.
     ///
     /// Failure handling: fetch() resolving is not success --
@@ -67,8 +109,16 @@ enum InjectedScripts {
       var MAX_SIZE = 32 * 1024 * 1024;
       var CHUNK_SIZE = 384 * 1024;
       var GESTURE_WINDOW_MS = 15 * 1000;
+      var MUSE_GESTURE_WINDOW_MS = 60 * 1000;
+      var MAX_SENDS_PER_MINUTE = 5;
+      var MIN_SEND_INTERVAL_MS = 1000;
+      var DEDUPE_WINDOW_MS = 10 * 1000;
       var RETRY_TTL_MS = 2 * 60 * 1000;
       var lastTrustedGestureAt = 0;
+      var lastPointerDownAt = 0;
+      var gestureDownloadCount = 0;
+      var sendTimestamps = [];
+      var recentSendKeys = {};
       var pendingRetry = null;
       function handler() {
         try { return window.webkit.messageHandlers.mlDownload; }
@@ -79,19 +129,39 @@ enum InjectedScripts {
         if (h) h.postMessage(message);
       }
       function noteGesture(event) {
-        if (event && event.isTrusted) {
-          lastTrustedGestureAt = Date.now();
+        if (!event || !event.isTrusted) return;
+        var now = Date.now();
+        if (event.type === "pointerdown") {
+          // A genuinely new gesture refills the per-gesture
+          // download budget. The click that completes the
+          // same tap must not refill it again (a long press
+          // over 1s used to) nor restart the gesture window:
+          // pointerdown starts the one budget/window pair
+          // that every download from this tap draws from.
+          if (now - lastTrustedGestureAt > 1000) {
+            gestureDownloadCount = 0;
+          }
+          lastPointerDownAt = now;
+          lastTrustedGestureAt = now;
+        } else if (event.type === "click"
+            && now - lastPointerDownAt > 1000) {
+          // Keyboard-activated click (no pointerdown): it is
+          // its own gesture, with its own budget/window.
+          gestureDownloadCount = 0;
+          lastTrustedGestureAt = now;
         }
       }
       // Capture on document, registered at documentStart
-      // before page script: a tap/keypress is recorded even
-      // if the page later stops the event propagating.
+      // before page script: a tap is recorded even if the
+      // page later stops the event propagating. No keydown
+      // listener: capture-phase key handling stalls IME
+      // composition on iOS 17, and a keyboard-activated
+      // download link still produces a trusted click.
       document.addEventListener("pointerdown", noteGesture, true);
-      document.addEventListener("keydown", noteGesture, true);
       document.addEventListener("click", noteGesture, true);
-      function hasRecentGesture() {
+      function hasRecentGesture(windowMs) {
         return lastTrustedGestureAt > 0
-          && Date.now() - lastTrustedGestureAt <= GESTURE_WINDOW_MS;
+          && Date.now() - lastTrustedGestureAt <= windowMs;
       }
       function toBase64(bytes) {
         // Slice size must be a multiple of 3, or btoa pads each
@@ -152,10 +222,18 @@ enum InjectedScripts {
           if (e && e.code === "tooLarge") {
             post({ type: "error", id: id, code: "tooLarge" });
           } else {
-            pendingRetry = {
-              href: href, name: name || "",
-              expiresAt: Date.now() + RETRY_TTL_MS
-            };
+            // First failure wins the retry slot: a second
+            // concurrent failure must not overwrite (or a
+            // concurrent success below clear) the download
+            // the native alert is about to offer to retry.
+            if (!pendingRetry
+                || Date.now() > pendingRetry.expiresAt) {
+              pendingRetry = {
+                id: id, href: href, name: name || "",
+                expiresAt: Date.now() + RETRY_TTL_MS
+              };
+              if (href.length > 8 * 1024 * 1024) pendingRetry = null;
+            }
             post({
               type: "error", id: id,
               code: (e && e.code) || "fetchFailed",
@@ -164,10 +242,19 @@ enum InjectedScripts {
           }
           return;
         }
-        pendingRetry = null;
+        if (pendingRetry && pendingRetry.id === id) {
+          pendingRetry = null;
+        }
         try {
           post({
-            type: "begin", id: id, name: name || "",
+            type: "begin", id: id,
+            // Page-supplied download name: strip any path,
+            // control and bidi-override characters before it
+            // reaches native file handling.
+            name: (name || "")
+              .replace(/^.*[\\/]/, "")
+              .replace(/[\\u0000-\\u001f\\u007f\\u202a-\\u202e\\u2066-\\u2069]/g, "")
+              .substring(0, 255),
             mime: blob.type || "", size: blob.size
           });
           var seq = 0;
@@ -179,25 +266,45 @@ enum InjectedScripts {
               data: toBase64(new Uint8Array(buffer))
             });
             seq += 1;
+            if (seq > 10000) throw new Error("tooManyChunks");
           }
           post({ type: "end", id: id });
         } catch (e) {
           // Begin may already have reached native code; the
           // error aborts that partial transfer, and the
           // retained retry starts a fresh one.
-          pendingRetry = {
-            href: href, name: name || "",
-            expiresAt: Date.now() + RETRY_TTL_MS
-          };
+          if (!pendingRetry
+              || Date.now() > pendingRetry.expiresAt) {
+            pendingRetry = {
+              id: id, href: href, name: name || "",
+              expiresAt: Date.now() + RETRY_TTL_MS
+            };
+          }
           post({ type: "error", id: id, code: "fetchFailed" });
         }
       }
       window.__mlRetryFailedDownload = function () {
         var pending = pendingRetry;
-        pendingRetry = null;
         if (!pending || Date.now() > pending.expiresAt) {
+          pendingRetry = null;
           return false;
         }
+        // Same rate budget as a fresh send: the retry entry
+        // point is page-visible, so it must not become a
+        // budget-free second channel. A rate-limited retry
+        // keeps its slot for a later native-alert tap.
+        var now = Date.now();
+        sendTimestamps = sendTimestamps.filter(function (at) {
+          return now - at < 60000;
+        });
+        if (sendTimestamps.length >= MAX_SENDS_PER_MINUTE
+            || (sendTimestamps.length > 0
+                && now - sendTimestamps[sendTimestamps.length - 1]
+                    < MIN_SEND_INTERVAL_MS)) {
+          return false;
+        }
+        sendTimestamps.push(now);
+        pendingRetry = null;
         send(pending.href, pending.name);
         return true;
       };
@@ -219,13 +326,64 @@ enum InjectedScripts {
           return "ignore";
         }
         if (!handler()) return "ignore";
-        if (!isMuseHost && !trustedDirectClick
-            && !hasRecentGesture()) {
-          return "blocked";
+        if (!trustedDirectClick) {
+          if (isMuseHost) {
+            if (!hasRecentGesture(MUSE_GESTURE_WINDOW_MS)
+                || gestureDownloadCount >= 3) {
+              return "blocked";
+            }
+          } else if (!hasRecentGesture(GESTURE_WINDOW_MS)) {
+            return "blocked";
+          }
         }
         if (isBlob && href.length > 8192) return "blocked";
-        // One external download per gesture.
-        if (!isMuseHost) lastTrustedGestureAt = 0;
+        var name = anchor.getAttribute("download") || "";
+        var now = Date.now();
+        // Same-URL dedupe: identical href+name within the
+        // window is a repeat (double-fired click handler, or
+        // a loop), not a second user request. The key uses
+        // length + head/tail so a multi-MB data: href is
+        // never copied whole into the map.
+        var dedupeKey = href.length + ":"
+          + href.substring(0, 64) + ":"
+          + href.substring(Math.max(0, href.length - 64))
+          + ":" + name;
+        if (recentSendKeys[dedupeKey]
+            && now - recentSendKeys[dedupeKey] < DEDUPE_WINDOW_MS) {
+          return "blocked";
+        }
+        // Rate limit across all hosts, gestured or not.
+        sendTimestamps = sendTimestamps.filter(function (at) {
+          return now - at < 60000;
+        });
+        if (sendTimestamps.length >= MAX_SENDS_PER_MINUTE
+            || (sendTimestamps.length > 0
+                && now - sendTimestamps[sendTimestamps.length - 1]
+                    < MIN_SEND_INTERVAL_MS)) {
+          return "blocked";
+        }
+        // Consume/record before the size check below so an
+        // oversized-data error loop is deduped/rate-limited
+        // too, not just successful sends:
+        // one external download per gesture, up to three
+        // muse.ai downloads per gesture.
+        // A trusted direct click draws from the same budget
+        // as a programmatic one: exempting it let one tap
+        // yield 1 direct + 3 programmatic muse.ai downloads
+        // (or 1 direct + 1 programmatic external) against a
+        // stated budget of 3 (or 1) per gesture.
+        if (isMuseHost) gestureDownloadCount += 1;
+        else lastTrustedGestureAt = 0;
+        sendTimestamps.push(now);
+        recentSendKeys[dedupeKey] = now;
+        var keys = Object.keys(recentSendKeys);
+        if (keys.length > 50) {
+          for (var i = 0; i < keys.length; i++) {
+            if (now - recentSendKeys[keys[i]] >= DEDUPE_WINDOW_MS) {
+              delete recentSendKeys[keys[i]];
+            }
+          }
+        }
         // Base64 data: expands 4/3; percent-encoded data:
         // expands up to 3x, so its href may legitimately be
         // longer for the same decoded size.
@@ -243,7 +401,7 @@ enum InjectedScripts {
           });
           return "handled";
         }
-        send(href, anchor.getAttribute("download") || "");
+        send(href, name);
         return "handled";
       }
       document.addEventListener("click", function (event) {
@@ -290,7 +448,8 @@ enum InjectedScripts {
               var value = {};
               if (raw) {
                 try { value = JSON.parse(decodeURIComponent(raw)) || {}; } catch (e) { value = {}; }
-                if (typeof value !== "object" || value === null) value = {};
+                if (typeof value !== "object" || value === null
+                    || Array.isArray(value)) value = {};
               }
               value.mode = mode;
               var encoded = encodeURIComponent(JSON.stringify(value));
@@ -605,7 +764,15 @@ enum InjectedScripts {
     /// paused while the document is hidden, while IME composition
     /// is active, and for a short window after each input event
     /// (scanning mid-keystroke stalls the iOS 17 keyboard); a
-    /// merely-focused composer only throttles scans. Candidates
+    /// merely-focused composer only throttles scans. The one
+    /// exception is the short menu window after our own verified
+    /// review/menu tap: its rescan is exempt from the editing
+    /// throttle (3s, longer than the 2.5s menu window, so the
+    /// throttle otherwise ate the whole window and the menu's
+    /// Allow was never tapped) and retries inside the window
+    /// instead of waiting for the mutation debounce / interval,
+    /// which can both land after the window expires. The IME /
+    /// input pause still applies inside the window. Candidates
     /// are filtered by label first — visibility (layout) and
     /// approval-context checks run only for label matches.
     static let autoApproveStartScript = """
@@ -624,6 +791,21 @@ enum InjectedScripts {
         // tapped; a portal menu loses the card text, so its items
         // inherit this tier instead of qualifying on label alone.
         menuRisk: "unknown",
+        // Context binding for that inheritance: only a menu
+        // element that did not exist before our tap, on the
+        // same URL, inside the short window, and only for one
+        // grant tap. The old bare 6s window let any unrelated
+        // menu the page (or user) opened in those 6 seconds
+        // inherit the tier, and a menu item could re-arm it.
+        menuPreExisting: null,
+        menuURL: "",
+        // Pending in-window rescan (see scheduleMenuRetry), so a
+        // throttled/paused scan retries before the menu window
+        // expires instead of dropping the menu's Allow.
+        menuRetry: null,
+        compositionTarget: null,
+        compositionTimer: null,
+        compositionBlur: null,
         attempts: new WeakMap(),
         firstSeen: new WeakMap(),
         composing: false,
@@ -775,9 +957,14 @@ enum InjectedScripts {
       // ancestor text is a superset, so widening can only add risk
       // signals, and high risk wins in riskOf.
       function approvalCard(el) {
-        if (Date.now() < state.allowMenuUntil &&
-            el.closest('[role="menu"], [data-radix-popper-content-wrapper]')) {
-          return { text: "", risk: state.menuRisk || "unknown", viaMenu: true };
+        if (Date.now() < state.allowMenuUntil
+            && location.href === state.menuURL) {
+          var menuEl = el.closest(
+            '[role="menu"], [data-radix-popper-content-wrapper]');
+          if (menuEl && !(state.menuPreExisting
+                && state.menuPreExisting.has(menuEl))) {
+            return { text: "", risk: state.menuRisk || "unknown", viaMenu: true };
+          }
         }
         // The button's own attributes never qualify it: an
         // aria-label like "Allow permission" would otherwise
@@ -870,15 +1057,38 @@ enum InjectedScripts {
         if (window.__mlIME && window.__mlIME.composing) return true;
         return Date.now() - state.lastInputAt < 1500;
       }
-      state.compositionStart = function () { state.composing = true; };
-      state.compositionEnd = function () {
+      // Same stuck-composition reset as the IME tracker: a
+      // compositionend that never arrives must not pause the
+      // scanner for the life of the document.
+      function resetComposing() {
+        if (state.compositionTimer) {
+          clearTimeout(state.compositionTimer);
+          state.compositionTimer = null;
+        }
+        state.compositionTarget = null;
         state.composing = false;
         state.lastInputAt = Date.now();
+      }
+      state.compositionStart = function (event) {
+        state.composing = true;
+        state.compositionTarget = event.target || null;
+        if (state.compositionTimer) clearTimeout(state.compositionTimer);
+        state.compositionTimer = setTimeout(resetComposing, 20000);
+      };
+      state.compositionEnd = resetComposing;
+      state.compositionBlur = function (event) {
+        if (state.composing
+            && (!state.compositionTarget
+                || event.target === state.compositionTarget)) {
+          resetComposing();
+        }
       };
       state.inputHandler = function () { state.lastInputAt = Date.now(); };
       try {
         document.addEventListener("compositionstart", state.compositionStart, true);
         document.addEventListener("compositionend", state.compositionEnd, true);
+        document.addEventListener("focusout", state.compositionBlur, true);
+        document.addEventListener("blur", state.compositionBlur, true);
         document.addEventListener("input", state.inputHandler, true);
       } catch (e) {}
 
@@ -942,17 +1152,58 @@ enum InjectedScripts {
         state.attempts.set(el, attempts + 1);
         state.lastTapAt = now;
         // A menu this verified tap opens may render in a portal
-        // without the card context; let its items qualify briefly,
-        // inheriting this card's risk tier (a high/unknown card's
-        // menu items still cannot auto-grant).
-        if (category === 4 ||
+        // without the card context; let its items qualify
+        // briefly, inheriting this card's risk tier (a
+        // high/unknown card's menu items still cannot
+        // auto-grant). Window is 2.5s (the post-tap rescan
+        // runs at 1050ms, past the 1s tap limit above, and
+        // scan() retries inside the window; portal menus
+        // render well inside it), bound to menus that appear
+        // after this tap on this URL. A via-menu tap consumes
+        // the inheritance and never re-arms it, so grants
+        // cannot chain menus.
+        if (card.viaMenu) {
+          state.allowMenuUntil = 0;
+          state.menuPreExisting = null;
+          state.menuURL = "";
+        } else if (category === 4 ||
             el.getAttribute("aria-haspopup") === "menu" ||
             el.getAttribute("aria-haspopup") === "true") {
-          state.allowMenuUntil = now + 6000;
+          var existing = document.querySelectorAll(
+            '[role="menu"], [data-radix-popper-content-wrapper]');
+          state.menuPreExisting = new WeakSet();
+          for (var m = 0; m < existing.length; m++) {
+            state.menuPreExisting.add(existing[m]);
+          }
+          state.menuURL = location.href;
+          state.allowMenuUntil = now + 2500;
           state.menuRisk = card.risk;
         }
         el.click();
         return true;
+      }
+
+      function menuWindowActive(now) {
+        return now < state.allowMenuUntil &&
+               location.href === state.menuURL;
+      }
+
+      // One pending rescan inside the menu window. Every other
+      // trigger can land after the 2.5s window expires (the 3s
+      // editing throttle, the 1.2s mutation debounce, the 4s
+      // interval), so a scan that is throttled, input-paused,
+      // tap-limited or simply too early for the portal menu to
+      // have rendered must retry before expiry or the menu's
+      // Allow is silently missed. A retry that would only land
+      // after expiry is not scheduled: the window is a risk
+      // bound, never extended to make a retry fit.
+      function scheduleMenuRetry(delay) {
+        if (state.menuRetry) return;
+        if (Date.now() + delay >= state.allowMenuUntil) return;
+        state.menuRetry = setTimeout(function () {
+          state.menuRetry = null;
+          scan();
+        }, Math.max(30, delay));
       }
 
       function scan() {
@@ -961,29 +1212,77 @@ enum InjectedScripts {
         // the interval tick and the post-tap rescan, which could
         // otherwise stack three full button scans back to back.
         var scanNow = Date.now();
-        if (scanNow - state.lastScanAt < 700) return;
-        state.lastScanAt = scanNow;
+        var menuActive = menuWindowActive(scanNow);
+        if (scanNow - state.lastScanAt < 700) {
+          if (menuActive) {
+            scheduleMenuRetry(state.lastScanAt + 720 - scanNow);
+          }
+          return;
+        }
+        // lastScanAt is stamped only once a scan actually runs
+        // (below): a scan bounced off the input pause or the
+        // editing throttle must not consume the 700ms slot, or
+        // the retry timed to the pause lifting bounces off the
+        // global throttle instead and can miss the menu window.
         // Fully paused while the user is actively typing /
-        // composing; the 2.5s interval (and the next mutation
+        // composing; the interval (and the next mutation
         // debounce) retries once input settles, so an approval
         // card that appears mid-typing is picked up right after.
-        if (inputPaused()) return;
+        // Inside the menu window the retry is timed to the
+        // pause lifting (or polled while composing, timer only,
+        // no scan work) so it still lands before expiry; the
+        // IME/input gate itself is never bypassed.
+        if (inputPaused()) {
+          if (menuActive) {
+            if (state.composing ||
+                (window.__mlIME && window.__mlIME.composing)) {
+              scheduleMenuRetry(150);
+            } else {
+              scheduleMenuRetry(state.lastInputAt + 1520 - scanNow);
+            }
+          }
+          return;
+        }
         if (isEditing()) {
           var editNow = Date.now();
-          if (editNow - state.lastEditingScanAt < 3000) return;
+          // The 3s editing throttle is longer than the 2.5s
+          // menu window, and the tap that armed the window ran
+          // in a scan that stamped lastEditingScanAt: applying
+          // the throttle here ate the whole window whenever the
+          // composer was focused (the common case). One
+          // in-window scan is exempt; it still stamps
+          // lastEditingScanAt, so ordinary scans after the
+          // window stay throttled as before.
+          if (!menuActive &&
+              editNow - state.lastEditingScanAt < 3000) return;
           state.lastEditingScanAt = editNow;
         }
+        state.lastScanAt = scanNow;
         state.labelCache = new WeakMap();
         state.contextCache = new WeakMap();
         var list = candidates();
-        var now = Date.now();
         for (var i = 0; i < list.length; i++) {
           var item = list[i];
           if (tap(item.el)) {
-            // After opening a menu, rescan shortly for its items
-            // (past the 700ms scan throttle above).
-            setTimeout(scan, 750);
+            // After opening a menu, rescan for its items past
+            // both the 700ms scan throttle and tap()'s 1s tap
+            // limit: at the old 750ms the menu item was found
+            // but tap() refused it as too soon after the
+            // menu-opening tap, and nothing rescheduled inside
+            // the window.
+            setTimeout(scan, 1050);
             return;
+          }
+        }
+        if (menuWindowActive(Date.now())) {
+          // Candidates existed but none could be tapped yet
+          // (tap limit / attempts), or the portal menu has not
+          // rendered its items yet: retry inside the window
+          // instead of waiting for a mutation or the interval.
+          if (list.length > 0) {
+            scheduleMenuRetry(state.lastTapAt + 1020 - Date.now());
+          } else {
+            scheduleMenuRetry(300);
           }
         }
       }
@@ -991,8 +1290,13 @@ enum InjectedScripts {
       function schedule() {
         if (state.debounce) clearTimeout(state.debounce);
         // Typing mutations land past the input-pause window
-        // instead of waking a scan that would only bounce off it.
-        state.debounce = setTimeout(scan, inputPaused() ? 1700 : 1200);
+        // instead of waking a scan that would only bounce off
+        // it. Inside the menu window a mutation is most likely
+        // the portal menu rendering, so land well before the
+        // window expires instead of 1.2s later.
+        var delay = inputPaused() ? 1700
+          : (menuWindowActive(Date.now()) ? 250 : 1200);
+        state.debounce = setTimeout(scan, delay);
       }
 
       state.observer = new MutationObserver(schedule);
@@ -1017,8 +1321,12 @@ enum InjectedScripts {
       if (state.observer) state.observer.disconnect();
       if (state.timer) clearInterval(state.timer);
       if (state.debounce) clearTimeout(state.debounce);
+      if (state.menuRetry) clearTimeout(state.menuRetry);
+      if (state.compositionTimer) clearTimeout(state.compositionTimer);
       try { if (state.compositionStart) document.removeEventListener("compositionstart", state.compositionStart, true); } catch (e) {}
       try { if (state.compositionEnd) document.removeEventListener("compositionend", state.compositionEnd, true); } catch (e) {}
+      try { if (state.compositionBlur) document.removeEventListener("focusout", state.compositionBlur, true); } catch (e) {}
+      try { if (state.compositionBlur) document.removeEventListener("blur", state.compositionBlur, true); } catch (e) {}
       try { if (state.inputHandler) document.removeEventListener("input", state.inputHandler, true); } catch (e) {}
       window.__mlAutoApprove = null;
     })();
@@ -1043,13 +1351,16 @@ enum InjectedScripts {
         observer: null,
         debounce: null,
         originalFetch: window.fetch,
-        originalEventSource: window.EventSource
+        originalEventSource: window.EventSource,
+        wrappedFetch: null,
+        wrappedEventSource: null,
+        snapshotFn: null
       };
       window.__mlTaskProbe = state;
       function touch() { state.lastActivityAt = Date.now(); }
       try {
         if (typeof state.originalFetch === "function") {
-          window.fetch = function () {
+          state.wrappedFetch = function () {
             state.inFlight += 1;
             touch();
             var result;
@@ -1060,19 +1371,41 @@ enum InjectedScripts {
               throw e;
             }
             if (result && typeof result.then === "function") {
-              return result.then(function (value) {
+              var settled = false;
+              function settle() {
+                if (settled) return;
+                settled = true;
                 state.inFlight = Math.max(0, state.inFlight - 1);
                 touch();
+              }
+              return result.then(function (value) {
+                // A long-lived event-stream fetch (idle SSE
+                // connection) is not a running task: settle
+                // on headers instead of counting it until
+                // the connection closes, which pinned the
+                // board at "running" for the page's life.
+                // Generation is still seen via the stop
+                // button / busy markers in the snapshot.
+                try {
+                  var type = value && value.headers
+                    ? (value.headers.get("content-type") || "")
+                    : "";
+                  if (type.indexOf("text/event-stream") !== -1) {
+                    settle();
+                    return value;
+                  }
+                } catch (e) {}
+                settle();
                 return value;
               }, function (error) {
-                state.inFlight = Math.max(0, state.inFlight - 1);
-                touch();
+                settle();
                 throw error;
               });
             }
             state.inFlight = Math.max(0, state.inFlight - 1);
             return result;
           };
+          window.fetch = state.wrappedFetch;
         }
       } catch (e) {}
       try {
@@ -1091,7 +1424,14 @@ enum InjectedScripts {
             }
             try {
               source.addEventListener("message", touch);
-              source.addEventListener("error", done);
+              // "error" also fires for a transient drop the
+              // browser auto-reconnects from; only a CLOSED
+              // source stops counting, or the count drained
+              // to zero while the stream was still live.
+              source.addEventListener("error", function () {
+                if (source.readyState === 2) done();
+                else touch();
+              });
               var originalClose = source.close.bind(source);
               source.close = function () { done(); return originalClose(); };
             } catch (e) {}
@@ -1101,6 +1441,7 @@ enum InjectedScripts {
           WrappedEventSource.CONNECTING = OriginalEventSource.CONNECTING;
           WrappedEventSource.OPEN = OriginalEventSource.OPEN;
           WrappedEventSource.CLOSED = OriginalEventSource.CLOSED;
+          state.wrappedEventSource = WrappedEventSource;
           window.EventSource = WrappedEventSource;
         }
       } catch (e) {}
@@ -1123,7 +1464,8 @@ enum InjectedScripts {
         try {
           var el = event.target && event.target.closest
             ? event.target.closest('button, [role="button"]') : null;
-          if (el && /(send|发送)/i.test(labelOf(el))) {
+          if (el && /^(send|send message|submit|发送|发送消息)$/i
+                .test(labelOf(el))) {
             state.lastSendAt = Date.now();
             touch();
           }
@@ -1136,7 +1478,7 @@ enum InjectedScripts {
       // batch on every probed account just to stamp
       // lastActivityAt, which no native consumer reads. Fetch /
       // EventSource / send-click touches remain.
-      window.__mlTaskProbeSnapshot = function () {
+      state.snapshotFn = function () {
         try {
           var buttons = document.querySelectorAll('button, [role="button"]');
           var waiting = false;
@@ -1194,6 +1536,7 @@ enum InjectedScripts {
           });
         }
       };
+      window.__mlTaskProbeSnapshot = state.snapshotFn;
     })();
     """
 
@@ -1205,10 +1548,27 @@ enum InjectedScripts {
       try { if (state.observer) state.observer.disconnect(); } catch (e) {}
       try { if (state.debounce) clearTimeout(state.debounce); } catch (e) {}
       try { document.removeEventListener("click", state.clickHandler, true); } catch (e) {}
-      try { if (state.originalFetch) window.fetch = state.originalFetch; } catch (e) {}
-      try { if (state.originalEventSource) window.EventSource = state.originalEventSource; } catch (e) {}
-      window.__mlTaskProbe = null;
-      window.__mlTaskProbeSnapshot = null;
+      // Restore only what this probe installed: if the page
+      // (or a later wrapper) replaced fetch/EventSource/
+      // snapshot after us, clobbering it back to our stale
+      // originals would break the page's own instrumentation
+      // and resurrect an older wrapper chain.
+      try {
+        if (state.wrappedFetch && window.fetch === state.wrappedFetch) {
+          window.fetch = state.originalFetch;
+        }
+      } catch (e) {}
+      try {
+        if (state.wrappedEventSource
+            && window.EventSource === state.wrappedEventSource) {
+          window.EventSource = state.originalEventSource;
+        }
+      } catch (e) {}
+      if (window.__mlTaskProbe === state) window.__mlTaskProbe = null;
+      if (state.snapshotFn
+          && window.__mlTaskProbeSnapshot === state.snapshotFn) {
+        window.__mlTaskProbeSnapshot = null;
+      }
     })();
     """
 
@@ -1625,27 +1985,42 @@ enum InjectedScripts {
     })();
     """
 
-    /// Page-context fetch of one avatar URL (cookies and the
-    /// account proxy ride along), used only after native download
-    /// without and with cookies has failed — e.g. blob: sources or
-    /// CDN URLs that need the page session. Async body for
-    /// callAsyncJavaScript; returns a JSON string with base64 data
-    /// (capped) or "{}" on any failure.
+    /// Page-context fetch of one avatar URL (same-origin
+    /// credentials and the account proxy ride along), for
+    /// blob: sources and proxied accounts whose avatar must
+    /// not be fetched direct. Async body for
+    /// callAsyncJavaScript; returns a JSON string with base64
+    /// data (capped), the final URL for native re-validation,
+    /// or "{}" on any failure.
+    ///
+    /// Redirects are refused outright (`redirect: "error"`):
+    /// page fetch cannot inspect redirect hops (a manual
+    /// redirect response is opaque, Location unreadable), so
+    /// following them and checking only the final URL meant
+    /// the credentialed request had already bounced onto
+    /// whatever host the chain named -- including a LAN
+    /// target -- before any check ran. A redirecting avatar
+    /// URL simply is not adopted this round; the native
+    /// download path (proxy-less accounts) still follows
+    /// hop-validated redirects.
     static func assistantAvatarFetchScript(urlString: String) -> String {
         """
         var host = (location.hostname || "").toLowerCase();
         if (host !== "muse.ai" && !host.endsWith(".muse.ai")) return "{}";
+        var controller = new AbortController();
+        var timer = setTimeout(function () { controller.abort(); }, 10000);
         try {
-          var controller = new AbortController();
-          var timer = setTimeout(function () { controller.abort(); }, 10000);
           var response = await fetch(\(jsStringLiteral(urlString)), {
             method: "GET",
-            credentials: "include",
+            credentials: "same-origin",
+            redirect: "error",
             headers: { "Accept": "image/*" },
             signal: controller.signal
           });
-          clearTimeout(timer);
           if (!response.ok) return "{}";
+          var declared = Number(
+            response.headers.get("content-length"));
+          if (declared > 5000000) return "{}";
           var blob = await response.blob();
           if (!blob || blob.size === 0 || blob.size > 5000000) return "{}";
           if (blob.type && blob.type.indexOf("image/") !== 0) return "{}";
@@ -1660,10 +2035,17 @@ enum InjectedScripts {
           }
           return JSON.stringify({
             base64: btoa(binary),
-            contentType: blob.type || ""
+            contentType: blob.type || "",
+            finalURL: response.url || ""
           });
         } catch (err) {
           return "{}";
+        } finally {
+          // The abort budget covers the body read too, not
+          // just the headers: a trickling body used to hold
+          // this fetch (and the probe's in-flight slot)
+          // indefinitely after clearTimeout on headers.
+          clearTimeout(timer);
         }
         """
     }
@@ -3489,8 +3871,8 @@ enum InjectedScripts {
       var selected = "";
       try { selected = String(window.getSelection ? window.getSelection().toString() : ""); } catch (e) {}
       return JSON.stringify({
-        title: document.title || "",
-        url: location.href,
+        title: String(document.title || "").substring(0, 512),
+        url: String(location.href || "").substring(0, 8192),
         selectedText: selected.substring(0, 8000)
       });
     })();
@@ -3504,22 +3886,46 @@ enum InjectedScripts {
         return """
         (function () {
           var text = \(literal);
+          // Host check in-page, not just natively before the
+          // evaluate: a navigation to an external page in
+          // between must not receive the text.
+          if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "notfound";
           try {
             var ime = window.__mlIME;
             if (ime && (ime.composing || Date.now() - ime.lastCompositionEndAt < 250)) return "busy";
             var candidates = document.querySelectorAll(
               'textarea, [contenteditable="true"], [role="textbox"]'
             );
+            // Score, don't take the last match: a search /
+            // filter textbox later in DOM order used to win
+            // over the composer. Search-like and header/nav
+            // fields are excluded; the wide, low-on-screen
+            // editable (the composer) wins.
             var target = null;
-            for (var i = candidates.length - 1; i >= 0; i--) {
+            var targetScore = -Infinity;
+            var viewportHeight = window.innerHeight || 0;
+            for (var i = 0; i < candidates.length; i++) {
               var el = candidates[i];
               var rects = el.getClientRects();
               if (!rects || rects.length === 0) continue;
               if (el.disabled || el.readOnly) continue;
               var style = window.getComputedStyle(el);
               if (style.display === "none" || style.visibility === "hidden") continue;
-              target = el;
-              break;
+              var hint = ((el.getAttribute("aria-label") || "") + " "
+                + (el.getAttribute("placeholder") || "") + " "
+                + (el.getAttribute("type") || "")).toLowerCase();
+              if (/(search|filter|搜索|筛选)/.test(hint)) continue;
+              if (el.closest("header, nav, [role='banner'], [role='search']")) continue;
+              var rect = el.getBoundingClientRect();
+              var score = rect.width;
+              if (viewportHeight > 0
+                  && rect.bottom > viewportHeight * 0.5) score += 1000;
+              if (el.tagName === "TEXTAREA"
+                  || el.isContentEditable) score += 500;
+              if (score >= targetScore) {
+                targetScore = score;
+                target = el;
+              }
             }
             if (!target) return "notfound";
             target.focus();
@@ -3538,7 +3944,11 @@ enum InjectedScripts {
               target.dispatchEvent(new Event("input", { bubbles: true }));
               target.dispatchEvent(new Event("change", { bubbles: true }));
               try { target.setSelectionRange(next.length, next.length); } catch (e) {}
-              return "filled";
+              // Verify, don't assume: a controlled component
+              // can revert the value on the input event, and
+              // claiming "filled" then loses the text silently.
+              return (target.value || "").indexOf(text) !== -1
+                ? "filled" : "notfound";
             }
             var selection = window.getSelection();
             if (selection) {
@@ -3554,7 +3964,9 @@ enum InjectedScripts {
               target.textContent = existingText ? existingText + "\\n\\n" + text : text;
             }
             target.dispatchEvent(new InputEvent("input", { bubbles: true }));
-            return "filled";
+            var after = target.innerText || target.textContent || "";
+            return after.indexOf(text) !== -1
+              ? "filled" : "notfound";
           } catch (e) {
             return "notfound";
           }
@@ -3563,50 +3975,270 @@ enum InjectedScripts {
     }
 
     // MARK: - Shared-space file feeding
+    //
+    // One transfer at a time per page, isolated by a native
+    // transaction ID: every script below carries the ID and
+    // only ever touches state whose ID matches, so a second
+    // concurrent feed can neither append into, assemble,
+    // rename, nor clean up the first one's chunks (the old
+    // shape let a begin take over an "assembleFailed" state,
+    // after which the first caller's retry assembled the
+    // second caller's bytes under the first caller's file
+    // name, and either caller's cleanup could wipe the
+    // other's in-flight state). `feedBeginScript` refuses
+    // ("busy") while a *different* transaction is live in any
+    // phase; only a state idle for over two minutes
+    // (abandoned) may be taken over, and the native side
+    // additionally serialises feeds so "busy" is a backstop,
+    // not the normal path. The state also binds the exact
+    // page URL at begin: append/assemble on any other URL
+    // (SPA navigation to another conversation included)
+    // refuse, closing the native check-then-evaluate race.
+    //
+    // Success is only claimed with evidence: a file input that
+    // verifiably holds this file (name + size, accept-compatible,
+    // not one of the baseline files already in an input at
+    // begin), or, for drop/paste, a handler that took the event
+    // *and* a new attachment trace in the DOM. A claimed
+    // success parks the state in phase "attached" with its
+    // evidence counts instead of clearing it: the native side
+    // re-runs assemble after a short delay, which then only
+    // verifies the trace is still there (a page that rejects
+    // the file asynchronously removes the chip, and the retry
+    // re-attaches from the retained chunks) instead of
+    // attaching a second copy. Cleanup is by transaction ID
+    // and clears only its own state.
 
     /// Starts a chunked file transfer into the page. The native side
     /// then appends base64 chunks (each raw chunk a multiple of 3
     /// bytes, so the base64 strings concatenate cleanly) and finally
     /// calls feedAssembleScript. Chunking keeps every single
     /// evaluateJavaScript payload modest for multi-MB files.
-    static let feedBeginScript = """
-    (function () {
-      if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "lost";
-      window.__museFeedChunks = [];
-      return "ready";
-    })();
-    """
-
-    static func feedAppendScript(base64Chunk: String) -> String {
-        // Base64 alphabet needs no escaping inside a JS string.
+    /// Returns "ready", "busy" (IME composition, or another
+    /// transaction is live), "attached" (this transaction
+    /// already attached; verify via assemble) or "lost".
+    static func feedBeginScript(transactionID: String) -> String {
+        let idLiteral = jsStringLiteral(transactionID)
         return """
         (function () {
+          var transactionID = \(idLiteral);
           if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "lost";
-          if (!window.__museFeedChunks) return "lost";
-          window.__museFeedChunks.push("\(base64Chunk)");
+          // Keyboard gate for the head of the transfer: refuse
+          // as "busy" while IME composition is active or just
+          // ended, matching workflowFillScript; the native
+          // side waits for an idle keyboard and re-begins.
+          var ime = window.__mlIME;
+          if (ime && (ime.composing
+              || Date.now() - ime.lastCompositionEndAt < 250)) {
+            return "busy";
+          }
+          var now = Date.now();
+          var state = window.__museFeed;
+          if (state && state.id !== transactionID
+              && now - state.lastActivity < 120000) {
+            return "busy";
+          }
+          if (state && state.id === transactionID
+              && state.phase === "attached"
+              && state.href === location.href) {
+            state.lastActivity = now;
+            return "attached";
+          }
+          // Baseline: files already sitting in page inputs
+          // before this transfer. A pre-existing attachment
+          // with the same name + size must not later count
+          // as evidence that *our* file attached.
+          var baseline = [];
+          try {
+            var inputs = document.querySelectorAll(
+              'input[type="file"]');
+            for (var a = 0; a < inputs.length; a++) {
+              var files = inputs[a].files;
+              if (!files) continue;
+              for (var b = 0; b < files.length; b++) {
+                baseline.push(files[b].name + "|" + files[b].size
+                  + "|" + files[b].lastModified);
+              }
+            }
+          } catch (e) {}
+          window.__museFeed = {
+            id: transactionID,
+            chunks: [],
+            phase: "receiving",
+            lastActivity: now,
+            totalLength: 0,
+            href: location.href,
+            baselineFiles: baseline,
+            evidenceNamesBefore: 0,
+            evidenceNamesAfter: 0,
+            evidenceAttachmentsBefore: 0,
+            evidenceAttachmentsAfter: 0,
+            attachedVerdict: ""
+          };
+          window.__museFeedChunks = window.__museFeed.chunks;
+          return "ready";
+        })();
+        """
+    }
+
+    static func feedAppendScript(
+        transactionID: String, base64Chunk: String
+    ) -> String {
+        // Only a strict base64 alphabet may be interpolated;
+        // anything else (a caller bug, a corrupted chunk) must
+        // not become JS string injection.
+        let allowed = CharacterSet(
+            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                + "abcdefghijklmnopqrstuvwxyz0123456789+/="
+        )
+        guard !base64Chunk.isEmpty, base64Chunk.count <= 4 * 1024 * 1024,
+              base64Chunk.unicodeScalars.allSatisfy(allowed.contains)
+        else {
+            return "(function () { return \"lost\"; })();"
+        }
+        let idLiteral = jsStringLiteral(transactionID)
+        return """
+        (function () {
+          var transactionID = \(idLiteral);
+          if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "lost";
+          var state = window.__museFeed;
+          // Only this transaction's chunks, on the exact page
+          // it began on: another transfer's state, or a page
+          // navigated since begin, refuses instead of mixing
+          // bytes or streaming into the wrong conversation.
+          if (!state || state.id !== transactionID
+              || state.phase !== "receiving"
+              || state.href !== location.href) return "lost";
+          // IME gate per chunk, in-page: composition can start
+          // between the native keyboard wait and this evaluate.
+          // "busy" retries the same chunk, it is not a failure.
+          var ime = window.__mlIME;
+          if (ime && (ime.composing
+              || Date.now() - ime.lastCompositionEndAt < 250)) {
+            return "busy";
+          }
+          var now = Date.now();
+          if (now - state.lastActivity > 120000) {
+            // Stale transfer (long keyboard defer, abandoned
+            // caller): drop only its own chunks and fail this
+            // append; the native retry round re-sends.
+            window.__museFeed = null;
+            window.__museFeedChunks = null;
+            return "lost";
+          }
+          if (state.totalLength + \(base64Chunk.count) > 16 * 1024 * 1024) {
+            window.__museFeed = null;
+            window.__museFeedChunks = null;
+            return "lost";
+          }
+          state.chunks.push("\(base64Chunk)");
+          state.totalLength += \(base64Chunk.count);
+          state.lastActivity = now;
           return "ok";
         })();
         """
     }
 
     /// Rebuilds the File from the transferred chunks and tries, in
-    /// order: (1) assigning it to a page file input via DataTransfer
-    /// plus input/change events, (2) a synthetic drop on the composer
-    /// area, (3) a synthetic paste on the composer. Returns "input",
-    /// "drop", "paste" or "notfound". Attachment only — nothing here
-    /// ever presses send.
-    static func feedAssembleScript(fileName: String, mimeType: String) -> String {
+    /// order: (1) assigning it to an accept-compatible page file
+    /// input via DataTransfer, verified by name + size before
+    /// input/change events, (2) a synthetic drop on the composer
+    /// area, (3) a synthetic paste on the composer. Drop/paste
+    /// only count when the handler took the event and a new
+    /// attachment trace appears in the DOM. On a state already
+    /// in phase "attached" this only verifies the recorded
+    /// evidence is still present (async-rejection re-check)
+    /// and returns the original verdict, or "notfound" with
+    /// the chunks retained for a re-attach. Returns "input",
+    /// "drop", "paste", "busy" (IME) or "notfound".
+    /// Attachment only — nothing here ever presses send.
+    static func feedAssembleScript(
+        transactionID: String, fileName: String, mimeType: String
+    ) -> String {
+        let idLiteral = jsStringLiteral(transactionID)
         let nameLiteral = jsStringLiteral(fileName)
         let mimeLiteral = jsStringLiteral(mimeType)
         return """
         (function () {
+          var transactionID = \(idLiteral);
           var fileName = \(nameLiteral);
           var mimeType = \(mimeLiteral);
           if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "notfound";
+          var state = window.__museFeed;
+          if (!state || state.id !== transactionID
+              || state.href !== location.href
+              || (state.phase !== "receiving"
+                  && state.phase !== "assembleFailed"
+                  && state.phase !== "attached")) {
+            return "notfound";
+          }
+          // Sanitise the attachment name/MIME in-page (the
+          // name can come from a shared-space entry another
+          // account authored): no path separators, control or
+          // bidi-override characters, no leading dot, bounded
+          // length with the extension preserved; MIME must be
+          // a plain type/subtype token or it degrades to
+          // octet-stream instead of reaching the File as-is.
+          fileName = String(fileName || "")
+            .replace(/^.*[\\/]/, "")
+            .replace(/[\\u0000-\\u001f\\u007f\\u202a-\\u202e\\u2066-\\u2069]/g, "")
+            .replace(/^\\.+/, "")
+            .trim();
+          if (!fileName) fileName = "file";
+          if (fileName.length > 180) {
+            var dotAt = fileName.lastIndexOf(".");
+            var ext = dotAt > 0 && fileName.length - dotAt <= 16
+              ? fileName.substring(dotAt) : "";
+            fileName = fileName.substring(
+              0, 180 - ext.length) + ext;
+          }
+          mimeType = String(mimeType || "").toLowerCase();
+          if (!/^[a-z0-9][a-z0-9!#$&^_.+-]*\\/[a-z0-9][a-z0-9!#$&^_.+-]*$/
+                .test(mimeType)) {
+            mimeType = "application/octet-stream";
+          }
+          function clearState() {
+            if (window.__museFeed === state) {
+              window.__museFeed = null;
+              window.__museFeedChunks = null;
+            }
+          }
+          function fail() {
+            // Keep the chunks for this transaction's retry;
+            // no other transaction may take this state over
+            // while it is live (begin refuses as "busy").
+            state.phase = "assembleFailed";
+            state.lastActivity = Date.now();
+            return "notfound";
+          }
+          // Composition can start in the gap before this
+          // script runs; the drop/paste path calls
+          // composer.focus(), which would disturb it. "busy"
+          // (not a failure): phase and chunks stay untouched
+          // for the native retry after the keyboard idles.
+          var ime = window.__mlIME;
+          if (ime && (ime.composing
+              || Date.now() - ime.lastCompositionEndAt < 250)) {
+            return "busy";
+          }
           try {
-            var chunks = window.__museFeedChunks;
-            if (!chunks || chunks.length === 0) return "notfound";
-            var binary = atob(chunks.join(""));
+            var chunks = state.chunks;
+            var joined = chunks.join("");
+            if (joined.length !== state.totalLength
+                || joined.length > 16 * 1024 * 1024) {
+              // Chunk bookkeeping disagrees with the bytes:
+              // corrupt or mixed transfer. Clear so the native
+              // retry re-sends instead of assembling garbage.
+              clearState();
+              return "notfound";
+            }
+            var binary;
+            try {
+              binary = atob(joined);
+            } catch (e) {
+              clearState();
+              return "notfound";
+            }
             var bytes = new Uint8Array(binary.length);
             for (var i = 0; i < binary.length; i++) {
               bytes[i] = binary.charCodeAt(i);
@@ -3625,29 +4257,137 @@ enum InjectedScripts {
               var style = window.getComputedStyle(el);
               return style.display !== "none" && style.visibility !== "hidden";
             }
-            // 1) File input assignment (the reliable path when the
-            //    upload control exists in the DOM, even if hidden).
-            var inputs = document.querySelectorAll('input[type="file"]');
-            var ordered = [];
-            for (var a = 0; a < inputs.length; a++) {
-              if (visible(inputs[a])) ordered.push(inputs[a]);
-            }
-            for (var b = 0; b < inputs.length; b++) {
-              if (!visible(inputs[b])) ordered.push(inputs[b]);
-            }
-            for (var c = 0; c < ordered.length; c++) {
-              var input = ordered[c];
-              try {
-                input.files = makeTransfer().files;
-                if (input.files && input.files.length > 0) {
-                  input.dispatchEvent(new Event("input", { bubbles: true }));
-                  input.dispatchEvent(new Event("change", { bubbles: true }));
-                  window.__museFeedChunks = null;
-                  return "input";
+            function inputHasOurFile() {
+              var baseline = state.baselineFiles || [];
+              var inputs = document.querySelectorAll('input[type="file"]');
+              for (var a = 0; a < inputs.length; a++) {
+                var files = inputs[a].files;
+                if (!files) continue;
+                for (var b = 0; b < files.length; b++) {
+                  if (files[b].name !== fileName
+                      || files[b].size !== bytes.length) {
+                    continue;
+                  }
+                  // A file that was already in an input at
+                  // begin (same name + size + mtime) is not
+                  // evidence our file attached.
+                  var key = files[b].name + "|" + files[b].size
+                    + "|" + files[b].lastModified;
+                  if (baseline.indexOf(key) === -1) return true;
                 }
-              } catch (e) {}
+              }
+              return false;
             }
-            // Locate the composer for drop/paste attempts.
+            function nameOccurrences() {
+              try {
+                if (!fileName || !document.body) return 0;
+                var text = document.body.textContent || "";
+                var count = 0;
+                var index = 0;
+                while (count < 20) {
+                  index = text.indexOf(fileName, index);
+                  if (index < 0) break;
+                  count++;
+                  index += fileName.length;
+                }
+                return count;
+              } catch (e) {
+                return 0;
+              }
+            }
+            function attachmentCount() {
+              try {
+                return document.querySelectorAll(
+                  '[data-testid*="attach" i],[class*="attach" i],'
+                  + '[data-testid*="file-chip" i],[class*="file-chip" i]'
+                ).length;
+              } catch (e) {
+                return 0;
+              }
+            }
+            var beforeNames = nameOccurrences();
+            var beforeAttachments = attachmentCount();
+            function hasEvidence() {
+              return inputHasOurFile()
+                || nameOccurrences() > beforeNames
+                || attachmentCount() > beforeAttachments;
+            }
+            // Park a claimed success instead of clearing: the
+            // native side re-runs assemble shortly after, and
+            // that run must verify (below) rather than attach
+            // a second copy or blindly trust this verdict --
+            // the page can still reject the file async and
+            // remove the chip after our events returned.
+            function parkAttached(verdict) {
+              state.phase = "attached";
+              state.attachedVerdict = verdict;
+              state.evidenceNamesBefore = beforeNames;
+              state.evidenceNamesAfter = nameOccurrences();
+              state.evidenceAttachmentsBefore = beforeAttachments;
+              state.evidenceAttachmentsAfter = attachmentCount();
+              state.lastActivity = Date.now();
+              return verdict;
+            }
+            if (state.phase === "attached") {
+              var stillThere = inputHasOurFile()
+                || (state.evidenceNamesAfter
+                      > state.evidenceNamesBefore
+                    && nameOccurrences()
+                      >= state.evidenceNamesAfter)
+                || (state.evidenceAttachmentsAfter
+                      > state.evidenceAttachmentsBefore
+                    && attachmentCount()
+                      >= state.evidenceAttachmentsAfter);
+              if (stillThere) {
+                state.lastActivity = Date.now();
+                return state.attachedVerdict || "input";
+              }
+              // Evidence vanished: async rejection (or the
+              // user removed it). Fall through to a re-attach
+              // from the retained chunks; native attempts are
+              // bounded, so this cannot loop forever.
+              state.phase = "assembleFailed";
+            }
+            // A previous attempt may have attached
+            // asynchronously after returning unverified:
+            // never attach twice.
+            if (inputHasOurFile()) {
+              return parkAttached("input");
+            }
+            // -1: accept excludes this file. 0: no accept
+            // attribute. 1: wildcard match. 2: exact MIME or
+            // extension match (preferred input).
+            function acceptScore(input) {
+              var accept = (input.getAttribute("accept") || "")
+                .trim().toLowerCase();
+              if (!accept) return 0;
+              var mime = mimeType.toLowerCase();
+              var dot = fileName.lastIndexOf(".");
+              var ext = dot >= 0
+                ? fileName.substring(dot).toLowerCase() : "";
+              var best = -1;
+              var tokens = accept.split(",");
+              for (var a = 0; a < tokens.length; a++) {
+                var token = tokens[a].trim();
+                if (!token) continue;
+                if (token === "*/*" || token === "*") {
+                  best = Math.max(best, 1);
+                } else if (token === mime) {
+                  best = Math.max(best, 2);
+                } else if (token.slice(-2) === "/*"
+                    && mime.indexOf(token.slice(0, -1)) === 0) {
+                  best = Math.max(best, 1);
+                } else if (token.charAt(0) === "."
+                    && ext === token) {
+                  best = Math.max(best, 2);
+                }
+              }
+              return best;
+            }
+            // Locate the composer first: it anchors both the
+            // input choice (the upload control belonging to
+            // this composer, not e.g. a settings/avatar upload
+            // elsewhere in the DOM) and drop/paste below.
             var candidates = document.querySelectorAll(
               'textarea, [contenteditable="true"], [role="textbox"]'
             );
@@ -3660,8 +4400,75 @@ enum InjectedScripts {
                 break;
               }
             }
+            function sharedAncestorDepth(a, b) {
+              if (!a || !b) return 99;
+              var ancestors = [];
+              var node = a;
+              while (node && ancestors.length < 16) {
+                ancestors.push(node);
+                node = node.parentElement;
+              }
+              node = b;
+              var depth = 0;
+              while (node && depth < 16) {
+                var at = ancestors.indexOf(node);
+                if (at !== -1) return at + depth;
+                node = node.parentElement;
+                depth++;
+              }
+              return 99;
+            }
+            // 1) File input assignment (the reliable path when
+            //    the upload control exists in the DOM, even if
+            //    hidden). Only accept-compatible, enabled,
+            //    empty inputs: assigning to an input that
+            //    excludes this type, is disabled, or already
+            //    holds the user's file lets the page silently
+            //    ignore (or lose) a file while we claim
+            //    success. Inputs inside a dialog/header/nav
+            //    (avatar/settings uploads) are never the
+            //    composer's; with a composer present, an input
+            //    far from it in the tree is skipped in favour
+            //    of drop/paste rather than fed the file.
+            var inputs = document.querySelectorAll('input[type="file"]');
+            var scored = [];
+            for (var a = 0; a < inputs.length; a++) {
+              var candidate = inputs[a];
+              if (candidate.disabled) continue;
+              if (candidate.files && candidate.files.length > 0) continue;
+              var accept = acceptScore(candidate);
+              if (accept < 0) continue;
+              if (candidate.closest(
+                    "header, nav, [role='banner'], [role='dialog'], dialog")) {
+                continue;
+              }
+              var distance = sharedAncestorDepth(candidate, composer);
+              if (composer && distance > 14) continue;
+              scored.push({
+                input: candidate,
+                score: accept * 10
+                  + (visible(candidate) ? 3 : 0)
+                  + Math.max(0, 14 - distance)
+              });
+            }
+            scored.sort(function (x, y) { return y.score - x.score; });
+            for (var c = 0; c < scored.length; c++) {
+              var input = scored[c].input;
+              try {
+                input.files = makeTransfer().files;
+                if (input.files && input.files.length > 0
+                    && input.files[0].name === fileName
+                    && input.files[0].size === bytes.length) {
+                  input.dispatchEvent(new Event("input", { bubbles: true }));
+                  input.dispatchEvent(new Event("change", { bubbles: true }));
+                  return parkAttached("input");
+                }
+              } catch (e) {}
+            }
             var dropTarget = composer || document.body;
-            // 2) Synthetic drag & drop.
+            // 2) Synthetic drag & drop. preventDefault proves a
+            //    handler took the event, not that the file was
+            //    inserted; require a DOM trace as well.
             try {
               var transfer = makeTransfer();
               var rect = dropTarget.getBoundingClientRect
@@ -3678,12 +4485,14 @@ enum InjectedScripts {
               dropTarget.dispatchEvent(new DragEvent("dragover", init));
               var dropped = dropTarget.dispatchEvent(new DragEvent("drop", init));
               if (!dropped) {
-                // A handler called preventDefault: it took the drop.
-                window.__museFeedChunks = null;
-                return "drop";
+                if (hasEvidence()) {
+                  return parkAttached("drop");
+                }
+                return fail();
               }
             } catch (e) {}
-            // 3) Synthetic paste into the composer.
+            // 3) Synthetic paste into the composer, same evidence
+            //    rule as drop.
             if (composer) {
               try {
                 composer.focus();
@@ -3695,26 +4504,88 @@ enum InjectedScripts {
                 });
                 var pasted = composer.dispatchEvent(pasteEvent);
                 if (!pasted) {
-                  window.__museFeedChunks = null;
-                  return "paste";
+                  if (hasEvidence()) {
+                    return parkAttached("paste");
+                  }
+                  return fail();
                 }
               } catch (e) {}
             }
-            return "notfound";
+            return fail();
           } catch (e) {
-            return "notfound";
+            return fail();
           }
         })();
         """
     }
 
-    static let feedCleanupScript = """
-    (function () {
-      if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "lost";
-      window.__museFeedChunks = null;
-      return "cleaned";
-    })();
-    """
+    /// Clears one transaction's chunks, and only that
+    /// transaction's: a different transfer's state (the caller
+    /// was refused as "busy", or a newer feed already began)
+    /// is never wiped. Keyboard gate for the tail of the
+    /// transfer: while IME composition is active the clear is
+    /// deferred in-page (identity + phase checked, so a state
+    /// the owner resumed working is never wiped) instead of
+    /// running ungated; the native caller does not wait for
+    /// the deferred clear.
+    static func feedCleanupScript(transactionID: String) -> String {
+        let idLiteral = jsStringLiteral(transactionID)
+        return """
+        (function () {
+          var transactionID = \(idLiteral);
+          if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "lost";
+          var state = window.__museFeed;
+          if (!state || state.id !== transactionID) return "cleaned";
+          function clearOwn(capturedPhase) {
+            if (window.__museFeed !== state) return;
+            // A phase change since capture means the owner
+            // resumed this transfer after the deferred clear
+            // was armed; it owns the state again.
+            if (capturedPhase !== undefined
+                && state.phase !== capturedPhase) return;
+            window.__museFeed = null;
+            window.__museFeedChunks = null;
+          }
+          var ime = window.__mlIME;
+          if (ime && (ime.composing
+              || Date.now() - ime.lastCompositionEndAt < 250)) {
+            var capturedPhase = state.phase;
+            var attempts = 0;
+            var defer = function () {
+              attempts++;
+              var current = window.__mlIME;
+              if (current && (current.composing
+                      || Date.now() - current.lastCompositionEndAt < 250)
+                  && attempts < 60) {
+                setTimeout(defer, 500);
+                return;
+              }
+              clearOwn(capturedPhase);
+            };
+            setTimeout(defer, 500);
+            return "cleaned";
+          }
+          clearOwn();
+          return "cleaned";
+        })();
+        """
+    }
+
+    /// Chunk count for one transaction, or -1 when that
+    /// transaction's state is gone (navigation, takeover of a
+    /// stale state, cleanup). The native retry loop probes
+    /// this instead of the shared `__museFeedChunks` mirror,
+    /// whose length said nothing about whose chunks they were.
+    static func feedProbeScript(transactionID: String) -> String {
+        let idLiteral = jsStringLiteral(transactionID)
+        return """
+        (function () {
+          var state = window.__museFeed;
+          if (!state || state.id !== \(idLiteral)) return -1;
+          return state.chunks ? state.chunks.length : -1;
+        })();
+        """
+    }
 
     // MARK: - Workflow dispatch (clean-room)
 
@@ -3737,16 +4608,34 @@ enum InjectedScripts {
             var candidates = document.querySelectorAll(
               'textarea, [contenteditable="true"], [role="textbox"]'
             );
+            // Same composer scoring as fillComposerScript:
+            // never a search/filter/header field, prefer the
+            // wide low editable over DOM order.
             var target = null;
-            for (var i = candidates.length - 1; i >= 0; i--) {
+            var targetScore = -Infinity;
+            var viewportHeight = window.innerHeight || 0;
+            for (var i = 0; i < candidates.length; i++) {
               var el = candidates[i];
               var rects = el.getClientRects();
               if (!rects || rects.length === 0) continue;
               if (el.disabled || el.readOnly) continue;
               var style = window.getComputedStyle(el);
               if (style.display === "none" || style.visibility === "hidden") continue;
-              target = el;
-              break;
+              var hint = ((el.getAttribute("aria-label") || "") + " "
+                + (el.getAttribute("placeholder") || "") + " "
+                + (el.getAttribute("type") || "")).toLowerCase();
+              if (/(search|filter|搜索|筛选)/.test(hint)) continue;
+              if (el.closest("header, nav, [role='banner'], [role='search']")) continue;
+              var rect = el.getBoundingClientRect();
+              var score = rect.width;
+              if (viewportHeight > 0
+                  && rect.bottom > viewportHeight * 0.5) score += 1000;
+              if (el.tagName === "TEXTAREA"
+                  || el.isContentEditable) score += 500;
+              if (score >= targetScore) {
+                targetScore = score;
+                target = el;
+              }
             }
             if (!target) return "notfound";
             var existing = target.tagName === "TEXTAREA" || target.tagName === "INPUT"
@@ -3782,7 +4671,8 @@ enum InjectedScripts {
               target.dispatchEvent(new Event("input", { bubbles: true }));
               target.dispatchEvent(new Event("change", { bubbles: true }));
               try { target.setSelectionRange(text.length, text.length); } catch (e) {}
-              return "filled";
+              return (target.value || "") === text
+                ? "filled" : "notfound";
             }
             var selection = window.getSelection();
             if (selection) {
@@ -3795,7 +4685,9 @@ enum InjectedScripts {
               target.textContent = text;
             }
             target.dispatchEvent(new InputEvent("input", { bubbles: true }));
-            return "filled";
+            var after = target.innerText || target.textContent || "";
+            return after.indexOf(marker) !== -1
+              ? "filled" : "notfound";
           } catch (e) {
             return "notfound";
           }

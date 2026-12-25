@@ -4,7 +4,7 @@
 
 功能行为以本文功能清单为准，代码为净室重写；加密凭证文件 `.musecred` 与 Windows 版互通。
 
-## 功能（v1.4.0 一期 + 二期第一、二、三批）
+## 功能（当前版本 1.5.5 (21)）
 
 - 多账号隔离登录 `https://muse.ai`，底部账号栏切换并保留页面状态
 - 账号新增/编辑/删除：名称、文字或图片头像、颜色、标签；账号列表支持搜索过滤、拖动排序、滑动编辑/删除
@@ -17,7 +17,7 @@
 - 加密凭证导入/导出 `.musecred`：PBKDF2-HMAC-SHA256（60 万次）+ AES-256-GCM，与 Windows 版互通；导入永远追加新账号，登录状态恢复失败会明确提示
 - 自动审批 L0/L1：关闭，或仅对当前账号自动点击权限审批卡片的允许类按钮（永不点击拒绝类）；更高档位因 iOS 后台限制不支持
 - 检查更新：查 GitHub Releases，有新版在设置页提示并跳转下载页
-- 每账号代理：HTTP/HTTPS/SOCKS5、账密认证、测试代理并显示出口 IP；密码存系统钥匙串，`.musecred` 导入导出包含完整代理配置；代理不可用时不自动改走直连
+- 每账号代理：HTTP/HTTPS/SOCKS5、账密认证、测试代理并显示出口 IP；密码存系统钥匙串，`.musecred` 导入导出包含完整代理配置；代理不可用时不自动改走直连。注意协议语义：`http://` 是明文连接代理后走 CONNECT，`https://` 是先与代理本身建立 TLS 再在其中走 CONNECT（不是「只代理 https 网站」，代理服务器须支持 TLS 接入，普通 HTTP 代理填 `https://` 会连不上），`socks5://` 为 SOCKS5；默认端口分别为 80 / 443 / 1080
 - 任务面板（前台版）：设置中开启后，汇总已激活账号的待审核/进行中/空闲/未知状态与最近完成记录；后台不监测
 - 工作组（合并会话基础版）：2 个以上账号组成工作组，统一对话列表从成员页面抓取并持久登记；失效对话可见并可恢复；支持显式手动续聊（填入目标输入框，不自动发送）
 - 不包含额度探测、额度用完自动切号或无感续聊
@@ -38,23 +38,46 @@
 
 ## 云端编译
 
-仓库包含 XcodeGen 配置和 GitHub Actions 工作流。把项目推送到 GitHub 的 `main` 分支或 `v*` 标签后，工作流会自动运行；也可以在 GitHub 的 **Actions** 页面手动运行 **Build unsigned iOS IPA**。
+仓库包含 XcodeGen 配置和 GitHub Actions 工作流。把项目推送到 GitHub 的 `main` 分支后，工作流会自动运行；也可以在 GitHub 的 **Actions** 页面手动运行 **Build unsigned IPA**。推送 `v*` 标签不会触发构建。当前版本 `1.5.5 (21)`，Bundle ID `com.misskey24.muselauncher`，最低 iOS 17.0。
 
 工作流会：
 
-1. 在 `macos-26` runner 上选择最新 Xcode（iOS 26 SDK，液态玻璃 API 需要）并安装 XcodeGen。
-2. 根据 `project.yml` 生成 `MuseLauncher.xcodeproj`。
-3. 以 Release 配置构建未签名的 iPhone 应用。
-4. 打包为 `MuseLauncher-unsigned.ipa`。
-5. 上传 Actions artifact，并发布到名为 `v<版本号>` 的 GitHub Release（版本号取自 `project.yml` 的 `MARKETING_VERSION`；同版本重跑时同名 IPA 覆盖更新，不发布 `latest` 标签）。
+1. 先在 Linux 上跑 guard job。树内仍有源码 zip 时是解包前旧树：guard 把构建/发布 job **跳过**（`proceed=false`，整轮运行保持绿色，不再因 zip 与其他文件混合推送必红），旧源码不会构建/发布，等解包 workflow 提交新树后带 `expected_sha` 触发真正的构建。无 zip 时 guard 校验**文件集恰好等于 46 文件白名单**（跟踪文件、清单文件与 workflow 内硬编码清单三方一致，多一、少一、改名、含 `hidden/` 或符号链接都失败），直推 `main` 不能绕过清单；脚本执行位须在 git 里记为 `100755`；再跑结构化校验器 `Scripts/validate-swift-syntax.sh --structured .`（用 plist 解析器核对版本/Bundle ID/权限文案/文档类型、隐私清单类别与原因码的**确切配对**、双语 `InfoPlist.strings` 可解析且键集齐全、`Localization.swift` 全部键 zh/en 非空且格式符一致且被引用的键都有定义、图标 PNG 为 1024×1024 无 alpha、`project.yml`/`codemagic.yaml` 固定值、workflow action 全部钉死完整 commit SHA），不再靠 grep 子串蒙混（注释里提到键名、原因码配错类别都过不了）。解包触发的构建带 `expected_sha` 输入，guard 校验本次运行的提交恰好是解包刚推送的那个提交，`main` 在解包与触发之间被推进时直接失败、不会构建/发布别的树。推送 `v*` 标签不触发构建（只认 `main` 分支与手动触发），标签只能由 publish job 绑定本次构建提交创建/核对。
+2. 发布构建只在 `macos-26` 上跑（液态玻璃 iOS 26 API 需要 Xcode 26 / iOS 26 SDK，`macos-15` 系列只有 Xcode 16、编不了，已移除）。Xcode **固定选 26.4**（`/Applications/Xcode_26.4.app`，镜像上实际为 26.4.1 时接受 26.4.1，`xcode-select` 后校验版本与 iOS 26.4 SDK，不符直接失败），不选「最新」——镜像默认升到 Xcode 27 时仍选 26.4，26.4 被镜像移除时明确失败而不是悄悄换工具链发布；升级 Xcode 须同步改 `build.yml`、`codemagic.yaml`、`project.yml` 的 `xcodeVersion` 与本文。XcodeGen **固定 2.49.1**（官方 release zip 下载并校验 SHA-256，不用版本漂移的 `brew install xcodegen`），根据 `project.yml` 生成 `MuseLauncher.xcodeproj` 后，用校验器结构化核对生成工程（`--pbx`：隐私清单/资产目录/`InfoPlist.strings` 变体组含 en 与 zh-Hans 子项确实在 Copy Bundle Resources、全部 Swift 文件在 Sources、`knownRegions` 含双语、固定设置值无误），再核对 `xcodebuild -showBuildSettings` 的**解析后**设置值（`--build-settings`），并先跑静态校验（结构化检查 + Swift 语法解析），然后以 Release 配置构建未签名应用，构建时注入 `SOURCE_COMMIT=<本次提交 SHA>`。`project.yml` 里每项都显式写 `buildPhase`（源码 `sources`，`Assets.xcassets`、`PrivacyInfo.xcprivacy`、双语 `InfoPlist.strings` 为 `resources`），不靠 XcodeGen 按扩展名猜测、字符串不会平铺到包根目录互相覆盖。`macos-26-intel` 是独立的非阻塞编译检查 job（同样固定 Xcode 26.4 / XcodeGen 2.49.1，`continue-on-error`、超时 25 分钟）：只验证 Intel 主机也能编过，不产 artifact、不在 publish 的依赖里，它失败、超时或排不到 runner 都不挡发布、也不把整轮运行标红。并发只串行 publish job（不串行整轮运行），Intel 或 mac runner 排队不会堵住下一轮发布。
+3. 校验 IPA（`Scripts/validate-swift-syntax.sh --ipa ... --expect-commit <SHA>`，构建、publish、Codemagic 共用同一实现）：恰好一个 `.app` 且顶层只有 `Payload`，版本 `1.5.5 (21)`、Bundle ID 不变、最低系统 17.0、仅 iPhone、图标名 `AppIcon` 且 `Assets.car` 已编译、文档类型 `.musecred` 声明完整、双语 `InfoPlist.strings` 在包内可解析且键集齐全、隐私清单三类原因码确切配对、可执行文件为 **thin arm64 Mach-O**（fat binary 直接拒绝）且 `LC_BUILD_VERSION` 最低系统 17.0/平台 iOS、无描述文件、无 zip 穿越/符号链接条目；包内 `Info.plist` 的 `MuseLauncherSourceCommit` 戳必须等于本次构建提交，同版本不同提交的旧 IPA 混不进来。publish 前对要发布的 artifact 再验一遍同样的深校验。
+4. 打包为 `MuseLauncher-unsigned.ipa` 并生成 `MuseLauncher-unsigned.ipa.sha256` 校验文件，一起上传 Actions artifact `MuseLauncher-unsigned-ipa-macos-26-<完整提交SHA>`（保留 14 天）；同版本不同提交的手动构建靠 artifact 名、包内提交戳、sha256 三处区分，IPA 文件名本身保持稳定供 AltStore 使用。
+5. 只有一个 publish job 发布 Release，且只取 `macos-26` 那份 IPA（来源确定，不竞态），只在 `main` 上发布（其他分支手动触发只构建不发布）。publish 前再验一遍文件集=46 清单与 `expected_sha`。`v1.5.5` 标签绑定本次构建的提交：新标签用该提交创建，已有标签指向别的提交时直接失败、不会覆盖别人的 Release；上传前紧贴着无条件再解析一次标签（标签不存在时也查）：发布途中标签被新建/移动/删除都会停下重跑，不会把 IPA 挂到别人新建的标签上；标签查询的非 404 API 错误直接失败，不当作「无标签」。上传进行中的最后几秒内移动标签只能由发布后校验发现（`gh` 无 compare-and-swap 上传），不能预防；同一提交重跑才覆盖同名 IPA。Release 同时上传 `.ipa.sha256`，发布说明写明构建提交与 IPA sha256（覆盖已有 Release 时说明一并更新绑定新提交），发布后还核对 GitHub 报告的 asset digest 与已验 IPA 的 sha256 一致。要让新提交接管 `v1.5.5`，先手动移动/删除标签。不创建名为 `latest` 的标签（应用内检查更新走 GitHub 的 latest-release 接口，会解析到 `v1.5.5`；Release 若被改成草稿/预发布，publish 会失败提醒手动处理）。各 job 都有超时上限，checkout 不留凭据（`persist-credentials: false`），只有解包 job 因要推送解包提交而保留凭据。
+
+另有 Codemagic 工作流（`codemagic.yaml`，Xcode 固定 26.4 并校验实际版本与 iOS 26.4 SDK）可手动触发构建同一版本未签名 IPA，校验口径与 GitHub 一致且共用同一校验器：46 文件白名单、结构化校验、XcodeGen 2.49.1 固定版下载校验（HTTPS + SHA-256）、生成工程 `--pbx` 与解析后设置校验、注入当前提交戳、打包后 `--ipa --expect-commit` 深验；产物名为 `MuseLauncher-unsigned-<短提交SHA>.ipa` 并附 `.sha256`，同版本不同提交可区分；不发 GitHub Release。Codemagic 上树内仍有源码 zip 或 `hidden/` 时直接失败（手动触发不做跳过）。
+
+### 源码 zip 打包与解包
+
+源码包只从**工作树**按清单打包，不要用 `git archive HEAD`（那是旧提交）、不要从暂存区打包（可能是半暂存的混合状态）、不要裸 `zip -r .`（会带构建垃圾）。HEAD、暂存区、工作树三者不一致时（`MM`/`AM`/未跟踪/未暂存删除、HEAD 或暂存区文件集不等于 46 清单），打包脚本**默认明确报错并逐项列出差异、拒绝打包**，避免把半暂存混合状态或旧树推上去编错版本或被 guard 拦；确实要按工作树打包推给旧 `main` 解包时，显式加 `--allow-diverged-worktree` 表示知情。打包前还会跑结构化校验器，写出的 zip 会复验清单顺序、CRC、脚本执行位与包内 plist/隐私配对。输出路径若指定，文件名必须恰好是 `MuseLauncher-1.5.5-source.zip`，且只能在仓库根目录或仓库外（不能写进仓库子目录或覆盖清单文件）。
+
+```bash
+Scripts/package-source.sh --check                        # 只校验（含三方一致性门），不写 zip
+Scripts/package-source.sh                                # 三方一致时生成 zip 并打印 sha256
+Scripts/package-source.sh --allow-diverged-worktree      # 知情按工作树打包（zip 不等于 HEAD/暂存区）
+```
+
+清单是 `Scripts/source-manifest.txt`（46 个文件）；未跟踪且不在清单里的文件会让打包直接失败，避免静默漏包。体积上限：zip ≤16MiB、解压总计 ≤64MiB、单文件 ≤8MiB、条目 ≤512，打包与解包两侧一致。
+
+把 `MuseLauncher-1.5.5-source.zip` 推到 `main` 只触发解包工作流——只改 zip 的推送被构建工作流的 `paths-ignore` 跳过，zip 与其他文件一起推时构建工作流的 guard job 跳过构建/发布（整轮绿色、不再必红），旧源码不会抢先构建/发布。解包工作流只在 `main` 上运行，会拒绝：版本不恰好是 `1.5.5 (21)` 的包（旧包降级、新包冒名都拒）、清单 46 文件缺一或多一、顶层白名单外条目、构建垃圾（`*.ipa`/`*.zip`/`*.xcodeproj`/`build/` 等）、超体积上限、含符号链接/硬链接/特殊文件、绝对或 `..` 路径、大小写折叠后重名、以及 `hidden/` 条目。zip 里的 workflow 文件只作 diff 展示、不会被采用（令牌不能改 workflow）；workflow 有改动时先直接推送 workflow，再推源码 zip。解包在提交前用内嵌的结构化校验核对 zip 树的 plist/隐私配对/双语 strings/项目固定值——**不会执行 zip 里自带的脚本**（写令牌 job 里执行未受信代码等于交出令牌），脚本执行位若 zip 里丢了会在提交前修复为 `755`。解包后触发构建会重试 3 次，仍失败时明确报出手动触发方式（含 `expected_sha`），不会静默留下未构建的解包提交。解包提交（同时删除 zip 与 `hidden/`，提交前校验暂存树恰好等于 46 文件清单）后才自动触发上面的构建，并把解包提交的 SHA 作为 `expected_sha` 传给构建 workflow 绑定校验；若期间 `main` 被别人推进，解包会明确失败而不是强推，也不会为过期提交触发构建。增删文件时须同步更新 `Scripts/source-manifest.txt`、解包 workflow、构建 guard 与 `codemagic.yaml` 四处清单（workflow 先直推）。内部日志工具 `hidden/` 已移出仓库并写入 `.gitignore`，构建与 Codemagic 都会在树内出现 `hidden/` 时直接失败。
 
 本地有 Mac 时也可以手动构建：
 
 ```bash
-brew install xcodegen
-xcodegen generate
-open MuseLauncher.xcodeproj
+brew install xcodegen        # 或下载官方 2.49.1 release zip
+xcodegen --version           # 须为 2.49.1，与 CI 固定版一致（project.yml 有 minimumXcodeGenVersion）
+xcodegen generate --spec project.yml
+open MuseLauncher.xcodeproj  # 须用 Xcode 26.4 打开/构建，与 CI 一致
+Scripts/validate-swift-syntax.sh   # 结构化校验 + Swift 语法解析（不等于真机构建/运行时测试）
+Scripts/validate-swift-syntax.sh --structured .   # 只跑结构化校验（无需 swiftc）
 ```
+
+**测试与并发口径**：本项目没有单元/UI 测试 target（新增文件会改变 46 文件清单），CI 门是结构化静态校验 + Swift 语法解析 + Release 编译 + 生成工程/IPA 深验，**不证明 iOS 17 运行时行为**（液态玻璃回退、并发时序等仍需真机验证）。严格并发设为 `targeted`（不是 `minimal`，也不是 `complete`）：`SWIFT_VERSION` 为 5.0，targeted 的发现只是警告、不会编不过；升到 `complete` 前须先有一轮警告清零的 CI 记录。手动本地构建不注入提交戳，包内 `MuseLauncherSourceCommit` 为空，与 CI 产物可区分。
+
+**隐私原因码靠人工复核**：校验器只能核对类别与原因码的配对、并对已知 required-reason API 符号（UserDefaults、磁盘空间、文件时间戳、开机时间、活跃键盘）做静态绊线扫描，新符号出现会让 CI 失败提醒复核；它不能证明某个 API 的实际用途。新增此类 API 时须人工同步更新 `PrivacyInfo.xcprivacy`、校验器期望表与本文说明。
 
 ## 使用 AltStore 签名安装
 
@@ -62,7 +85,7 @@ GitHub Actions 产出的是**未签名 IPA**，不能直接安装，需要先用
 
 1. 按 AltStore 官方说明，在电脑上安装 AltServer，并在 iPhone 上安装 AltStore。
 2. 确保 iPhone 与电脑位于同一 Wi-Fi，或按 AltStore 要求使用数据线连接。
-3. 从 GitHub Releases 的最新版本（`v<版本号>`）下载 `MuseLauncher-unsigned.ipa` 到 iPhone。
+3. 从 GitHub Releases 的 `v1.5.5` 版本下载 `MuseLauncher-unsigned.ipa` 到 iPhone（没有名为 `latest` 的标签，不要找 `latest` 下载）。
 4. 打开 AltStore，进入 **My Apps**，点左上角 `+`，选择刚下载的 IPA。
 5. 按提示输入 Apple ID 完成签名和安装。建议使用 AltStore 官方推荐的登录方式，不要把 Apple ID 密码发给任何人。
 6. 首次打开如提示不受信任，按 iOS 提示到 **设置 → 通用 → VPN 与设备管理** 中信任开发者。
@@ -72,6 +95,7 @@ GitHub Actions 产出的是**未签名 IPA**，不能直接安装，需要先用
 ## 说明
 
 - Bundle ID：`com.misskey24.muselauncher`
-- 版本：`1.5.3 (19)`
+- 版本：`1.5.5 (21)`，最低 iOS 17.0，仅 iPhone
+- `.musecred` 已在系统登记为本应用的文档类型（导出类型 `com.misskey24.musecred`，conforms to `public.data`，扩展名 `musecred`；`CFBundleDocumentTypes` 角色 Viewer、处理级别 Owner），可从「文件」打开导入。相机/麦克风/相册/局域网权限文案在 `Info.plist`（中文默认）并提供简体中文与英文本地化（`zh-Hans.lproj` / `en.lproj` 的 `InfoPlist.strings`，四键齐全；局域网文案用于连接账号配置的局域网代理）；不声明定位/通讯录/通知等未用权限。包内含 `PrivacyInfo.xcprivacy`（不追踪、不收集数据；声明 UserDefaults `CA92.1`、文件时间戳 `C617.1`、磁盘空间 `E174.1` 三类 required-reason API，磁盘空间用于写入/导入前检查剩余容量是否足够（`E174.1`；`85F4.1` 是向用户展示磁盘空间，本应用不做此用途、未声明））
 - 账号资料与设置保存在应用沙盒 `Application Support/accounts.json`（含备份文件），头像图片保存在 `Application Support/Avatars/`；网页登录数据由 WebKit 按账号隔离保存；待恢复的导入 Cookie 与代理密码保存在系统钥匙串，账号文件只保存脱敏代理端点。
 - 本项目与 Meta / muse.ai 官方无关，请遵守目标服务条款。

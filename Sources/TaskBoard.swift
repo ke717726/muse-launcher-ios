@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 import WebKit
 
-enum AccountTaskStatus: String, Equatable {
+enum AccountTaskStatus: String, Equatable, Sendable {
     case waitingApproval
     case running
     case idle
@@ -14,7 +14,7 @@ enum AccountTaskStatus: String, Equatable {
     case dormant
 }
 
-struct AccountTaskSnapshot: Identifiable, Equatable {
+struct AccountTaskSnapshot: Identifiable, Equatable, Sendable {
     var accountID: UUID
     var accountName: String
     var status: AccountTaskStatus
@@ -26,7 +26,7 @@ struct AccountTaskSnapshot: Identifiable, Equatable {
     var id: UUID { accountID }
 }
 
-struct TaskBoardHistoryItem: Identifiable, Equatable {
+struct TaskBoardHistoryItem: Identifiable, Equatable, Sendable {
     var id: UUID
     var accountID: UUID
     var accountName: String
@@ -48,6 +48,24 @@ final class TaskBoardStore: ObservableObject {
 
     private var previousStatuses: [UUID: AccountTaskStatus] = [:]
     private var refreshInFlight = false
+    /// A manual (spinner) refresh requested while a poll was
+    /// already in flight: queued with its own parameters and
+    /// run once the current pass finishes, instead of being
+    /// silently dropped (the tap did nothing, no spinner).
+    private struct QueuedRefresh {
+        var accounts: [Account]
+        var activatedIDs: Set<UUID>
+        var webViewStore: WebViewStore
+    }
+    private var queuedRefresh: QueuedRefresh?
+
+    /// Weak web-view identity carried through the probe task
+    /// group (WKWebView itself is not Sendable; everything
+    /// here is MainActor-confined).
+    private final class WeakWebViewBox: @unchecked Sendable {
+        weak var webView: WKWebView?
+        init(_ webView: WKWebView) { self.webView = webView }
+    }
 
     var badgeStatus: AccountTaskStatus? {
         let statuses = snapshots.values.map(\.status)
@@ -59,23 +77,112 @@ final class TaskBoardStore: ObservableObject {
 
     func refresh(accounts: [Account], activatedIDs: Set<UUID>,
                  webViewStore: WebViewStore, showSpinner: Bool = false) async {
-        guard !refreshInFlight else { return }
+        if refreshInFlight {
+            // Background polls coalesce into the running pass;
+            // a manual refresh queues one re-run with fresh
+            // parameters and shows the spinner meanwhile.
+            if showSpinner {
+                queuedRefresh = QueuedRefresh(
+                    accounts: accounts,
+                    activatedIDs: activatedIDs,
+                    webViewStore: webViewStore
+                )
+                if !isRefreshing { isRefreshing = true }
+            }
+            return
+        }
         if KeyboardActivityCenter.shared.isVisible, !showSpinner { return }
         refreshInFlight = true
         if showSpinner, !isRefreshing { isRefreshing = true }
         defer {
             refreshInFlight = false
-            if showSpinner, isRefreshing { isRefreshing = false }
+            queuedRefresh = nil
+            if isRefreshing { isRefreshing = false }
         }
+        var current: QueuedRefresh? = QueuedRefresh(
+            accounts: accounts,
+            activatedIDs: activatedIDs,
+            webViewStore: webViewStore
+        )
+        while let pass = current {
+            current = nil
+            await refreshOnce(
+                accounts: pass.accounts,
+                activatedIDs: pass.activatedIDs,
+                webViewStore: pass.webViewStore
+            )
+            if !Task.isCancelled {
+                current = queuedRefresh
+            }
+            queuedRefresh = nil
+        }
+    }
+
+    private func refreshOnce(accounts: [Account], activatedIDs: Set<UUID>,
+                             webViewStore: WebViewStore) async {
         // Assemble locally, publish once at the end: assigning
         // into the @Published dictionary per account fired an
         // objectWillChange (and a ContentView/badge re-render)
         // for every account on every poll.
         var nextSnapshots = snapshots
         var newHistoryItems: [TaskBoardHistoryItem] = []
-        for account in accounts {
+        // Probe live accounts concurrently: sequential awaits
+        // meant one hung page (evaluateJavaScript never
+        // returning) stalled the whole board and, with
+        // refreshInFlight latched, every later poll too. Each
+        // probe now times out on its own; results are applied
+        // below in account order.
+        var probed: [UUID: (AccountTaskSnapshot, WeakWebViewBox)] = [:]
+        // At most 8 probes in flight: every activated account
+        // at once meant dozens of concurrent JS evaluations
+        // (each up to 3 round trips) on every poll.
+        let probeTargets: [(Account, WKWebView)] = accounts.compactMap {
+            account in
             guard activatedIDs.contains(account.id),
-                  let webView = webViewStore.existingWebView(for: account.id) else {
+                  let webView = webViewStore
+                      .existingWebView(for: account.id) else {
+                return nil
+            }
+            return (account, webView)
+        }
+        await withTaskGroup(
+            of: (UUID, AccountTaskSnapshot, WeakWebViewBox).self
+        ) { group in
+            var nextIndex = 0
+            func addNext() {
+                guard nextIndex < probeTargets.count else { return }
+                let (account, webView) = probeTargets[nextIndex]
+                nextIndex += 1
+                group.addTask { @MainActor in
+                    (account.id, await Self.probe(
+                        webView: webView, account: account,
+                        webViewStore: webViewStore
+                    ), WeakWebViewBox(webView))
+                }
+            }
+            for _ in 0..<min(8, probeTargets.count) { addNext() }
+            for await (id, snapshot, webView) in group {
+                probed[id] = (snapshot, webView)
+                addNext()
+            }
+        }
+        // Cancelled mid-refresh: publish nothing. The partial
+        // probe set would otherwise overwrite live rows with
+        // unknown/dormant guesses.
+        guard !Task.isCancelled else { return }
+        for account in accounts {
+            // The probed page must still be this account's
+            // live page: evicted/deleted/rebuilt during the
+            // probe means the snapshot describes a page that
+            // no longer exists, so it falls into the
+            // dormant/notActivated path below and records no
+            // history transition.
+            let probedEntry = probed[account.id]
+            let probeStillLive = probedEntry.map {
+                webViewStore.existingWebView(for: account.id) === $0.1.webView
+            } ?? false
+            guard activatedIDs.contains(account.id),
+                  probeStillLive else {
                 // Activated but no live web view = evicted under
                 // the cap: mark dormant and keep the last known
                 // title/summary/url instead of blanking the row.
@@ -98,7 +205,28 @@ final class TaskBoardStore: ObservableObject {
                 }
                 continue
             }
-            let snapshot = await Self.probe(webView: webView, account: account)
+            guard let snapshot = probedEntry?.0 else { continue }
+            // A transient unknown (probe timeout / lease held
+            // by a hung evaluation) is not evidence the task
+            // state changed: keep the last known row instead
+            // of flapping to unknown, and leave
+            // previousStatuses untouched so a later idle
+            // still records the running -> idle transition.
+            if snapshot.status == .unknown,
+               let previous = nextSnapshots[account.id],
+               previous.status != .unknown,
+               previous.status != .notActivated,
+               previous.status != .dormant,
+               // Bounded: a page wedged past a minute reports
+               // unknown honestly instead of a stale running.
+               Date().timeIntervalSince(previous.updatedAt) < 60 {
+                var kept = previous
+                kept.accountName = account.displayName
+                if kept != previous {
+                    nextSnapshots[account.id] = kept
+                }
+                continue
+            }
             if let item = recordTransition(snapshot) {
                 newHistoryItems.append(item)
             }
@@ -112,6 +240,12 @@ final class TaskBoardStore: ObservableObject {
         let liveIDs = Set(accounts.map(\.id))
         nextSnapshots = nextSnapshots.filter { liveIDs.contains($0.key) }
         previousStatuses = previousStatuses.filter { liveIDs.contains($0.key) }
+        newHistoryItems = newHistoryItems.filter {
+            liveIDs.contains($0.accountID)
+        }
+        if history.contains(where: { !liveIDs.contains($0.accountID) }) {
+            history = history.filter { liveIDs.contains($0.accountID) }
+        }
         var changed = false
         if nextSnapshots != snapshots {
             snapshots = nextSnapshots
@@ -133,6 +267,10 @@ final class TaskBoardStore: ObservableObject {
     private func recordTransition(
         _ snapshot: AccountTaskSnapshot
     ) -> TaskBoardHistoryItem? {
+        // Unknown is a failed read, not a state: it must not
+        // overwrite the last known status (running ->
+        // unknown -> idle would lose the history entry).
+        guard snapshot.status != .unknown else { return nil }
         let previous = previousStatuses[snapshot.accountID]
         previousStatuses[snapshot.accountID] = snapshot.status
         guard let previous,
@@ -151,7 +289,147 @@ final class TaskBoardStore: ObservableObject {
         )
     }
 
-    private static func probe(webView: WKWebView, account: Account) async -> AccountTaskSnapshot {
+    /// Web views with a probe evaluation still outstanding. A
+    /// timed-out evaluation keeps running in the page; stacking
+    /// another one on the same web view every poll would pile
+    /// up behind a hung renderer, so later probes skip until
+    /// the outstanding one actually finishes.
+    private struct ProbeLease {
+        weak var webView: WKWebView?
+        var startedAt: Date
+        var token: UUID
+    }
+    private static var probesInFlight: [ObjectIdentifier: ProbeLease] = [:]
+
+    /// `.value` is what the script answered (a JSON string, or
+    /// nil for JS null = probe not installed). `.unavailable`
+    /// is no answer at all: timeout, lease held by an earlier
+    /// hung evaluation, or cancellation. Conflating the two
+    /// made a timed-out snapshot look like "not installed",
+    /// so the caller stacked the start script behind the
+    /// hung evaluation the lease exists to avoid.
+    private enum ProbeEvalResult {
+        case value(String?)
+        case unavailable
+    }
+
+    /// `evaluateJavaScript` with a hard timeout. Without
+    /// this, one busy/hung page wedged `refresh` -- and with
+    /// it every future poll -- forever.
+    private static func evaluate(
+        _ script: String,
+        in webView: WKWebView,
+        timeout: TimeInterval = 2
+    ) async -> ProbeEvalResult {
+        let id = ObjectIdentifier(webView)
+        // Lease expiry: a hung evaluation must not block probes
+        // forever, and a recycled ObjectIdentifier (deallocated
+        // web view) must not block its successor. After 30s a
+        // fresh probe may stack; the outstanding one still
+        // cleans up only its own lease.
+        probesInFlight = probesInFlight.filter {
+            $0.value.webView != nil
+                && Date().timeIntervalSince($0.value.startedAt) < 30
+        }
+        guard timeout > 0, timeout <= 60, !Task.isCancelled else {
+            return .unavailable
+        }
+        guard probesInFlight.count < 128 else { return .unavailable }
+        guard probesInFlight[id] == nil else { return .unavailable }
+        let leaseToken = UUID()
+        probesInFlight[id] = ProbeLease(
+            webView: webView, startedAt: Date(), token: leaseToken
+        )
+        let once = ProbeContinuation()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                once.setContinuation(continuation)
+                Task { @MainActor in
+                    let raw = try? await webView.evaluateJavaScript(script)
+                    // Token, not start-date equality: a lease
+                    // taken over after expiry (or a recycled
+                    // ObjectIdentifier) must not be cleared by
+                    // this evaluation finishing late.
+                    if probesInFlight[id]?.token == leaseToken {
+                        probesInFlight.removeValue(forKey: id)
+                    }
+                    once.resume(.value(raw as? String))
+                }
+                once.startTimeout(
+                    nanoseconds: UInt64(timeout * 1_000_000_000)
+                )
+            }
+        } onCancel: {
+            once.resume(.unavailable)
+        }
+    }
+
+    /// Resume-once box for the timeout/cancel races above.
+    /// A result arriving before the continuation registers
+    /// (already-cancelled caller) is stored, not lost; the
+    /// timeout task is cancelled on resume.
+    private final class ProbeContinuation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<ProbeEvalResult, Never>?
+        private var earlyResult: ProbeEvalResult?
+        private var finished = false
+        private var timeoutTask: Task<Void, Never>?
+
+        func setContinuation(
+            _ continuation: CheckedContinuation<ProbeEvalResult, Never>
+        ) {
+            lock.lock()
+            if finished {
+                let result = earlyResult ?? .unavailable
+                earlyResult = nil
+                lock.unlock()
+                continuation.resume(returning: result)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func startTimeout(nanoseconds: UInt64) {
+            let task = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                guard !Task.isCancelled else { return }
+                self?.resume(.unavailable)
+            }
+            lock.lock()
+            if finished {
+                lock.unlock()
+                task.cancel()
+            } else {
+                timeoutTask = task
+                lock.unlock()
+            }
+        }
+
+        func resume(_ value: ProbeEvalResult) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let pending = continuation
+            continuation = nil
+            if pending == nil {
+                earlyResult = value
+            }
+            let timeout = timeoutTask
+            timeoutTask = nil
+            lock.unlock()
+            timeout?.cancel()
+            pending?.resume(returning: value)
+        }
+    }
+
+    private static func probe(
+        webView: WKWebView, account: Account,
+        webViewStore: WebViewStore
+    ) async -> AccountTaskSnapshot {
         func unknown() -> AccountTaskSnapshot {
             AccountTaskSnapshot(
                 accountID: account.id,
@@ -165,33 +443,58 @@ final class TaskBoardStore: ObservableObject {
                 updatedAt: Date()
             )
         }
-        func readSnapshot() async -> [String: Any]? {
-            guard let raw = try? await webView.evaluateJavaScript(
-                      InjectedScripts.taskProbeSnapshotScript
-                  ),
-                  let json = raw as? String,
-                  let data = json.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(
-                      with: data
-                  ) as? [String: Any]
-            else {
-                return nil
+        // nil object + notInstalled: script answered null.
+        // nil object + !notInstalled: no answer (timeout /
+        // lease / cancel) -- do not stack more evaluations.
+        func readSnapshot() async -> (
+            object: [String: Any]?, notInstalled: Bool
+        ) {
+            switch await Self.evaluate(
+                InjectedScripts.taskProbeSnapshotScript,
+                in: webView
+            ) {
+            case .unavailable:
+                return (nil, false)
+            case .value(nil):
+                return (nil, true)
+            case .value(let json?):
+                guard json.utf8.count <= 64 * 1024,
+                      let data = json.data(using: .utf8),
+                      let object = try? JSONSerialization.jsonObject(
+                          with: data
+                      ) as? [String: Any] else {
+                    return (nil, false)
+                }
+                return (object, false)
             }
-            return object
         }
         // Snapshot first; install the probe only when the page
-        // does not have it yet (snapshot script returns null).
-        // The old order re-evaluated the full start script —
-        // parse included — for every account on every poll even
-        // though it early-returns when already running. The
-        // first snapshot after installation may still be
+        // does not have it yet (snapshot script returns null,
+        // as opposed to timing out). The old order
+        // re-evaluated the full start script — parse included
+        // — for every account on every poll even though it
+        // early-returns when already running. The first
+        // snapshot after installation may still be
         // approximate, as before.
-        var object = await readSnapshot()
-        if object == nil {
-            _ = try? await webView.evaluateJavaScript(
-                InjectedScripts.taskProbeStartScript
+        var (object, notInstalled) = await readSnapshot()
+        // A modal that rose during the snapshot read --
+        // native (JS alert, download notice; suspends
+        // through WebViewStore's counted path without
+        // flipping SwiftUI state) or SwiftUI -- must not
+        // have the probe installed behind it: that is what
+        // the suspension stopped. The row reports unknown
+        // this round; the next poll after dismissal
+        // installs it. A manual refresh from the task-board
+        // sheet still reads an already-installed probe's
+        // snapshot above; it just does not install a new
+        // one behind its own sheet.
+        if object == nil, notInstalled, !Task.isCancelled,
+           !webViewStore.isPageInteractionSuspended {
+            _ = await Self.evaluate(
+                InjectedScripts.taskProbeStartScript,
+                in: webView
             )
-            object = await readSnapshot()
+            (object, _) = await readSnapshot()
         }
         guard let object else {
             return unknown()
@@ -232,7 +535,7 @@ struct TaskBoardView: View {
                 Section(store.t("task_board_accounts")) {
                     if snapshots.isEmpty {
                         Text(store.t("task_board_empty"))
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                     }
                     ForEach(snapshots) { snapshot in
                         row(for: snapshot)
@@ -246,11 +549,11 @@ struct TaskBoardView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.title.isEmpty ? item.accountName : item.title)
-                                        .foregroundColor(.primary)
+                                        .foregroundStyle(.primary)
                                         .lineLimit(1)
                                     Text("\(item.accountName) · \(timeText(item.finishedAt))")
                                         .font(.caption)
-                                        .foregroundColor(.secondary)
+                                        .foregroundStyle(.secondary)
                                 }
                             }
                             .buttonStyle(.plain)
@@ -260,7 +563,7 @@ struct TaskBoardView: View {
                 Section {
                     Text(store.t("task_board_note"))
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle(store.t("task_board"))
@@ -305,27 +608,27 @@ struct TaskBoardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(snapshot.accountName)
                         .font(.body.weight(.semibold))
-                        .foregroundColor(.primary)
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(statusText(snapshot.status))
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                     if !snapshot.summary.isEmpty {
                         Text(snapshot.summary)
                             .font(.caption2)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                             .lineLimit(2)
                     } else if !snapshot.title.isEmpty, snapshot.status != .notActivated {
                         Text(snapshot.title)
                             .font(.caption2)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
         }
@@ -346,8 +649,17 @@ struct TaskBoardView: View {
         guard let account = store.accounts.first(where: { $0.id == accountID }) else {
             return
         }
-        let url = URL(string: urlString).flatMap {
-            URLPolicy.isMuseHost($0.host) ? $0 : nil
+        // Scheme matters, not just host: a harvested
+        // "javascript://muse.ai/..." or "file://muse.ai/..."
+        // string satisfied the host check alone.
+        let url = URL(string: String(urlString.prefix(4096))).flatMap {
+            // No userinfo or nonstandard port either: a harvested
+            // "https://user@muse.ai:8443/..." is not a page this
+            // account was on.
+            $0.scheme?.lowercased() == "https"
+                && URLPolicy.isMuseHost($0.host)
+                && $0.user == nil && $0.password == nil
+                && $0.port == nil ? $0 : nil
         }
         onOpen(account, url)
         dismiss()

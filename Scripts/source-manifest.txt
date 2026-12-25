@@ -1,0 +1,53 @@
+# MuseLauncher 1.5.5 (21) source-package manifest: every file that must be
+# in MuseLauncher-1.5.5-source.zip, one relative path per line, sorted.
+# Scripts/package-source.sh packages exactly this list from the worktree;
+# .github/workflows/unpack-source.yml hard-codes the same list and refuses
+# a zip whose manifest differs, so adding/removing a source file means
+# updating this file AND the workflow list (workflow first, by direct push,
+# because the unpack token cannot edit workflows).
+.github/workflows/build.yml
+.github/workflows/unpack-source.yml
+.gitignore
+Assets.xcassets/AppIcon.appiconset/Contents.json
+Assets.xcassets/AppIcon.appiconset/icon-1024.png
+Assets.xcassets/Contents.json
+Info.plist
+PrivacyInfo.xcprivacy
+README.md
+Scripts/package-source.sh
+Scripts/source-manifest.txt
+Scripts/validate-swift-syntax.sh
+Sources/Account.swift
+Sources/AccountEditView.swift
+Sources/AccountListView.swift
+Sources/AccountStore.swift
+Sources/BrowserWebView.swift
+Sources/ContentView.swift
+Sources/CookieService.swift
+Sources/CredentialActionsView.swift
+Sources/CredentialArchive.swift
+Sources/CredentialService.swift
+Sources/GlassStyle.swift
+Sources/InputStability.swift
+Sources/KeychainHelper.swift
+Sources/Localization.swift
+Sources/MuseLauncherApp.swift
+Sources/ProxySettings.swift
+Sources/Scripts.swift
+Sources/SettingsView.swift
+Sources/SharedSpace.swift
+Sources/SharedSpaceViews.swift
+Sources/TaskBoard.swift
+Sources/URLPolicy.swift
+Sources/UpdateChecker.swift
+Sources/WebViewStore.swift
+Sources/WorkGroup.swift
+Sources/WorkGroupViews.swift
+Sources/Workflow.swift
+Sources/WorkflowEngine.swift
+Sources/WorkflowViews.swift
+Sources/ZipArchive.swift
+codemagic.yaml
+en.lproj/InfoPlist.strings
+project.yml
+zh-Hans.lproj/InfoPlist.strings

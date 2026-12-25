@@ -20,6 +20,19 @@ struct MuseLauncherApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(accountStore: accountStore, webViewStore: webViewStore)
+                .onOpenURL { url in
+                    guard url.isFileURL,
+                          url.pathExtension.lowercased() == "musecred"
+                    else { return }
+                    // .musecred opened from Files: hand it to the
+                    // shared inbox (extension-validated there);
+                    // ContentView presents the import flow when
+                    // no other modal is up. Other URLs are
+                    // dropped by the inbox.
+                    Task { @MainActor in
+                        CredentialImportInbox.shared.receive(url.standardizedFileURL)
+                    }
+                }
         }
     }
 }

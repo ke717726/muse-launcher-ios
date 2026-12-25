@@ -4,20 +4,43 @@ options:
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
+  developmentLanguage: en
+  # Pinned toolchain (CI enforces the exact versions; see build.yml /
+  # codemagic.yaml): XcodeGen 2.49.1 generating for Xcode 26.4. A newer
+  # XcodeGen/Xcode must be adopted deliberately in all three places, not
+  # picked up silently when a runner image moves to Xcode 27.
+  minimumXcodeGenVersion: "2.49.1"
+  xcodeVersion: "26.4"
 
 targets:
   MuseLauncher:
     type: application
     platform: iOS
+    # Explicit build phases for every entry: do not rely on XcodeGen
+    # guessing from the file extension. PrivacyInfo.xcprivacy and the
+    # .lproj InfoPlist.strings must land in Copy Bundle Resources (the
+    # strings as a localized variant group, i.e. en.lproj/ and
+    # zh-Hans.lproj/ inside the .app, never flattened to the bundle root
+    # where the two InfoPlist.strings would collide), and the asset
+    # catalog must be compiled as a resource. CI verifies the generated
+    # project and the packaged IPA contain all of them.
     sources:
       - path: Sources
+        buildPhase: sources
       - path: Assets.xcassets
+        buildPhase: resources
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: en.lproj/InfoPlist.strings
+        buildPhase: resources
+      - path: zh-Hans.lproj/InfoPlist.strings
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.misskey24.muselauncher
         PRODUCT_NAME: MuseLauncher
-        MARKETING_VERSION: "1.5.4"
-        CURRENT_PROJECT_VERSION: "20"
+        MARKETING_VERSION: "1.5.5"
+        CURRENT_PROJECT_VERSION: "21"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
@@ -25,6 +48,24 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_PREVIEWS: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+        # iPhone-only, explicitly: no Catalyst / designed-for-iPad
+        # variant may appear from a toolchain default change.
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        # Strict concurrency: targeted, deliberately not minimal and
+        # not complete. SWIFT_VERSION is 5.0, so targeted findings are
+        # warnings and cannot break the Release build; complete would
+        # flood CI with WebKit-delegate warnings nobody has triaged
+        # yet. Raise to complete only after a warning-free CI run.
+        # There is no test target, so this plus the static validator
+        # (Scripts/validate-swift-syntax.sh) is the concurrency gate.
+        SWIFT_STRICT_CONCURRENCY: targeted
+        # CI overrides this with the exact commit SHA (xcodebuild
+        # SOURCE_COMMIT=$GITHUB_SHA); Info.plist stamps it as
+        # MuseLauncherSourceCommit so same-version IPAs from different
+        # commits are distinguishable. Manual builds leave it empty.
+        SOURCE_COMMIT: ""
 
 schemes:
   MuseLauncher:
