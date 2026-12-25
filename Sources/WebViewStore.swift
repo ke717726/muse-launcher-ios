@@ -1840,16 +1840,16 @@ final class WebViewStore: ObservableObject {
         DispatchQueue.main.asyncAfter(
             deadline: .now() + timeout, execute: work
         )
-        webView.callAsyncJavaScript(
+        Task { do { let value = try await webView.callAsyncJavaScript(
             script, arguments: [:], in: nil,
             contentWorld: .page
-        , completionHandler: { result in
+        ); work.cancel(); box.resume(value) } catch { work.cancel(); box.resume(nil) } }; if false { let result: Result<Any, Error> = .failure(NSError(domain: "x", code: 0))
             work.cancel()
             switch result {
             case .success(let value): box.resume(value)
             case .failure: box.resume(nil)
             }
-        })
+        }
     }
 
     /// Async shells over the callback cores for the
