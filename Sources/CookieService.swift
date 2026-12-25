@@ -87,52 +87,84 @@ enum CookieService {
     static func processPendingWebsiteDataDeletions() {
         guard !deletionProcessing else { return }
         deletionProcessing = true
-        Task { @MainActor in
-            defer {
-                deletionProcessing = false
-                deletionAttempted = []
+        // GCD recursion, no Swift Task: this runs on the
+        // cold-launch chain (build 22 crash class).
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                processNextWebsiteDataDeletion()
             }
-            while let id = pendingWebsiteDataDeletions().first(
-                where: { !deletionAttempted.contains($0) }
-            ) {
-                deletionAttempted.insert(id)
-                if websiteDataLiveCheck?(id) == true {
-                    dequeueWebsiteDataDeletion(id)
-                    continue
-                }
-                var removed = false
-                for attempt in 0..<8 {
-                    // The account may have been restored while
-                    // retrying; never delete live data.
-                    if websiteDataLiveCheck?(id) == true {
-                        removed = true
-                        break
-                    }
-                    do {
-                        try await WKWebsiteDataStore.remove(
-                            forIdentifier: id
+        }
+    }
+
+    @MainActor
+    private static func processNextWebsiteDataDeletion() {
+        guard let id = pendingWebsiteDataDeletions().first(
+            where: { !deletionAttempted.contains($0) }
+        ) else {
+            deletionProcessing = false
+            deletionAttempted = []
+            return
+        }
+        deletionAttempted.insert(id)
+        if websiteDataLiveCheck?(id) == true {
+            dequeueWebsiteDataDeletion(id)
+            processNextWebsiteDataDeletion()
+            return
+        }
+        attemptWebsiteDataDeletion(id: id, attempt: 0)
+    }
+
+    @MainActor
+    private static func attemptWebsiteDataDeletion(
+        id: UUID, attempt: Int
+    ) {
+        // The account may have been restored while retrying;
+        // never delete live data.
+        if websiteDataLiveCheck?(id) == true {
+            finishWebsiteDataDeletion(id: id, removed: true)
+            return
+        }
+        WKWebsiteDataStore.remove(
+            forIdentifier: id
+        ) { error in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if error == nil {
+                        finishWebsiteDataDeletion(
+                            id: id, removed: true
                         )
-                        removed = true
-                        break
-                    } catch {
-                        if attempt < 7 {
-                            try? await Task.sleep(
-                                nanoseconds: 250_000_000
-                            )
+                    } else if attempt < 7 {
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.25
+                        ) {
+                            MainActor.assumeIsolated {
+                                attemptWebsiteDataDeletion(
+                                    id: id, attempt: attempt + 1
+                                )
+                            }
                         }
+                    } else {
+                        finishWebsiteDataDeletion(
+                            id: id, removed: false
+                        )
                     }
-                }
-                if removed {
-                    dequeueWebsiteDataDeletion(id)
-                } else {
-                    // Stay queued for the next launch/enqueue;
-                    // surface once to whoever enqueued it.
-                    deletionFailureHandlers.removeValue(
-                        forKey: id
-                    )?()
                 }
             }
         }
+    }
+
+    @MainActor
+    private static func finishWebsiteDataDeletion(
+        id: UUID, removed: Bool
+    ) {
+        if removed {
+            dequeueWebsiteDataDeletion(id)
+        } else {
+            // Stay queued for the next launch/enqueue;
+            // surface once to whoever enqueued it.
+            deletionFailureHandlers.removeValue(forKey: id)?()
+        }
+        processNextWebsiteDataDeletion()
     }
 
     @MainActor
@@ -141,108 +173,239 @@ enum CookieService {
     }
 
     @MainActor
-    static func allCookies(for accountID: UUID) async -> [HTTPCookie] {
+    static func allCookies(
+        for accountID: UUID, timeout: TimeInterval = 15
+    ) async -> [HTTPCookie] {
         let store = dataStore(for: accountID).httpCookieStore
         // Bounded wait: a wedged WebKit cookie store must not
         // hang credential export/login checks forever. The
         // timeout is generous; on expiry the caller sees an
         // empty store (and export verification fails closed).
-        let once = CookieContinuation<[HTTPCookie]>()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                once.setContinuation(continuation)
-                store.getAllCookies { cookies in
-                    once.resume(cookies)
-                }
-                once.startTimeout(after: 15_000_000_000, value: [])
-            }
-        } onCancel: {
-            // Caller gave up: do not hold it for the full
-            // timeout, and do not leave the timer running.
-            once.resume([])
+        // Concrete resume-once box + GCD timeout, no
+        // withTaskCancellationHandler nesting and no generic
+        // continuation box (build 22 crash class on
+        // iOS 17.1.2): cancellation no longer resumes early,
+        // the timeout cap is the bound and callers discard
+        // cancelled results anyway. The cap is 15s by
+        // default (export/restore verification); the
+        // login-state sweep passes 5s so one wedged store
+        // cannot stall every account's dot behind it.
+        let once = CookieListOnce()
+        store.getAllCookies { cookies in
+            once.resume(cookies)
+        }
+        once.startTimeout(seconds: timeout, value: [])
+        while true {
+            if let value = once.finishedValue() { return value }
+            try? await Task.sleep(nanoseconds: 5_000_000)
         }
     }
 
     @MainActor
-    static func setCookie(_ cookie: HTTPCookie, for accountID: UUID) async {
+    @discardableResult
+    static func setCookie(
+        _ cookie: HTTPCookie, for accountID: UUID,
+        timeout: TimeInterval = 15
+    ) async -> Bool {
+        guard timeout > 0 else { return false }
         let store = dataStore(for: accountID).httpCookieStore
-        let once = CookieContinuation<Void>()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation {
-                (continuation: CheckedContinuation<Void, Never>) in
-                once.setContinuation(continuation)
-                store.setCookie(cookie) {
-                    once.resume(())
-                }
-                once.startTimeout(after: 15_000_000_000, value: ())
-            }
-        } onCancel: {
-            once.resume(())
+        let once = CookieVoidOnce()
+        store.setCookie(cookie) {
+            once.resume(true)
+        }
+        once.startTimeout(seconds: timeout)
+        while true {
+            if let value = once.finishedValue() { return value }
+            try? await Task.sleep(nanoseconds: 5_000_000)
         }
     }
 
-    /// Resume-once box for the cookie-store timeout/cancel
-    /// races. Cancellation can fire before the continuation
-    /// exists (already-cancelled task), so a result that
-    /// arrives first is stored and delivered when the
-    /// continuation registers -- the old shape could lose the
-    /// resume entirely and hang the caller past the timeout.
-    /// The timeout task is cancelled on any resume instead of
-    /// lingering for the full 15s per call.
-    private final class CookieContinuation<Value>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<Value, Never>?
-        private var earlyResult: Value?
-        private var finished = false
-        private var timeoutTask: Task<Void, Never>?
+    /// Completion core for the cold-launch chain: no Swift
+    /// Task/continuation, GCD timeout, completion exactly
+    /// once on the main actor.
+    @MainActor
+    static func allCookies(
+        for accountID: UUID, timeout: TimeInterval = 15,
+        completion: @escaping @MainActor ([HTTPCookie]) -> Void
+    ) {
+        guard timeout > 0 else {
+            completion([])
+            return
+        }
+        let store = dataStore(for: accountID).httpCookieStore
+        let once = CookieListOnce()
+        once.onFinish = { cookies in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(cookies) }
+            }
+        }
+        store.getAllCookies { cookies in
+            once.resume(cookies)
+        }
+        once.startTimeout(seconds: timeout, value: [])
+    }
 
-        func setContinuation(
-            _ continuation: CheckedContinuation<Value, Never>
-        ) {
-            lock.lock()
-            if finished, let earlyResult {
-                self.earlyResult = nil
-                lock.unlock()
-                continuation.resume(returning: earlyResult)
+    @MainActor
+    static func setCookie(
+        _ cookie: HTTPCookie, for accountID: UUID,
+        timeout: TimeInterval = 15,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard timeout > 0 else {
+            completion(false)
+            return
+        }
+        let store = dataStore(for: accountID).httpCookieStore
+        let once = CookieVoidOnce()
+        once.onFinish = { ok in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(ok) }
+            }
+        }
+        store.setCookie(cookie) {
+            once.resume(true)
+        }
+        once.startTimeout(seconds: timeout)
+    }
+
+    /// Sequential batch write under ONE total deadline
+    /// (P1-2): per-cookie 15s caps alone let a wedged store
+    /// stall restore/replay for cookies x 15s (up to 1000).
+    /// Each write gets only the time left; expiry or a
+    /// shouldContinue veto fails the batch (callers keep
+    /// the pending copy / report restore failure).
+    @MainActor
+    static func setCookies(
+        _ cookies: [HTTPCookie], for accountID: UUID,
+        totalTimeout: TimeInterval,
+        shouldContinue: @escaping @MainActor () -> Bool = { true },
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        let deadline = Date().addingTimeInterval(totalTimeout)
+        func step(_ index: Int) {
+            if index >= cookies.count {
+                completion(true)
                 return
             }
-            self.continuation = continuation
-            lock.unlock()
+            guard shouldContinue() else {
+                completion(false)
+                return
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else {
+                completion(false)
+                return
+            }
+            setCookie(
+                cookies[index], for: accountID,
+                timeout: min(15, remaining)
+            ) { ok in
+                guard ok else {
+                    completion(false)
+                    return
+                }
+                step(index + 1)
+            }
         }
+        step(0)
+    }
 
-        func startTimeout(after nanoseconds: UInt64, value: Value) {
-            let task = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: nanoseconds)
-                guard !Task.isCancelled else { return }
+    /// Concrete resume-once boxes for the cookie-store
+    /// timeout race. A result that arrives before the
+    /// continuation registers is stored and delivered when
+    /// it registers; the GCD timeout is cancelled on any
+    /// resume instead of lingering for the full 15s.
+    private final class CookieListOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: [HTTPCookie]?
+        private var finished = false
+        private var timeoutItem: DispatchWorkItem?
+        var onFinish: (([HTTPCookie]) -> Void)?
+
+        func startTimeout(seconds: TimeInterval, value: [HTTPCookie]) {
+            let item = DispatchWorkItem { [weak self] in
                 self?.resume(value)
             }
             lock.lock()
             if finished {
                 lock.unlock()
-                task.cancel()
-            } else {
-                timeoutTask = task
-                lock.unlock()
+                item.cancel()
+                return
             }
+            timeoutItem = item
+            lock.unlock()
+            DispatchQueue.global().asyncAfter(
+                deadline: .now() + seconds, execute: item
+            )
         }
 
-        func resume(_ value: Value) {
+        func resume(_ value: [HTTPCookie]) {
             lock.lock()
             guard !finished else {
                 lock.unlock()
                 return
             }
             finished = true
-            let pending = continuation
-            continuation = nil
-            if pending == nil {
-                earlyResult = value
-            }
-            let timeout = timeoutTask
-            timeoutTask = nil
+            result = value
+            let item = timeoutItem
+            timeoutItem = nil
+            let finish = onFinish
+            onFinish = nil
             lock.unlock()
-            timeout?.cancel()
-            pending?.resume(returning: value)
+            item?.cancel()
+            finish?(value)
+        }
+
+        func finishedValue() -> [HTTPCookie]? {
+            lock.lock(); defer { lock.unlock() }
+            return finished ? result : nil
+        }
+    }
+
+    private final class CookieVoidOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Bool?
+        private var finished = false
+        private var timeoutItem: DispatchWorkItem?
+        var onFinish: ((Bool) -> Void)?
+
+        func startTimeout(seconds: TimeInterval) {
+            let item = DispatchWorkItem { [weak self] in
+                self?.resume(false)
+            }
+            lock.lock()
+            if finished {
+                lock.unlock()
+                item.cancel()
+                return
+            }
+            timeoutItem = item
+            lock.unlock()
+            DispatchQueue.global().asyncAfter(
+                deadline: .now() + seconds, execute: item
+            )
+        }
+
+        func resume(_ value: Bool) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            result = value
+            let item = timeoutItem
+            timeoutItem = nil
+            let finish = onFinish
+            onFinish = nil
+            lock.unlock()
+            item?.cancel()
+            finish?(value)
+        }
+
+        func finishedValue() -> Bool? {
+            lock.lock(); defer { lock.unlock() }
+            return finished ? result : nil
         }
     }
 
@@ -291,9 +454,21 @@ enum CookieService {
     /// `hatch_sess` on muse.ai means signed in; a session-only cookie is
     /// reported as unknown rather than guessing; absence means signed out.
     @MainActor
-    static func loginState(for accountID: UUID) async -> LoginState {
-        let cookies = await allCookies(for: accountID)
+    static func loginState(
+        for accountID: UUID, timeout: TimeInterval = 15
+    ) async -> LoginState {
+        let cookies = await allCookies(for: accountID, timeout: timeout)
         return loginState(from: cookies)
+    }
+
+    @MainActor
+    static func loginState(
+        for accountID: UUID, timeout: TimeInterval = 15,
+        completion: @escaping @MainActor (LoginState) -> Void
+    ) {
+        allCookies(for: accountID, timeout: timeout) { cookies in
+            completion(loginState(from: cookies))
+        }
     }
 
     static func loginState(from cookies: [HTTPCookie]) -> LoginState {

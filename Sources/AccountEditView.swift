@@ -209,7 +209,7 @@ struct AccountEditView: View {
         if let account {
             // No synchronous Keychain read here: init runs on the
             // presenting tap, and a slow Keychain froze the sheet
-            // before it appeared. The password is loaded in .task
+            // before it appeared. The password is loaded onAppear
             // below; proxyPasswordLoaded gates save/test meanwhile.
             _draft = State(initialValue: AccountDraft(account: account))
             _proxyPasswordLoaded = State(initialValue: false)
@@ -612,9 +612,18 @@ struct AccountEditView: View {
             } message: {
                 Text(store.t("proxy_disable_confirm_message"))
             }
-            .task {
-                guard accountID != nil, !proxyPasswordLoaded else { return }
-                loadProxyPassword()
+            .onAppear {
+                // GCD, not .task: let the sheet's first frame
+                // commit before the Keychain load starts (the
+                // load itself already runs detached; .task
+                // only added a SwiftUI task for a sync call).
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard accountID != nil,
+                              !proxyPasswordLoaded else { return }
+                        loadProxyPassword()
+                    }
+                }
             }
             .onChange(of: draft.proxyPassword) { _, newValue in
                 if !applyingLoadedProxyPassword {

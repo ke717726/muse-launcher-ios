@@ -85,6 +85,26 @@ enum UpdateChecker {
 
     /// Returns update info when a strictly newer release exists.
     /// Callers treat nil as "no update or check failed".
+    /// Callback core (P1-5): the launch path calls this from
+    /// GCD, so no Task/continuation is created to start a
+    /// check. Completion always runs on the main queue.
+    static func check(
+        account: Account?,
+        completion: @escaping @Sendable (UpdateInfo?) -> Void
+    ) {
+        checkWithStatus(account: account) { _, update in
+            completion(update)
+        }
+    }
+
+    /// Async shell over the callback core for existing
+    /// await callers (settings). Polls a concrete result
+    /// box instead of bridging with a continuation, so the
+    /// whole check path stays continuation-free. A
+    /// cancelled caller returns failure early; the fetch
+    /// itself keeps running under the in-flight registry
+    /// (a proxy change still cancels it) and its late
+    /// result is discarded.
     static func check(account: Account?) async -> UpdateInfo? {
         await checkWithStatus(account: account).update
     }
@@ -94,19 +114,79 @@ enum UpdateChecker {
     /// whose tag is not a plain numeric version (e.g. "latest") counts as
     /// a failed check, never as "up to date": comparing it numerically
     /// would parse it as [0] and always report no update.
-    static func checkWithStatus(account: Account?) async -> (succeeded: Bool, update: UpdateInfo?) {
-        guard isValidVersion(normalize(currentVersion)),
-              let latest = await fetchLatestRelease(account: account) else {
-            return (false, nil)
+    static func checkWithStatus(
+        account: Account?,
+        completion: @escaping @Sendable (Bool, UpdateInfo?) -> Void
+    ) {
+        // Completion always on the main queue, including
+        // the synchronous validation failures below, so UI
+        // callers can touch state directly in the callback.
+        let deliver: @Sendable (Bool, UpdateInfo?) -> Void = {
+            succeeded, update in
+            DispatchQueue.main.async {
+                completion(succeeded, update)
+            }
         }
-        if compare(latest.version, currentVersion) == .orderedDescending {
-            return (true, latest)
+        guard isValidVersion(normalize(currentVersion)) else {
+            deliver(false, nil)
+            return
         }
-        return (true, nil)
+        fetchLatestRelease(account: account) { latest in
+            guard let latest else {
+                deliver(false, nil)
+                return
+            }
+            if Self.compare(latest.version, Self.currentVersion)
+                == .orderedDescending {
+                deliver(true, latest)
+            } else {
+                deliver(true, nil)
+            }
+        }
     }
 
-    private static func fetchLatestRelease(account: Account?) async -> UpdateInfo? {
-        guard let url = URL(string: latestReleaseAPI) else { return nil }
+    static func checkWithStatus(account: Account?) async -> (succeeded: Bool, update: UpdateInfo?) {
+        let box = CheckResultBox()
+        checkWithStatus(account: account) { succeeded, update in
+            box.store(succeeded: succeeded, update: update)
+        }
+        while true {
+            if let result = box.poll() { return result }
+            if Task.isCancelled { return (false, nil) }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    /// Concrete result box for the async shell above
+    /// (no generic box, no continuation).
+    private final class CheckResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: (Bool, UpdateInfo?)?
+
+        func store(succeeded: Bool, update: UpdateInfo?) {
+            lock.lock()
+            if result == nil { result = (succeeded, update) }
+            lock.unlock()
+        }
+
+        func poll() -> (Bool, UpdateInfo?)? {
+            lock.lock()
+            defer { lock.unlock() }
+            return result
+        }
+    }
+
+    /// Completion runs on the session delegate queue (or
+    /// synchronously for the pre-session failures);
+    /// `checkWithStatus` re-hops to the main queue.
+    private static func fetchLatestRelease(
+        account: Account?,
+        completion: @escaping @Sendable (UpdateInfo?) -> Void
+    ) {
+        guard let url = URL(string: latestReleaseAPI) else {
+            completion(nil)
+            return
+        }
         var request = URLRequest(url: url)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
@@ -120,8 +200,11 @@ enum UpdateChecker {
         let registration = registerInFlight(accountID: account?.id) {
             delegate.cancel()
         }
-        defer {
-            unregisterInFlight(
+        // Unregistered exactly once on every exit below:
+        // synchronously for the pre-session failures, in
+        // the fetch completion otherwise.
+        let unregister: @Sendable () -> Void = {
+            Self.unregisterInFlight(
                 key: registration.key, token: registration.token
             )
         }
@@ -148,17 +231,32 @@ enum UpdateChecker {
                 passwordState: ProxyCredentialStore.passwordState(
                     for: account.id
                 )
-            ) else { return nil }
+            ) else {
+                unregister()
+                completion(nil)
+                return
+            }
             configuration.proxyConfigurations = [proxy]
         } else if account?.forceProxy == true {
-            return nil
+            unregister()
+            completion(nil)
+            return
         }
         let session = URLSession(
             configuration: configuration, delegate: delegate,
             delegateQueue: nil
         )
-        defer { session.finishTasksAndInvalidate() }
-        guard let data = await delegate.fetch(session: session, request: request),
+        delegate.fetch(session: session, request: request) { data in
+            session.finishTasksAndInvalidate()
+            unregister()
+            completion(Self.parseLatestRelease(data))
+        }
+    }
+
+    private static func parseLatestRelease(
+        _ data: Data?
+    ) -> UpdateInfo? {
+        guard let data,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               // /releases/latest already excludes drafts and
               // prereleases; reject explicitly anyway so a
@@ -188,7 +286,7 @@ enum UpdateChecker {
     /// capped at `maxBytes` -- a declared Content-Length over
     /// the cap aborts at header time, otherwise the chunk that
     /// crosses the cap cancels the download.
-    // @unchecked Sendable: continuation/task/finished are
+    // @unchecked Sendable: completion/task/finished are
     // lock-guarded; data/hops are touched only on the
     // session's serial delegate queue.
     private final class CappedFetchDelegate: NSObject,
@@ -196,7 +294,7 @@ enum UpdateChecker {
         private let maxBytes: Int
         private var data = Data()
         private var hops = 0
-        private var continuation: CheckedContinuation<Data?, Never>?
+        private var completion: (@Sendable (Data?) -> Void)?
         private var earlyResult: Data??
         private var finished = false
         private let lock = NSLock()
@@ -207,31 +305,34 @@ enum UpdateChecker {
 
         private var task: URLSessionDataTask?
 
+        /// Callback fetch (P1-5): no continuation anywhere
+        /// in the check path. External cancellation still
+        /// arrives via the in-flight registry cancel(),
+        /// which cancels the URLSession task and finishes
+        /// nil through didCompleteWithError/finish.
+        /// Completion runs on the delegate queue, or
+        /// synchronously when cancellation already latched
+        /// a result before the fetch started.
         func fetch(
-            session: URLSession, request: URLRequest
-        ) async -> Data? {
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in
-                    lock.lock()
-                    if finished {
-                        // Cancellation landed before the
-                        // continuation existed; deliver the
-                        // stored result instead of hanging.
-                        let result = earlyResult ?? nil
-                        earlyResult = nil
-                        lock.unlock()
-                        continuation.resume(returning: result)
-                        return
-                    }
-                    self.continuation = continuation
-                    let task = session.dataTask(with: request)
-                    self.task = task
-                    lock.unlock()
-                    task.resume()
-                }
-            } onCancel: {
-                cancel()
+            session: URLSession, request: URLRequest,
+            completion: @escaping @Sendable (Data?) -> Void
+        ) {
+            lock.lock()
+            if finished {
+                // Cancellation landed before the fetch
+                // started; deliver the stored result
+                // instead of creating the task.
+                let result = earlyResult ?? nil
+                earlyResult = nil
+                lock.unlock()
+                completion(result)
+                return
             }
+            self.completion = completion
+            let task = session.dataTask(with: request)
+            self.task = task
+            lock.unlock()
+            task.resume()
         }
 
         /// External cancellation (proxy changed mid-check):
@@ -253,13 +354,13 @@ enum UpdateChecker {
                 return
             }
             finished = true
-            let continuation = self.continuation
-            self.continuation = nil
-            if continuation == nil {
+            let completion = self.completion
+            self.completion = nil
+            if completion == nil {
                 earlyResult = result
             }
             lock.unlock()
-            continuation?.resume(returning: result)
+            completion?(result)
         }
 
         func urlSession(

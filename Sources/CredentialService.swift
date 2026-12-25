@@ -67,8 +67,7 @@ enum CredentialService {
     // deletion and drop its pending copy instead of
     // resurrecting credentials for a deleted account.
     @MainActor private static var operationOwner: UUID?
-    @MainActor private static var operationWaiters:
-        [(UUID, CheckedContinuation<Bool, Never>)] = []
+    @MainActor private static var operationQueue: [UUID] = []
     @MainActor private static var pendingGenerations: [UUID: Int] = [:]
 
     // Deliberately concrete (no generic/rethrows/@TaskLocal):
@@ -82,68 +81,70 @@ enum CredentialService {
     // re-entry: export/restore/apply impls never call the lock.
     @MainActor
     private static func acquireOperationLock() async -> UUID? {
-        // Idle fast path must honour cancellation too: a task
-        // cancelled before it even queued must not take the
-        // lock and run export/restore/replay anyway.
         if Task.isCancelled { return nil }
         let token = UUID()
-        if operationOwner == nil {
+        if operationOwner == nil, operationQueue.isEmpty {
             operationOwner = token
             return token
         }
-        let acquired: Bool = await withTaskCancellationHandler {
-            await withCheckedContinuation {
-                (continuation: CheckedContinuation<Bool, Never>) in
+        operationQueue.append(token)
+        while true {
+            if Task.isCancelled {
+                operationQueue.removeAll { $0 == token }
+                return nil
+            }
+            if operationOwner == nil,
+               operationQueue.first == token {
+                operationQueue.removeFirst()
+                operationOwner = token
                 if Task.isCancelled {
-                    continuation.resume(returning: false)
-                } else {
-                    operationWaiters.append((token, continuation))
+                    releaseOperationLock(token)
+                    return nil
                 }
+                return token
             }
-        } onCancel: {
-            Task { @MainActor in
-                cancelOperationWaiter(token)
-            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        guard acquired else { return nil }
-        if Task.isCancelled {
-            releaseOperationLock(token)
-            return nil
-        }
-        return token
     }
 
+    /// Completion form for the cold-launch chain: GCD
+    /// polling on the main queue, no Swift Task frame.
+    /// No cancellation (the launch caller is not
+    /// cancellable); FIFO order matches the async form.
     @MainActor
-    private static func cancelOperationWaiter(_ token: UUID) {
-        guard let index = operationWaiters.firstIndex(
-            where: { $0.0 == token }
-        ) else { return }
-        let (_, continuation) = operationWaiters.remove(at: index)
-        continuation.resume(returning: false)
+    private static func acquireOperationLock(
+        completion: @escaping @MainActor (UUID) -> Void
+    ) {
+        let token = UUID()
+        if operationOwner == nil, operationQueue.isEmpty {
+            operationOwner = token
+            completion(token)
+            return
+        }
+        operationQueue.append(token)
+        func poll() {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.01
+            ) {
+                MainActor.assumeIsolated {
+                    if operationOwner == nil,
+                       operationQueue.first == token {
+                        operationQueue.removeFirst()
+                        operationOwner = token
+                        completion(token)
+                    } else {
+                        poll()
+                    }
+                }
+            }
+        }
+        poll()
     }
 
     @MainActor
     private static func releaseOperationLock(_ token: UUID) {
         guard operationOwner == token else { return }
-        if operationWaiters.isEmpty {
-            operationOwner = nil
-        } else {
-            let (next, continuation) = operationWaiters.removeFirst()
-            operationOwner = next
-            continuation.resume(returning: true)
-        }
-    }
-
-    @MainActor
-    private static func withBoolOperationLock(
-        _ operation: @escaping () async -> Bool
-    ) async -> Bool {
-        guard let token = await acquireOperationLock() else {
-            return false
-        }
-        let result = await operation()
-        releaseOperationLock(token)
-        return result
+        operationOwner = nil
     }
 
     @MainActor
@@ -637,9 +638,14 @@ enum CredentialService {
         _ archiveCookies: [CredentialArchive.ArchiveCookie],
         for accountID: UUID
     ) async -> Bool {
-        await withBoolOperationLock {
-            await restoreCookiesImpl(archiveCookies, for: accountID)
+        guard let token = await acquireOperationLock() else {
+            return false
         }
+        let result = await restoreCookiesImpl(
+            archiveCookies, for: accountID
+        )
+        releaseOperationLock(token)
+        return result
     }
 
     /// Cookies kept as the Keychain pending copy: session
@@ -743,6 +749,11 @@ enum CredentialService {
               ) else {
             return false
         }
+        // One total deadline for the whole batch (P1-2):
+        // per-cookie 15s caps alone stall a wedged store
+        // for cookies x 15s. Expiry fails the restore;
+        // the pending copy stays for replay.
+        let batchDeadline = Date().addingTimeInterval(60)
         for cookie in httpCookies {
             // Account deleted mid-injection: stop before
             // writing another cookie into a store deletion
@@ -756,7 +767,14 @@ enum CredentialService {
                 CookieService.enqueueWebsiteDataDeletion(accountID)
                 return false
             }
-            await CookieService.setCookie(cookie, for: accountID)
+            let remaining = batchDeadline.timeIntervalSinceNow
+            guard remaining > 0,
+                  await CookieService.setCookie(
+                      cookie, for: accountID,
+                      timeout: min(15, remaining)
+                  ) else {
+                return false
+            }
         }
         guard pendingGeneration(for: accountID) == generation
         else {
@@ -765,7 +783,11 @@ enum CredentialService {
             return false
         }
 
-        let readBack = await CookieService.allCookies(for: accountID)
+        let readRemaining = batchDeadline.timeIntervalSinceNow
+        guard readRemaining > 0 else { return false }
+        let readBack = await CookieService.allCookies(
+            for: accountID, timeout: min(15, readRemaining)
+        )
         let verified = CookieService.hasUsableSessionCookie(readBack)
             && usable.allSatisfy { expected in
                 readBack.contains {
@@ -830,9 +852,12 @@ enum CredentialService {
     /// @MainActor for the same WebKit threading reason as restoreCookies.
     @MainActor
     static func applyPendingCookies(for accountID: UUID) async -> Bool {
-        await withBoolOperationLock {
-            await applyPendingCookiesImpl(for: accountID)
+        guard let token = await acquireOperationLock() else {
+            return false
         }
+        let result = await applyPendingCookiesImpl(for: accountID)
+        releaseOperationLock(token)
+        return result
     }
 
     @MainActor
@@ -952,6 +977,7 @@ enum CredentialService {
             }
             httpCookies.append(cookie)
         }
+        let batchDeadline = Date().addingTimeInterval(30)
         for cookie in httpCookies {
             guard pendingGeneration(for: accountID) == generation
             else {
@@ -961,7 +987,14 @@ enum CredentialService {
                 CookieService.enqueueWebsiteDataDeletion(accountID)
                 return false
             }
-            await CookieService.setCookie(cookie, for: accountID)
+            let remaining = batchDeadline.timeIntervalSinceNow
+            guard remaining > 0,
+                  await CookieService.setCookie(
+                      cookie, for: accountID,
+                      timeout: min(15, remaining)
+                  ) else {
+                return false
+            }
         }
         guard pendingGeneration(for: accountID) == generation
         else {
@@ -969,7 +1002,11 @@ enum CredentialService {
             CookieService.enqueueWebsiteDataDeletion(accountID)
             return false
         }
-        let readBack = await CookieService.allCookies(for: accountID)
+        let readRemaining = batchDeadline.timeIntervalSinceNow
+        guard readRemaining > 0 else { return false }
+        let readBack = await CookieService.allCookies(
+            for: accountID, timeout: min(15, readRemaining)
+        )
         guard isVerified(in: readBack) else {
             // Injection did not land (store dropped/rejected a
             // cookie): keep pending for the retry rebuild.
@@ -985,6 +1022,177 @@ enum CredentialService {
         // caller stays blocked and the retry re-verifies (exact
         // match above) and retries the delete.
         return KeychainHelper.delete(account: accountID.uuidString)
+    }
+
+    /// Completion form for first navigation (cold-launch
+    /// chain, P1-1): GCD + callbacks only, no Swift Task
+    /// frame. Same semantics and 30s total batch deadline
+    /// (P1-2) as the async form; completion exactly once
+    /// on the main actor.
+    @MainActor
+    static func applyPendingCookies(
+        for accountID: UUID,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        acquireOperationLock { token in
+            applyPendingCookiesImpl(
+                for: accountID
+            ) { result in
+                releaseOperationLock(token)
+                completion(result)
+            }
+        }
+    }
+
+    @MainActor
+    private static func applyPendingCookiesImpl(
+        for accountID: UUID,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        let deadline = Date().addingTimeInterval(30)
+        func remaining() -> TimeInterval {
+            deadline.timeIntervalSinceNow
+        }
+        let generation = pendingGeneration(for: accountID)
+        let data: Data
+        switch KeychainHelper.loadResult(account: accountID.uuidString) {
+        case .notFound:
+            completion(true)
+            return
+        case .failed:
+            completion(false)
+            return
+        case .found(let found):
+            data = found
+        }
+        guard let decoded = try? JSONDecoder().decode(
+            [CredentialArchive.ArchiveCookie].self, from: data
+        ) else {
+            completion(false)
+            return
+        }
+        let now = Date()
+        let filtered = decoded.filter { cookie in
+            (cookie.isSession
+                || cookie.name == CookieService.sessionCookieName)
+                && CookieService.isMuseCookieDomain(cookie.domain)
+                && (cookie.expiresUnixSeconds.map {
+                    Date(timeIntervalSince1970: $0) > now
+                } ?? true)
+        }
+        var byIdentity: [String: CredentialArchive.ArchiveCookie] = [:]
+        for cookie in filtered {
+            byIdentity[
+                CookieService.cookieIdentity(
+                    domain: cookie.domain, path: cookie.path,
+                    name: cookie.name
+                )
+            ] = cookie
+        }
+        let cookies = Array(byIdentity.values)
+        func isVerified(in storeCookies: [HTTPCookie]) -> Bool {
+            let allPresent = cookies.allSatisfy { expected in
+                storeCookies.contains {
+                    $0.value == expected.value
+                        && CookieService.cookieIdentity(
+                            domain: $0.domain, path: $0.path,
+                            name: $0.name
+                        ) == CookieService.cookieIdentity(
+                            domain: expected.domain,
+                            path: expected.path,
+                            name: expected.name
+                        )
+                }
+            }
+            guard allPresent else { return false }
+            if cookies.contains(where: {
+                $0.name == CookieService.sessionCookieName
+            }) {
+                return CookieService.hasUsableSessionCookie(storeCookies)
+            }
+            return true
+        }
+        guard !cookies.isEmpty, cookies.count <= 1000 else {
+            guard remaining() > 0 else {
+                completion(false)
+                return
+            }
+            CookieService.allCookies(
+                for: accountID, timeout: min(15, remaining())
+            ) { existing in
+                guard CookieService.hasUsableSessionCookie(existing)
+                else {
+                    completion(false)
+                    return
+                }
+                completion(KeychainHelper.delete(
+                    account: accountID.uuidString
+                ))
+            }
+            return
+        }
+        guard remaining() > 0 else {
+            completion(false)
+            return
+        }
+        CookieService.allCookies(
+            for: accountID, timeout: min(15, remaining())
+        ) { existing in
+            if isVerified(in: existing) {
+                completion(KeychainHelper.delete(
+                    account: accountID.uuidString
+                ))
+                return
+            }
+            var httpCookies: [HTTPCookie] = []
+            httpCookies.reserveCapacity(cookies.count)
+            for archiveCookie in cookies {
+                guard let cookie = httpCookie(from: archiveCookie)
+                else {
+                    completion(false)
+                    return
+                }
+                httpCookies.append(cookie)
+            }
+            guard remaining() > 0 else {
+                completion(false)
+                return
+            }
+            CookieService.setCookies(
+                httpCookies, for: accountID,
+                totalTimeout: remaining(),
+                shouldContinue: {
+                    pendingGeneration(for: accountID) == generation
+                }
+            ) { ok in
+                guard pendingGeneration(for: accountID) == generation
+                else {
+                    _ = KeychainHelper.delete(
+                        account: accountID.uuidString
+                    )
+                    CookieService.enqueueWebsiteDataDeletion(accountID)
+                    completion(false)
+                    return
+                }
+                guard ok, remaining() > 0 else {
+                    completion(false)
+                    return
+                }
+                CookieService.allCookies(
+                    for: accountID, timeout: min(15, remaining())
+                ) { readBack in
+                    guard isVerified(in: readBack),
+                          pendingGeneration(for: accountID) == generation
+                    else {
+                        completion(false)
+                        return
+                    }
+                    completion(KeychainHelper.delete(
+                        account: accountID.uuidString
+                    ))
+                }
+            }
+        }
     }
 
     /// Returns false when the pending copy could not be removed

@@ -373,17 +373,17 @@ final class AccountStore: ObservableObject {
         // honoured instead of the init-time snapshot.
         let shouldPersistInitially = needsInitialPersist
         needsInitialPersist = false
-        Task { @MainActor [weak self] in
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            guard let self else { return }
-            self.pruneStaleArtifacts()
-            self.scheduleOrphanCredentialSweep()
-            CookieService.processPendingWebsiteDataDeletions()
-            self.checkKeychainSentinel()
-            self.pruneOrphanAvatarFiles()
-            if shouldPersistInitially {
-                self.persist()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pruneStaleArtifacts()
+                self.scheduleOrphanCredentialSweep()
+                CookieService.processPendingWebsiteDataDeletions()
+                self.checkKeychainSentinel()
+                self.pruneOrphanAvatarFiles()
+                if shouldPersistInitially {
+                    self.persist()
+                }
             }
         }
     }
@@ -2644,25 +2644,6 @@ final class AccountStore: ObservableObject {
         return true
     }
 
-    /// Awaits the durable outcome of a commit (import path:
-    /// success must be proven before reporting imported counts).
-    private func commitAsync(
-        accounts candidateAccounts: [Account],
-        selectedID: UUID?,
-        nextSeq candidateNextSeq: Int64,
-        suppressSaveError: Bool = false
-    ) async -> Bool {
-        await withCheckedContinuation { continuation in
-            commit(
-                accounts: candidateAccounts, selectedID: selectedID,
-                nextSeq: candidateNextSeq,
-                suppressSaveError: suppressSaveError
-            ) { success in
-                continuation.resume(returning: success)
-            }
-        }
-    }
-
     private func handlePersistResult(generation: Int, success: Bool) {
         // A result at or below the durable generation was already
         // superseded by a newer durable snapshot; acting on it
@@ -4371,10 +4352,31 @@ final class AccountStore: ObservableObject {
             created.append(account)
         }
         let selection = selectedAccountID ?? created.first?.id
-        let durable = await commitAsync(
+        // Completion callback, no commitAsync continuation
+        // wrapper: success must be proven durable before
+        // reporting imported counts, but importAccounts keeps
+        // its async signature for its caller, so poll the
+        // completion's result (invoked exactly once on the
+        // main actor) instead of bridging with a continuation.
+        // Cancellation does not abandon the wait -- the old
+        // continuation also resumed only with the durable
+        // outcome -- so a cancelled task yields instead of
+        // sleeping (sleep would throw immediately and spin).
+        var durableResult: Bool?
+        commit(
             accounts: candidate, selectedID: selection, nextSeq: seq,
             suppressSaveError: true
-        )
+        ) { success in
+            durableResult = success
+        }
+        while durableResult == nil {
+            if Task.isCancelled {
+                await Task.yield()
+            } else {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+        let durable = durableResult ?? false
         guard durable else {
             let cleaned = await Self.rollbackImportPreparation(
                 preparation.prepared.map {
@@ -4425,9 +4427,13 @@ final class AccountStore: ObservableObject {
     /// would capture those IDs as protected and the sweep
     /// would spare exactly the orphans it was meant to reap.
     private func scheduleOrphanSweepAfterImportCleanup() {
-        Task { @MainActor [weak self] in
-            await Task.yield()
-            self?.scheduleOrphanCredentialSweep()
+        // GCD, not Task/yield: the main-queue block runs after
+        // importAccounts returns (and its defer unregisters
+        // the preparing IDs), same ordering the yield gave.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.scheduleOrphanCredentialSweep()
+            }
         }
     }
 
@@ -4669,8 +4675,8 @@ final class AccountStore: ObservableObject {
     /// Trade-off: killing the app inside the window loses only
     /// these scan records, which the next scan rediscovers; no
     /// account/settings data rides on this path.
-    private var pendingThreadScanCommit: Task<Void, Never>?
-    private static let threadScanCommitDelayNanoseconds: UInt64 = 5_000_000_000
+    private var pendingThreadScanCommit: DispatchWorkItem?
+    private static let threadScanCommitDelay: TimeInterval = 5
     /// `lastSeenAt` only drives sort order, the per-group cap and
     /// a short-style date label, so refreshing it on every scan
     /// made every rescan a guaranteed commit even when nothing
@@ -4763,24 +4769,33 @@ final class AccountStore: ObservableObject {
     }
 
     private func scheduleThreadScanCommit() {
+        // DispatchWorkItem debounce: cancelling the previous
+        // item before it fires prevents it running at all, so
+        // a superseded flush can neither commit nor clear the
+        // newer item's slot (the old Task needed an explicit
+        // isCancelled check for the same guarantee).
         pendingThreadScanCommit?.cancel()
-        pendingThreadScanCommit = Task { @MainActor [weak self] in
-            try? await Task.sleep(
-                nanoseconds: Self.threadScanCommitDelayNanoseconds
-            )
-            guard !Task.isCancelled, let self else { return }
-            self.pendingThreadScanCommit = nil
-            // Scan records are a rediscoverable cache: a failed
-            // flush rolls back silently instead of popping a
-            // save-error alert for background work.
-            self.commit(
-                accounts: self.accounts,
-                selectedID: self.selectedAccountID,
-                nextSeq: self.nextSeq,
-                threads: self.mergedThreads,
-                suppressSaveError: true
-            )
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pendingThreadScanCommit = nil
+                // Scan records are a rediscoverable cache: a
+                // failed flush rolls back silently instead of
+                // popping a save-error alert for background work.
+                self.commit(
+                    accounts: self.accounts,
+                    selectedID: self.selectedAccountID,
+                    nextSeq: self.nextSeq,
+                    threads: self.mergedThreads,
+                    suppressSaveError: true
+                )
+            }
         }
+        pendingThreadScanCommit = item
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.threadScanCommitDelay,
+            execute: item
+        )
     }
 
     func removeThread(id: String) {
@@ -4885,56 +4900,115 @@ final class AccountStore: ObservableObject {
 
     // MARK: - Login state
 
-    private var loginStateRefreshGeneration = 0
+    /// Single sequential worker behind both refresh entry
+    /// points (batch sweep and per-page didFinish): the two
+    /// used to run in parallel and re-read the same account's
+    /// cookie store concurrently. Requests now queue here and
+    /// dedupe -- an ID already queued (or queued in the
+    /// current batch, not yet read) is read once, after the
+    /// request, so it is fresh enough; an ID whose read is
+    /// already in flight may predate the cookie change that
+    /// prompted the request (didFinish right after sign-in),
+    /// so it gets exactly one re-read and the in-flight
+    /// result is dropped instead of flashing a stale state.
+    private var loginStatePendingIDs: [UUID] = []
+    private var loginStateQueuedBatchIDs: Set<UUID> = []
+    private var loginStateInFlightID: UUID?
+    private var loginStateRerunIDs: Set<UUID> = []
+    private var loginStateWorkerRunning = false
+    /// Per-read cap for login dots only (was the 15s
+    /// allCookies default, so a wedged store stalled the
+    /// whole sweep N x 15s). Export/restore keep 15s.
+    private static let loginStateReadTimeout: TimeInterval = 5
+    /// Publish once per batch of two: one publish for the
+    /// whole sweep delayed every dot behind the slowest
+    /// account, one per account re-rendered the whole tree
+    /// (including any open sheet) per cookie-store read.
+    private static let loginStateBatchSize = 2
 
     func refreshLoginStates() {
-        // Batch: one publish for the whole sweep. Per-account
-        // assignment fired objectWillChange (whole-tree re-render,
-        // including any open sheet) once per account as each
-        // cookie-store read landed. Reads run with bounded
-        // concurrency instead of strictly one-by-one (launch
-        // with many accounts waited on every store in series);
-        // only the newest sweep may publish, so a slow older
-        // sweep cannot overwrite fresher states.
-        loginStateRefreshGeneration += 1
-        let generation = loginStateRefreshGeneration
-        let ids = accounts.map(\.id)
-        Task { @MainActor [weak self] in
-            var results: [UUID: LoginState] = [:]
-            var chunkStart = 0
-            while chunkStart < ids.count {
-                let chunk = Array(
-                    ids[chunkStart..<min(chunkStart + 8, ids.count)]
-                )
-                chunkStart += chunk.count
-                await withTaskGroup(
-                    of: (UUID, LoginState).self
-                ) { group in
-                    for id in chunk {
-                        group.addTask { @MainActor in
-                            (id, await CookieService.loginState(for: id))
-                        }
-                    }
-                    for await (id, state) in group {
-                        results[id] = state
-                    }
-                }
-            }
-            guard let self,
-                  generation == self.loginStateRefreshGeneration
-            else { return }
-            var next = self.loginStates
-            for (id, state) in results where next[id] != state {
-                next[id] = state
-            }
-            if next != self.loginStates { self.loginStates = next }
-        }
+        enqueueLoginStateRefresh(ids: accounts.map(\.id))
     }
 
     func refreshLoginState(id: UUID) {
-        Task { @MainActor in
-            let state = await CookieService.loginState(for: id)
-            if loginStates[id] != state { loginStates[id] = state }
+        enqueueLoginStateRefresh(ids: [id])
+    }
+
+    private func enqueueLoginStateRefresh(ids: [UUID]) {
+        for id in ids {
+            if id == loginStateInFlightID {
+                loginStateRerunIDs.insert(id)
+            } else if !loginStateQueuedBatchIDs.contains(id),
+                      !loginStatePendingIDs.contains(id) {
+                loginStatePendingIDs.append(id)
+            }
+        }
+        guard !loginStateWorkerRunning,
+              !loginStatePendingIDs.isEmpty else { return }
+        loginStateWorkerRunning = true
+        // GCD, no Swift Task: the batch sweep is scheduled
+        // on the cold-launch chain (build 22 crash class).
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.runLoginStateWorkerStep()
+            }
+        }
+    }
+
+    private func runLoginStateWorkerStep() {
+        // Sequential reads, no withTaskGroup/Task: each
+        // read is a GCD-timed callback, so the main thread
+        // is never blocked; only total sweep time grows
+        // with account count (capped per account, published
+        // batch by batch). Requests enqueued while a read
+        // is in flight are picked up by the next step; the
+        // empty check and clearing the running flag are
+        // one synchronous segment, so no request can slip
+        // between them and strand in the queue.
+        guard !loginStatePendingIDs.isEmpty else {
+            loginStateWorkerRunning = false
+            return
+        }
+        let batch = Array(
+            loginStatePendingIDs.prefix(Self.loginStateBatchSize)
+        )
+        loginStatePendingIDs.removeFirst(batch.count)
+        loginStateQueuedBatchIDs = Set(batch)
+        processLoginStateBatch(batch, index: 0, results: [:])
+    }
+
+    private func processLoginStateBatch(
+        _ batch: [UUID], index: Int,
+        results: [UUID: LoginState]
+    ) {
+        guard index < batch.count else {
+            var next = loginStates
+            for (id, state) in results where next[id] != state {
+                next[id] = state
+            }
+            if next != loginStates { loginStates = next }
+            runLoginStateWorkerStep()
+            return
+        }
+        let id = batch[index]
+        loginStateQueuedBatchIDs.remove(id)
+        loginStateInFlightID = id
+        CookieService.loginState(
+            for: id, timeout: Self.loginStateReadTimeout
+        ) { [weak self] state in
+            guard let self else { return }
+            self.loginStateInFlightID = nil
+            var results = results
+            if self.loginStateRerunIDs.remove(id) != nil {
+                if !self.loginStatePendingIDs.contains(id) {
+                    self.loginStatePendingIDs.append(id)
+                }
+            } else {
+                results[id] = state
+            }
+            self.processLoginStateBatch(
+                batch, index: index + 1, results: results
+            )
         }
     }
 

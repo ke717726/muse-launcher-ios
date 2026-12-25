@@ -70,7 +70,12 @@ final class KeyboardActivityCenter: ObservableObject {
     /// keyboard is judged visible even when no waiter is
     /// parked in waitUntilIdle (a missed willHide otherwise
     /// left the account bar collapsed for the whole launch).
-    private var selfHealTask: Task<Void, Never>?
+    /// DispatchSourceTimer on the main queue, not a
+    /// Task.sleep loop: no Swift-concurrency task stays
+    /// parked for the whole keyboard session, and hiding
+    /// the keyboard cancels the timer outright (setVisible).
+    private var selfHealTimer: DispatchSourceTimer?
+    private var selfHealStaleChecks = 0
 
     private init() {
         let center = NotificationCenter.default
@@ -225,8 +230,7 @@ final class KeyboardActivityCenter: ObservableObject {
         if visible {
             scheduleSelfHeal()
         } else {
-            selfHealTask?.cancel()
-            selfHealTask = nil
+            stopSelfHeal()
         }
     }
 
@@ -238,27 +242,47 @@ final class KeyboardActivityCenter: ObservableObject {
     /// cannot fire mid-typing; backgrounded checks are
     /// skipped (first-responder state there proves nothing).
     private func scheduleSelfHeal() {
-        selfHealTask?.cancel()
-        selfHealTask = Task { @MainActor [weak self] in
-            var staleChecks = 0
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard let self, !Task.isCancelled,
-                      self.isVisible else { return }
-                guard self.isForeground,
-                      Date().timeIntervalSince(self.lastChangeAt) > 3
-                else { continue }
-                if self.keyboardStateLooksStale(forceFresh: true) {
-                    staleChecks += 1
-                    if staleChecks >= 2 {
-                        self.clearPendingRecalibration()
-                        self.setVisible(false)
-                        return
-                    }
-                } else {
-                    staleChecks = 0
-                }
+        stopSelfHeal()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        // First check after 2s, then every 2s -- the same
+        // cadence as the old sleep loop.
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            // Main-queue timer: already on the main thread.
+            MainActor.assumeIsolated {
+                self?.selfHealTick()
             }
+        }
+        selfHealTimer = timer
+        timer.resume()
+    }
+
+    private func stopSelfHeal() {
+        selfHealTimer?.cancel()
+        selfHealTimer = nil
+        selfHealStaleChecks = 0
+    }
+
+    private func selfHealTick() {
+        guard isVisible else {
+            stopSelfHeal()
+            return
+        }
+        // Backgrounded / inside the post-show grace: skip
+        // this tick, keeping the stale count, as the old
+        // loop's `continue` did.
+        guard isForeground,
+              Date().timeIntervalSince(lastChangeAt) > 3
+        else { return }
+        if keyboardStateLooksStale(forceFresh: true) {
+            selfHealStaleChecks += 1
+            if selfHealStaleChecks >= 2 {
+                clearPendingRecalibration()
+                // setVisible(false) stops the timer.
+                setVisible(false)
+            }
+        } else {
+            selfHealStaleChecks = 0
         }
     }
 

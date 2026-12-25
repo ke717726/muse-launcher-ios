@@ -1093,9 +1093,11 @@ final class WorkflowStore: ObservableObject {
     private func loadAsynchronously(backupURL: URL) {
         loadPending = true
         let mainURL = fileURL
-        // Utility priority so decoding up to 32MB does not
+        // Utility QoS so decoding up to 32MB does not
         // compete with first paint / first web view.
-        Task.detached(priority: .utility) { [weak self] in
+        // GCD, not Task.detached (P3-7): the cold-launch
+        // load stays off Swift Concurrency entirely.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let main = Self.readStoreFile(at: mainURL)
             let backup: StoreReadOutcome?
             if case .loaded = main {
@@ -1103,18 +1105,21 @@ final class WorkflowStore: ObservableObject {
             } else {
                 backup = Self.readStoreFile(at: backupURL)
             }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.loadPending = false
-                self.isLoaded = true
-                self.applyLoadOutcome(
-                    main: main, backupURL: backupURL,
-                    readBackup: { backup ?? .missing }
-                )
-                // Flush anything created during the load window
-                // (its persist was blocked above).
-                if self.persistGeneration > 0, !self.persistenceBlocked {
-                    self.persist()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.loadPending = false
+                    self.isLoaded = true
+                    self.applyLoadOutcome(
+                        main: main, backupURL: backupURL,
+                        readBackup: { backup ?? .missing }
+                    )
+                    // Flush anything created during the load
+                    // window (its persist was blocked above).
+                    if self.persistGeneration > 0,
+                       !self.persistenceBlocked {
+                        self.persist()
+                    }
                 }
             }
         }
@@ -1536,88 +1541,163 @@ final class WorkflowStore: ObservableObject {
     /// this: a baseline or attempt marker that only exists in
     /// memory does not survive a relaunch, so sending anyway
     /// can duplicate.
-    private func persistChecked() async -> Bool {
+    /// Callback core (P2-9): no continuation around the
+    /// writer submit. Completion runs exactly once on
+    /// the main actor -- synchronously only for the
+    /// load-pending / blocked refusals, before any write
+    /// is queued. Resubmits (stale / slimmed) recurse
+    /// through the writer queue, never on the stack.
+    private func persistChecked(
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
         if loadPending {
             persistGeneration += 1
-            return false
+            completion(false)
+            return
         }
         guard !persistenceBlocked else {
             saveError = "save_failed"
-            return false
+            completion(false)
+            return
         }
-        while true {
-            persistGeneration += 1
-            let generation = persistGeneration
-            let snapshot = storeSnapshot()
-            let url = fileURL
-            let (outcome, jobGeneration) = await withCheckedContinuation {
-                (continuation: CheckedContinuation<
-                    (WorkflowPersistWriter.Outcome, Int), Never
-                >) in
-                persistWriter.submit(
-                    generation: generation,
-                    snapshot: snapshot,
-                    fileURL: url,
-                    checked: true
-                ) { outcome, jobGeneration, _ in
-                    continuation.resume(returning: (outcome, jobGeneration))
-                }
-            }
-            switch outcome {
-            case .saved:
-                notePersistOutcome(
-                    outcome, generation: jobGeneration,
-                    slimIfTooLarge: false
-                )
-                return true
-            case .failed:
-                notePersistOutcome(
-                    outcome, generation: jobGeneration,
-                    slimIfTooLarge: false
-                )
-                return false
-            case .tooLarge(let excessBytes):
-                // Stale report: the state moved on while this
-                // snapshot was queued/encoding (a newer snapshot
-                // may already be smaller, e.g. a run was
-                // deleted). Slimming the *current* state by this
-                // snapshot's excess would shed history the
-                // current state may not need to shed. Resubmit
-                // the current state and let its own outcome
-                // decide; only an unchanged state is slimmed.
-                if runs != snapshot.runs
-                    || templates != snapshot.templates
-                    || breakers != snapshot.breakers {
-                    continue
-                }
-                // Never write a file load() would refuse: slim
-                // finished history and resubmit. If even that
-                // cannot fit, fail without touching the last
-                // good file on disk.
-                let slim = await slimStoreForPersist(
-                    excessBytes: excessBytes,
-                    stage: persistSlimStage
-                )
-                persistSlimStage = slim.stage
-                switch slim.shed {
-                case .some(true):
-                    break
-                case .none:
-                    // State moved on while slimming computed;
-                    // resubmit it and let its outcome decide.
-                    continue
-                case .some(false):
-                    // Earlier stages already shed memory but no
-                    // write can land: put the history back so
-                    // memory matches the untouched file on disk.
-                    rollbackSlimIfUnchanged()
-                    saveError = "save_failed"
-                    return false
+        persistCheckedAttempt(completion: completion)
+    }
+
+    private func persistCheckedAttempt(
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        persistGeneration += 1
+        let generation = persistGeneration
+        let snapshot = storeSnapshot()
+        persistWriter.submit(
+            generation: generation,
+            snapshot: snapshot,
+            fileURL: fileURL,
+            checked: true
+        ) { [weak self] outcome, jobGeneration, _ in
+            // Writer calls back on its own queue; outcome
+            // handling (note/slim/resubmit) is main-actor
+            // state, exactly as the awaited version resumed.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else {
+                        completion(false)
+                        return
+                    }
+                    switch outcome {
+                    case .saved:
+                        self.notePersistOutcome(
+                            outcome, generation: jobGeneration,
+                            slimIfTooLarge: false
+                        )
+                        completion(true)
+                    case .failed:
+                        self.notePersistOutcome(
+                            outcome, generation: jobGeneration,
+                            slimIfTooLarge: false
+                        )
+                        completion(false)
+                    case .tooLarge(let excessBytes):
+                        // Stale report: the state moved on
+                        // while this snapshot was queued/
+                        // encoding (a newer snapshot may
+                        // already be smaller, e.g. a run was
+                        // deleted). Slimming the *current*
+                        // state by this snapshot's excess
+                        // would shed history the current
+                        // state may not need to shed. Resubmit
+                        // the current state and let its own
+                        // outcome decide; only an unchanged
+                        // state is slimmed.
+                        if self.runs != snapshot.runs
+                            || self.templates != snapshot.templates
+                            || self.breakers != snapshot.breakers {
+                            self.persistCheckedAttempt(
+                                completion: completion
+                            )
+                            return
+                        }
+                        // Never write a file load() would
+                        // refuse: slim finished history and
+                        // resubmit. If even that cannot fit,
+                        // fail without touching the last good
+                        // file on disk. Slimming itself is
+                        // still the async helper (detached
+                        // compute); only this too-large path
+                        // creates a Task, never the submit.
+                        Task { @MainActor [weak self] in
+                            guard let self else {
+                                completion(false)
+                                return
+                            }
+                            let slim = await self
+                                .slimStoreForPersist(
+                                    excessBytes: excessBytes,
+                                    stage: self.persistSlimStage
+                                )
+                            self.persistSlimStage = slim.stage
+                            switch slim.shed {
+                            case .some(true), .none:
+                                // Shed and resubmit, or state
+                                // moved on while slimming
+                                // computed: either way resubmit
+                                // the current state and let its
+                                // outcome decide.
+                                self.persistCheckedAttempt(
+                                    completion: completion
+                                )
+                            case .some(false):
+                                // Earlier stages already shed
+                                // memory but no write can land:
+                                // put the history back so memory
+                                // matches the untouched file on
+                                // disk.
+                                self.rollbackSlimIfUnchanged()
+                                self.saveError = "save_failed"
+                                completion(false)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
+    /// Async shell over the callback core for existing
+    /// await callers. Polls a concrete result box
+    /// instead of bridging with a continuation. A
+    /// cancelled caller returns false early (so it never
+    /// sends against an unconfirmed marker); the write
+    /// chain itself continues and still notes its
+    /// outcome.
+    private func persistChecked() async -> Bool {
+        let box = PersistResultBox()
+        persistChecked { box.store($0) }
+        while true {
+            if let result = box.poll() { return result }
+            if Task.isCancelled { return false }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    /// Concrete result box for the async shell above
+    /// (no generic box, no continuation).
+    private final class PersistResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Bool?
+
+        func store(_ value: Bool) {
+            lock.lock()
+            if result == nil { result = value }
+            lock.unlock()
+        }
+
+        func poll() -> Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            return result
+        }
+    }
     private func notePersistOutcome(
         _ outcome: WorkflowPersistWriter.Outcome,
         generation: Int,

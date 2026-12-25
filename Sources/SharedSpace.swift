@@ -187,15 +187,173 @@ final class SharedSpaceStore: ObservableObject {
     /// `Task.detached` never inherits the caller's cancellation,
     /// so page dismissal could not stop a 512MB build. The
     /// work itself must poll `Task.isCancelled` in its loops.
-    nonisolated static func runCancellableDetached<T: Sendable>(
+    ///
+    /// Deliberately concrete overloads (P2-1): no generic
+    /// async function and no cancellation-handler wrapper
+    /// (same hazard class as the 1.5.5(22) FD74313F
+    /// swift_task_dealloc crash). The caller polls every
+    /// 10ms; on caller cancellation it cancels the detached
+    /// task once and keeps polling until the work lands its
+    /// result in the box, exactly as awaiting its value did.
+    private final class DetachedInt64Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Int64?
+        private var done = false
+        func store(_ result: Int64?) {
+            lock.lock(); value = result; done = true; lock.unlock()
+        }
+        func poll() -> (done: Bool, value: Int64?) {
+            lock.lock(); defer { lock.unlock() }
+            return (done, value)
+        }
+    }
+
+    private final class DetachedFeedPayloadBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: FeedPayload?
+        private var done = false
+        func store(_ result: FeedPayload?) {
+            lock.lock(); value = result; done = true; lock.unlock()
+        }
+        func poll() -> (done: Bool, value: FeedPayload?) {
+            lock.lock(); defer { lock.unlock() }
+            return (done, value)
+        }
+    }
+
+    private final class DetachedExportBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Result<URL, ExportError>?
+        func store(_ result: Result<URL, ExportError>) {
+            lock.lock(); value = result; lock.unlock()
+        }
+        func poll() -> Result<URL, ExportError>? {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+    }
+
+    private final class DetachedSalvageBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: SalvageResult?
+        func store(_ result: SalvageResult) {
+            lock.lock(); value = result; lock.unlock()
+        }
+        func poll() -> SalvageResult? {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+    }
+
+    private final class DetachedImportBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Result<PendingSpaceImport, SpaceImportError>?
+        func store(
+            _ result: Result<PendingSpaceImport, SpaceImportError>
+        ) {
+            lock.lock(); value = result; lock.unlock()
+        }
+        func poll() -> Result<PendingSpaceImport, SpaceImportError>? {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+    }
+
+    nonisolated static func runCancellableDetached(
         priority: TaskPriority = .userInitiated,
-        _ operation: @escaping @Sendable () -> T
-    ) async -> T {
-        let task = Task.detached(priority: priority) { operation() }
-        return await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            task.cancel()
+        _ operation: @escaping @Sendable () -> Int64?
+    ) async -> Int64? {
+        let box = DetachedInt64Box()
+        let task = Task.detached(priority: priority) {
+            box.store(operation())
+        }
+        var cancelSent = false
+        while true {
+            let state = box.poll()
+            if state.done { return state.value }
+            if Task.isCancelled, !cancelSent {
+                cancelSent = true
+                task.cancel()
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    nonisolated static func runCancellableDetached(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable () -> FeedPayload?
+    ) async -> FeedPayload? {
+        let box = DetachedFeedPayloadBox()
+        let task = Task.detached(priority: priority) {
+            box.store(operation())
+        }
+        var cancelSent = false
+        while true {
+            let state = box.poll()
+            if state.done { return state.value }
+            if Task.isCancelled, !cancelSent {
+                cancelSent = true
+                task.cancel()
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    nonisolated static func runCancellableDetached(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable () -> Result<URL, ExportError>
+    ) async -> Result<URL, ExportError> {
+        let box = DetachedExportBox()
+        let task = Task.detached(priority: priority) {
+            box.store(operation())
+        }
+        var cancelSent = false
+        while true {
+            if let value = box.poll() { return value }
+            if Task.isCancelled, !cancelSent {
+                cancelSent = true
+                task.cancel()
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    private nonisolated static func runCancellableDetached(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable () -> SalvageResult
+    ) async -> SalvageResult {
+        let box = DetachedSalvageBox()
+        let task = Task.detached(priority: priority) {
+            box.store(operation())
+        }
+        var cancelSent = false
+        while true {
+            if let value = box.poll() { return value }
+            if Task.isCancelled, !cancelSent {
+                cancelSent = true
+                task.cancel()
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    nonisolated static func runCancellableDetached(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable ()
+            -> Result<PendingSpaceImport, SpaceImportError>
+    ) async -> Result<PendingSpaceImport, SpaceImportError> {
+        let box = DetachedImportBox()
+        let task = Task.detached(priority: priority) {
+            box.store(operation())
+        }
+        var cancelSent = false
+        while true {
+            if let value = box.poll() { return value }
+            if Task.isCancelled, !cancelSent {
+                cancelSent = true
+                task.cancel()
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
     }
 
@@ -292,20 +450,28 @@ final class SharedSpaceStore: ObservableObject {
         mutationLockOwner = loadToken
         let root = rootDirectory
         let pickDirectory = manualPickDirectory
-        // Utility priority: decoding every manifest must not
+        // Utility QoS: decoding every manifest must not
         // compete with first paint / first web view for CPU.
         // isLoaded stays false (loading placeholder, not a
         // false empty list) and the mutation lock queues every
         // mutation behind this load, so nothing can persist
-        // over the not-yet-loaded state meanwhile.
-        Task.detached(priority: .utility) { [weak self] in
+        // over the not-yet-loaded state meanwhile. GCD, not
+        // Task.detached (P3-7): the cold-launch load stays
+        // off Swift Concurrency; only applying the snapshot
+        // (which awaits index/manifest repair) hops back
+        // through a main-actor Task.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let snapshot = Self.loadSnapshot(root: root)
-            await self?.applyLoadSnapshot(
-                snapshot,
-                loadToken: loadToken,
-                root: root,
-                pickDirectory: pickDirectory
-            )
+            DispatchQueue.main.async { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.applyLoadSnapshot(
+                        snapshot,
+                        loadToken: loadToken,
+                        root: root,
+                        pickDirectory: pickDirectory
+                    )
+                }
+            }
         }
     }
 
@@ -873,76 +1039,82 @@ final class SharedSpaceStore: ObservableObject {
     // of re-entering (no @TaskLocal: see CredentialService
     // 1.5.5(22) swift_task_dealloc crash).
     private var mutationLockOwner: UUID?
-    private var mutationLockWaiters: [(UUID, CheckedContinuation<Bool, Never>)] = []
+    /// FIFO ticket queue (tokens only, no continuations):
+    /// waiters poll for their turn, see acquireMutationLock.
+    private var mutationLockQueue: [UUID] = []
     private var pendingEnabledChange: Bool?
     private var indexRepairPending = false
 
     // Deliberately concrete (no generic/rethrows/@TaskLocal,
-    // no optimize-none band-aid): same shape as
-    // CredentialService's operation lock. 1.5.5(22) crash log
+    // no optimize-none band-aid): 1.5.5(22) crash log
     // FD74313F shows swift_task_dealloc ->
     // swift_Concurrency_fatalError in a generic lock
     // specialization on iOS 17.1.2 when built with Xcode 26.4
     // (task-allocator LIFO violation); a generic mutation
     // lock is the same hazard class. Callers acquire a UUID
     // token, run their Impl, and release explicitly exactly
-    // once; each waiter is removed on the main actor before
-    // being resumed exactly once.
+    // once.
+    //
+    // P2-2: waiting is a 10ms poll on a FIFO ticket queue
+    // (the CredentialService polling shape), with no waiter
+    // continuations, no cancellation handler and no
+    // onCancel Task. Ticket order preserves the old FIFO
+    // wake-up order; a waiter cancelled while queued removes
+    // its own ticket and never takes the lock.
     private func acquireMutationLock() async -> UUID? {
         // Idle fast path must honour cancellation too: a task
         // cancelled before it even queued must not take the
         // lock and run a heavy operation (up to 512MB).
         if Task.isCancelled { return nil }
         let token = UUID()
-        if mutationLockOwner == nil {
+        if mutationLockOwner == nil, mutationLockQueue.isEmpty {
             mutationLockOwner = token
             return token
         }
-        // Wait in FIFO order, but leave the queue if this task
-        // is cancelled while waiting: a cancelled import/export
-        // (page gone, task torn down) must not later wake up
-        // and run a heavy operation just because its turn came.
-        let acquired: Bool = await withTaskCancellationHandler {
-            await withCheckedContinuation {
-                (continuation: CheckedContinuation<Bool, Never>) in
-                if Task.isCancelled {
-                    continuation.resume(returning: false)
-                } else {
-                    mutationLockWaiters.append((token, continuation))
+        mutationLockQueue.append(token)
+        while true {
+            if Task.isCancelled {
+                mutationLockQueue.removeAll { $0 == token }
+                // Last waiter gone with the lock free: nobody
+                // will release it, so flush any deferred index
+                // change here instead of stranding it.
+                if mutationLockOwner == nil,
+                   mutationLockQueue.isEmpty {
+                    flushDeferredIndexChanges()
                 }
+                return nil
             }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.cancelMutationLockWaiter(token)
+            if mutationLockOwner == nil,
+               mutationLockQueue.first == token {
+                mutationLockQueue.removeFirst()
+                mutationLockOwner = token
+                // Cancelled in the same instant the lock freed
+                // up: hand it straight on (release runs any
+                // deferred index change first) without running
+                // the operation.
+                if Task.isCancelled {
+                    releaseMutationLock(token)
+                    return nil
+                }
+                return token
             }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        guard acquired else { return nil }
-        // Acquired the lock but cancelled in the meantime (the
-        // cancel landed just as the previous owner released
-        // it): hand the lock straight to the next waiter
-        // without running the operation.
-        if Task.isCancelled {
-            releaseMutationLock(token)
-            return nil
-        }
-        return token
-    }
-
-    /// Removes a waiter whose task was cancelled while queued and
-    /// wakes it with `false` (lock not acquired). A no-op when the
-    /// token is no longer queued (it already owns the lock).
-    private func cancelMutationLockWaiter(_ token: UUID) {
-        guard let index = mutationLockWaiters.firstIndex(
-            where: { $0.0 == token }
-        ) else { return }
-        let (_, continuation) = mutationLockWaiters.remove(at: index)
-        continuation.resume(returning: false)
     }
 
     private func releaseMutationLock(_ token: UUID) {
         guard mutationLockOwner == token else { return }
         // Deferred index changes submit before the next waiter
         // mutates, so FIFO writer order matches state order.
+        // They run synchronously here on the main actor, and
+        // the head waiter can only observe the freed lock on
+        // its next poll after this function returns, so the
+        // ordering guarantee is unchanged.
+        flushDeferredIndexChanges()
+        mutationLockOwner = nil
+    }
+
+    private func flushDeferredIndexChanges() {
         if let pendingEnabledChange {
             self.pendingEnabledChange = nil
             applyEnabledChange(pendingEnabledChange)
@@ -950,14 +1122,6 @@ final class SharedSpaceStore: ObservableObject {
         if indexRepairPending {
             indexRepairPending = false
             submitIndexRepair()
-        }
-        if mutationLockWaiters.isEmpty {
-            mutationLockOwner = nil
-        } else {
-            let (nextToken, continuation) =
-                mutationLockWaiters.removeFirst()
-            mutationLockOwner = nextToken
-            continuation.resume(returning: true)
         }
     }
 
@@ -980,21 +1144,63 @@ final class SharedSpaceStore: ObservableObject {
         }
     }
 
+    /// P2-3 completion plumbing for the two checked persists
+    /// below: no checked continuation anywhere on this
+    /// path. The writer already had a completion API
+    /// (`SharedSpacePersistWriter.submit`); the store now
+    /// exposes completion cores too, and the async wrappers
+    /// the existing callers use poll a result box every 10ms
+    /// instead of suspending on a continuation. Submission
+    /// still happens synchronously, in main-actor order,
+    /// before the wrapper first suspends.
+    private final class PersistCancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func markCancelled() {
+            lock.lock(); cancelled = true; lock.unlock()
+        }
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return cancelled
+        }
+    }
+
+    private final class PersistResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Bool?
+        func store(_ result: Bool) {
+            lock.lock(); value = result; lock.unlock()
+        }
+        func poll() -> Bool? {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+    }
+
     /// Persists the index snapshot. Cancellation is honoured
     /// only before submission: once the job is queued on the
     /// serial writer it cannot be recalled, so a cancellation
     /// arriving while queued does not turn a landed write into
     /// a reported failure (callers roll back on false, which
-    /// would desync memory from the landed disk state).
+    /// would desync memory from the landed disk state). It
+    /// only suppresses the `saveError` banner, via the flag
+    /// the async wrapper marks when its task is cancelled.
     /// `force` is for rollback paths (deleting a half-built
     /// import space) that must land even though the caller's
-    /// task was cancelled.
-    @discardableResult
-    private func persistIndex(force: Bool = false) async -> Bool {
-        if !force, Task.isCancelled { return false }
+    /// task was cancelled. Completion runs on the main actor.
+    private func persistIndex(
+        force: Bool = false,
+        cancelFlag: PersistCancelFlag,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        if !force, cancelFlag.isCancelled {
+            completion(false)
+            return
+        }
         guard !indexPersistenceBlocked else {
-            if !Task.isCancelled { saveError = "save_failed" }
-            return false
+            if !cancelFlag.isCancelled { saveError = "save_failed" }
+            completion(false)
+            return
         }
         let payload = SharedSpacePersistPayload.index(
             SharedSpaceIndexFile(version: 1, enabled: isEnabled, spaces: spaces)
@@ -1002,38 +1208,63 @@ final class SharedSpaceStore: ObservableObject {
         let url = indexFileURL
         indexPersistGeneration += 1
         let generation = indexPersistGeneration
-        // The continuation closure runs synchronously, so the
-        // job is enqueued in main-actor order before this
-        // function first suspends.
-        let ok = await withCheckedContinuation { continuation in
-            persistWriter.submit(payload: payload, to: url) { landed in
-                continuation.resume(returning: landed)
+        persistWriter.submit(payload: payload, to: url) { [weak self] landed in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion(landed)
+                    return
+                }
+                if !landed {
+                    if !cancelFlag.isCancelled {
+                        self.saveError = "save_failed"
+                    }
+                    if generation != self.indexPersistGeneration {
+                        // A newer index snapshot superseded this
+                        // failed write; if that one also fails
+                        // and rolls back, the current state
+                        // still needs a repair write once the
+                        // mutation lock releases.
+                        self.indexRepairPending = true
+                    }
+                }
+                completion(landed)
             }
         }
-        if !ok {
-            if !Task.isCancelled { saveError = "save_failed" }
-            if generation != indexPersistGeneration {
-                // A newer index snapshot superseded this failed
-                // write; if that one also fails and rolls back,
-                // the current state still needs a repair write
-                // once the mutation lock releases.
-                indexRepairPending = true
-            }
+    }
+
+    @discardableResult
+    private func persistIndex(force: Bool = false) async -> Bool {
+        let cancelFlag = PersistCancelFlag()
+        if Task.isCancelled { cancelFlag.markCancelled() }
+        let box = PersistResultBox()
+        // Synchronous submission (see above): enqueued in
+        // main-actor order before this function first suspends.
+        persistIndex(force: force, cancelFlag: cancelFlag) { landed in
+            box.store(landed)
         }
-        return ok
+        while true {
+            if let ok = box.poll() { return ok }
+            if Task.isCancelled { cancelFlag.markCancelled() }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 
     /// `allowDegradedRepair` is only for the explicit repair
     /// flow, which has already salvaged a replacement entry
     /// list; ordinary mutations stay refused while degraded.
     /// `force` mirrors `persistIndex(force:)` for rollbacks.
-    @discardableResult
+    /// Completion runs on the main actor.
     private func persistManifest(
         spaceID: UUID,
         allowDegradedRepair: Bool = false,
-        force: Bool = false
-    ) async -> Bool {
-        if !force, Task.isCancelled { return false }
+        force: Bool = false,
+        cancelFlag: PersistCancelFlag,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        if !force, cancelFlag.isCancelled {
+            completion(false)
+            return
+        }
         // Never resurrect a deleted space: a missing space (or
         // missing entry list) is a failed persist, not an empty
         // manifest written into a recreated directory.
@@ -1048,12 +1279,14 @@ final class SharedSpaceStore: ObservableObject {
         guard allowDegradedRepair
                 || !degradedSpaceIDs.contains(spaceID) else {
             saveError = "space_degraded_note"
-            return false
+            completion(false)
+            return
         }
         guard space(id: spaceID) != nil,
               let entries = entriesBySpace[spaceID] else {
-            if !Task.isCancelled { saveError = "save_failed" }
-            return false
+            if !cancelFlag.isCancelled { saveError = "save_failed" }
+            completion(false)
+            return
         }
         let payload = SharedSpacePersistPayload.manifest(
             SharedSpaceManifestFile(
@@ -1063,21 +1296,48 @@ final class SharedSpaceStore: ObservableObject {
             )
         )
         let url = manifestFileURL(spaceID)
-        let ok = await withCheckedContinuation { continuation in
-            persistWriter.submit(payload: payload, to: url) { landed in
-                continuation.resume(returning: landed)
+        persistWriter.submit(payload: payload, to: url) { [weak self] landed in
+            Task { @MainActor [weak self] in
+                if !landed, !cancelFlag.isCancelled {
+                    self?.saveError = "save_failed"
+                }
+                completion(landed)
             }
         }
-        if !ok, !Task.isCancelled { saveError = "save_failed" }
-        return ok
+    }
+
+    @discardableResult
+    private func persistManifest(
+        spaceID: UUID,
+        allowDegradedRepair: Bool = false,
+        force: Bool = false
+    ) async -> Bool {
+        let cancelFlag = PersistCancelFlag()
+        if Task.isCancelled { cancelFlag.markCancelled() }
+        let box = PersistResultBox()
+        persistManifest(
+            spaceID: spaceID,
+            allowDegradedRepair: allowDegradedRepair,
+            force: force,
+            cancelFlag: cancelFlag
+        ) { landed in
+            box.store(landed)
+        }
+        while true {
+            if let ok = box.poll() { return ok }
+            if Task.isCancelled { cancelFlag.markCancelled() }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 
     func setEnabled(_ enabled: Bool) {
-        // While a mutation transaction holds the lock, an index
-        // snapshot taken now would capture its optimistic state
-        // and could resurrect it after rollback. Defer to lock
-        // release, where the snapshot is taken in FIFO order.
-        if mutationLockOwner != nil {
+        // While a mutation transaction holds the lock (or a
+        // waiter is queued for it and will mutate next), an
+        // index snapshot taken now would capture its
+        // optimistic state and could resurrect it after
+        // rollback. Defer to lock release, where the snapshot
+        // is taken in FIFO order.
+        if mutationLockOwner != nil || !mutationLockQueue.isEmpty {
             pendingEnabledChange = enabled
             return
         }
@@ -1113,7 +1373,8 @@ final class SharedSpaceStore: ObservableObject {
                     // itself fail and roll back, leaving this
                     // enabled value optimistic-only. Repair the
                     // index once the lock releases (or now).
-                    if self.mutationLockOwner == nil {
+                    if self.mutationLockOwner == nil,
+                       self.mutationLockQueue.isEmpty {
                         self.submitIndexRepair()
                     } else {
                         self.indexRepairPending = true
@@ -1267,7 +1528,7 @@ final class SharedSpaceStore: ObservableObject {
         // success: the deletion's index job was submitted after
         // ours and wins on disk, and memory no longer has it.
         let manifestLanded = await persistManifest(spaceID: space.id)
-        let indexLanded = manifestLanded ? await persistIndex() : false
+        let indexLanded = manifestLanded && await persistIndex()
         guard indexLanded, self.space(id: space.id) != nil else {
             spaces.removeAll { $0.id == space.id }
             entriesBySpace.removeValue(forKey: space.id)

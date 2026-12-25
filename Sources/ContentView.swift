@@ -2,6 +2,31 @@ import Combine
 import SwiftUI
 import UIKit
 
+/// Launch-chain deferrals (P3-8): named so the stagger can
+/// be tuned in one place. Each step keeps one piece of
+/// launch work (heavy root content, first WKWebView,
+/// auxiliary stores, cookie-store login refresh) out of
+/// the frame before it; none of them is user-visible
+/// latency beyond the placeholder spinner.
+private enum LaunchTiming {
+    /// Placeholder frame -> heavy root content.
+    static let heavyContentDeferral: TimeInterval = 0.05
+    /// First heavy frame -> first WKWebView creation.
+    static let firstWebViewDeferral: TimeInterval = 0.05
+    /// First heavy frame -> staggered aux-store activation.
+    static let auxActivationDeferral: TimeInterval = 0.05
+    /// First heavy frame -> per-account login-state refresh,
+    /// after the first page has had time to start loading.
+    static let loginRefreshDeferral: TimeInterval = 2.0
+    /// Foreground return -> identity probe, letting the page
+    /// recover from WebContent restart first (P1-1).
+    static let foregroundIdentityProbeDelay: TimeInterval = 3.0
+    /// Root onAppear -> task-board polling start, after the
+    /// deferred aux activation has had its slot to create
+    /// the store (first poll is one interval later anyway).
+    static let taskBoardPollingStartDeferral: TimeInterval = 0.15
+}
+
 /// Owns the auxiliary stores without publishing anything
 /// itself. ContentView used to @StateObject all three
 /// directly, so every task-board poll, shared-space import
@@ -155,6 +180,7 @@ struct ContentView: View {
     /// evaluation and first WKWebView creation never share
     /// the launch frame. See `body`.
     @State private var isHeavyContentReady = false
+    @State private var loginRefreshScheduled = false
     /// Bumped by deferred auxiliary-store activation after
     /// each store lands, so the root re-renders and the
     /// workflow banner/badge, shared-spaces button and
@@ -269,12 +295,17 @@ struct ContentView: View {
                 withDialogs(withSheets(withLifecycle(rootContent)))
             } else {
                 launchPlaceholder
-                    .task {
-                        await Task.yield()
-                        try? await Task.sleep(
-                            nanoseconds: 50_000_000
-                        )
-                        isHeavyContentReady = true
+                    .onAppear {
+                        // GCD, not Task/sleep: cold-launch
+                        // chain stays off Swift Concurrency.
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now()
+                                + LaunchTiming.heavyContentDeferral
+                        ) {
+                            MainActor.assumeIsolated {
+                                isHeavyContentReady = true
+                            }
+                        }
                     }
             }
         }
@@ -324,12 +355,13 @@ struct ContentView: View {
                 // one launch turn. An account switch before
                 // this lands creates its page via onChange, and
                 // this call then finds it already built.
-                Task { @MainActor in
-                    await Task.yield()
-                    try? await Task.sleep(
-                        nanoseconds: 50_000_000
-                    )
-                    ensureActivatedWebViews()
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now()
+                        + LaunchTiming.firstWebViewDeferral
+                ) {
+                    MainActor.assumeIsolated {
+                        ensureActivatedWebViews()
+                    }
                 }
                 // Auxiliary stores are NOT built here: they are
                 // created staggered after this first heavy frame
@@ -363,15 +395,41 @@ struct ContentView: View {
                     }
                 }
                 checkUpdatesIfDue()
+                if !loginRefreshScheduled {
+                    loginRefreshScheduled = true
+                    // Let the first web view finish creating/
+                    // loading before touching per-account
+                    // cookie stores for login dots. GCD timer,
+                    // not .task/sleep (cold-launch chain).
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now()
+                            + LaunchTiming.loginRefreshDeferral
+                    ) {
+                        MainActor.assumeIsolated {
+                            accountStore.refreshLoginStates()
+                        }
+                    }
+                }
                 // Cold launch from Files: the inbox may already
                 // hold the opened .musecred.
                 presentExternalImportIfPossible()
+                // Task-board polling is GCD-scheduled by the
+                // store (P1-2), not a SwiftUI .task. Deferred
+                // past aux activation so the store is created
+                // in its staggered slot, not here; the first
+                // poll lands one interval after the start
+                // either way.
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now()
+                        + LaunchTiming.taskBoardPollingStartDeferral
+                ) {
+                    MainActor.assumeIsolated {
+                        updateTaskBoardPolling()
+                    }
+                }
             }
-            .task {
-                // Let the first web view finish creating/loading before
-                // touching per-account cookie stores for login dots.
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                accountStore.refreshLoginStates()
+            .onDisappear {
+                auxStores.taskBoardIfCreated?.stopPolling()
             }
             .modifier(CredentialInboxObserver {
                 presentExternalImportIfPossible()
@@ -537,18 +595,23 @@ struct ContentView: View {
                 if phase == .active, let selectedID = accountStore.selectedAccountID {
                     // Let the page recover first; probing immediately
                     // competes with WebContent restart after backgrounding.
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 3_000_000_000)
-                        // Not `scenePhase`: the Task captures this
-                        // view value, whose environment snapshot
-                        // is stale by the time it fires (it would
-                        // still read .active after backgrounding,
-                        // or .background after returning).
-                        // KeyboardActivityCenter tracks the live
-                        // foreground state.
-                        if KeyboardActivityCenter.shared.isForeground,
-                           accountStore.selectedAccountID == selectedID {
-                            probeIdentity(accountID: selectedID)
+                    // GCD, not Task/sleep (P1-1).
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now()
+                            + LaunchTiming.foregroundIdentityProbeDelay
+                    ) {
+                        MainActor.assumeIsolated {
+                            // Not `scenePhase`: this closure captures
+                            // the view value, whose environment
+                            // snapshot is stale by the time it fires
+                            // (it would still read .active after
+                            // backgrounding, or .background after
+                            // returning). KeyboardActivityCenter
+                            // tracks the live foreground state.
+                            if KeyboardActivityCenter.shared.isForeground,
+                               accountStore.selectedAccountID == selectedID {
+                                probeIdentity(accountID: selectedID)
+                            }
                         }
                     }
                 }
@@ -567,41 +630,45 @@ struct ContentView: View {
                 syncWebViewStore()
                 ensureActivatedWebViews()
             }
-            .task(id: accountStore.taskBoardEnabled) {
-                // Foreground-only task-board polling. Single owner:
-                // TaskBoardView does not poll (it refreshes once on
-                // open), so accounts are probed once per cycle
-                // whether or not the sheet is up.
-                guard accountStore.taskBoardEnabled else { return }
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    // Live foreground state, not the captured
-                    // scenePhase snapshot (stale in this task).
-                    // Modal gate: refresh installs the task
-                    // probe in pages, so polling behind a
-                    // sheet/menu/alert re-installed the probe
-                    // the modal suspension had just stopped.
-                    // anyModalPresented reads @State storage
-                    // live, like activatedAccountIDs below.
-                    if accountStore.taskBoardEnabled,
-                       !anyModalPresented,
-                       !showingExternalImport,
-                       // Native modals (JS alert/confirm,
-                       // download notice, picker) never flip
-                       // anyModalPresented -- they suspend via
-                       // WebViewStore's counted path. Polling
-                       // behind one re-installed the task
-                       // probe the suspension had stopped.
-                       !webViewStore.isPageInteractionSuspended,
-                       !KeyboardActivityCenter.shared.shouldDeferPageWork {
-                        await taskBoard.refresh(
-                            accounts: accountStore.accounts,
-                            activatedIDs: activatedAccountIDs,
-                            webViewStore: webViewStore
-                        )
-                    }
-                }
+            .onChange(of: accountStore.taskBoardEnabled) { _, _ in
+                updateTaskBoardPolling()
             }
+    }
+
+    /// Start/stop the task board's GCD polling (P1-2).
+    /// Single owner: TaskBoardView does not poll (it
+    /// refreshes once on open), so accounts are probed once
+    /// per cycle whether or not the sheet is up. The
+    /// context provider is re-evaluated on every tick and
+    /// reads live state (@State storage, the stores), never
+    /// a captured scenePhase snapshot: returning nil skips
+    /// that tick. The modal gate matters because refresh
+    /// installs the task probe in pages, so polling behind
+    /// a sheet/menu/alert would re-install the probe the
+    /// modal suspension had just stopped; native modals
+    /// (JS alert/confirm, download notice, picker) never
+    /// flip anyModalPresented -- they suspend via
+    /// WebViewStore's counted path.
+    private func updateTaskBoardPolling() {
+        guard accountStore.taskBoardEnabled else {
+            auxStores.taskBoardIfCreated?.stopPolling()
+            return
+        }
+        taskBoard.startPolling {
+            guard accountStore.taskBoardEnabled,
+                  !anyModalPresented,
+                  !showingExternalImport,
+                  !webViewStore.isPageInteractionSuspended,
+                  !KeyboardActivityCenter.shared
+                      .shouldDeferPageWork else {
+                return nil
+            }
+            return TaskBoardStore.PollContext(
+                accounts: accountStore.accounts,
+                activatedIDs: activatedAccountIDs,
+                webViewStore: webViewStore
+            )
+        }
     }
 
     private func withSheets<V: View>(_ view: V) -> some View {
@@ -871,18 +938,28 @@ struct ContentView: View {
     private func scheduleDeferredAuxActivation() {
         guard !auxStores.deferredActivationScheduled else { return }
         auxStores.deferredActivationScheduled = true
-        Task { @MainActor in
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 50_000_000)
-            _ = configuredWorkflowStore()
-            auxStoresVersion += 1
-            await Task.yield()
-            _ = sharedSpaceStore
-            auxStoresVersion += 1
-            if accountStore.taskBoardEnabled {
-                await Task.yield()
-                _ = taskBoard
+        // GCD chain, one store per runloop turn; cold-launch
+        // chain stays off Swift Concurrency.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + LaunchTiming.auxActivationDeferral
+        ) {
+            MainActor.assumeIsolated {
+                _ = configuredWorkflowStore()
                 auxStoresVersion += 1
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        _ = sharedSpaceStore
+                        auxStoresVersion += 1
+                        if accountStore.taskBoardEnabled {
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    _ = taskBoard
+                                    auxStoresVersion += 1
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2270,9 +2347,10 @@ struct ContentView: View {
                 || !accountStore.accounts.contains(
                     where: \.forceProxy
                 ) else { return }
-        Task {
-            let info = await UpdateChecker.check(account: account)
-            accountStore.noteUpdateCheck(info: info)
+        UpdateChecker.check(account: account) { [accountStore] info in
+            MainActor.assumeIsolated {
+                accountStore.noteUpdateCheck(info: info)
+            }
         }
     }
 }
@@ -2535,6 +2613,11 @@ private struct AccountBarButtonView: View, Equatable {
     /// the configuration it was computed for. Internal state,
     /// deliberately excluded from equality below.
     @State private var cachedHealth: CachedProxyHealth?
+    /// Supersedes in-flight health computations (the old
+    /// .task(id:) cancellation): only the latest
+    /// generation may write cachedHealth, so a slow stale
+    /// verdict never overwrites a fresher one.
+    @State private var healthRefreshGeneration = 0
 
     private struct CachedProxyHealth {
         var configKey: String
@@ -2614,12 +2697,15 @@ private struct AccountBarButtonView: View, Equatable {
         return .blocked
     }
 
-    /// Detached health computation: both credential/outcome
-    /// stores are lock-guarded and designed for off-main
-    /// reads, so the Keychain lookup never blocks a body
-    /// pass. Cancelled/re-keyed by .task(id:) when any
-    /// refresh input flips; a superseded result is dropped.
-    private func refreshProxyHealth() async {
+    /// Off-main health computation (P1-3, GCD not
+    /// Task.detached): both credential/outcome stores are
+    /// lock-guarded and designed for off-main reads, so the
+    /// Keychain lookup never blocks a body pass. Called on
+    /// appear and whenever healthRefreshKey flips; a
+    /// superseded generation's result is dropped.
+    private func refreshProxyHealth() {
+        healthRefreshGeneration += 1
+        let generation = healthRefreshGeneration
         guard !loadBlocked,
               let settings = account.proxySettings else {
             return
@@ -2627,8 +2713,8 @@ private struct AccountBarButtonView: View, Equatable {
         let accountID = account.id
         let forceProxy = account.forceProxy
         let configKey = healthConfigKey
-        let health = await Task.detached(priority: .utility) {
-            ProxySettings.health(
+        DispatchQueue.global(qos: .utility).async {
+            let health = ProxySettings.health(
                 settings: settings,
                 forceProxy: forceProxy,
                 passwordState: ProxyCredentialStore
@@ -2636,11 +2722,16 @@ private struct AccountBarButtonView: View, Equatable {
                 outcomes: ProxyOutcomeStore
                     .outcomes(for: accountID)
             )
-        }.value
-        guard !Task.isCancelled else { return }
-        cachedHealth = CachedProxyHealth(
-            configKey: configKey, health: health
-        )
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard healthRefreshGeneration == generation
+                    else { return }
+                    cachedHealth = CachedProxyHealth(
+                        configKey: configKey, health: health
+                    )
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -2737,8 +2828,9 @@ private struct AccountBarButtonView: View, Equatable {
             .onAppear { onContextMenuPresentedChanged(true) }
             .onDisappear { onContextMenuPresentedChanged(false) }
         }
-        .task(id: healthRefreshKey) {
-            await refreshProxyHealth()
+        .onAppear { refreshProxyHealth() }
+        .onChange(of: healthRefreshKey) { _, _ in
+            refreshProxyHealth()
         }
     }
 }
@@ -2771,7 +2863,7 @@ private enum AccountBarAvatarCache {
 /// image) renders first, then a task loads through the
 /// store's existing cache/downsample path -- which itself
 /// decodes large files off-main and bumps
-/// avatarCacheVersion when they land, re-keying this task.
+/// avatarCacheVersion when they land, re-keying this load.
 /// Login state is an input, not a store read, matching the
 /// Equatable button that hosts this view.
 private struct AccountBarAvatarView: View {
@@ -2820,22 +2912,38 @@ private struct AccountBarAvatarView: View {
         .overlay(alignment: .bottomTrailing) {
             loginDot
         }
-        .task(id: loadKey) {
-            guard let fileName = account.avatarImageFileName
-            else {
-                loadedImage = nil
-                loadedKey = loadKey
-                return
+        .onAppear { loadAvatar() }
+        .onChange(of: loadKey) { _, _ in loadAvatar() }
+    }
+
+    /// GCD, not a per-tile .task (P1-4): N account tiles
+    /// used to create N Tasks on the first frame. The
+    /// main-queue hop keeps the placeholder/cache frame
+    /// first, exactly as the old Task.yield did; the
+    /// loadKey re-checks drop a load superseded by an
+    /// account/avatar/cache-version change, as the old
+    /// cancellation checks did.
+    private func loadAvatar() {
+        let key = loadKey
+        guard let fileName = account.avatarImageFileName
+        else {
+            loadedImage = nil
+            loadedKey = key
+            return
+        }
+        let avatarStore = store
+        let avatarAccount = account
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                guard loadKey == key else { return }
+                let image = avatarStore.avatarImage(
+                    for: avatarAccount
+                )
+                AccountBarAvatarCache.store(image, for: fileName)
+                guard loadKey == key else { return }
+                loadedImage = image
+                loadedKey = key
             }
-            // Placeholder/cache frame first; the store lookup
-            // (cache hit, or a small-file decode) runs after.
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            let image = store.avatarImage(for: account)
-            AccountBarAvatarCache.store(image, for: fileName)
-            guard !Task.isCancelled else { return }
-            loadedImage = image
-            loadedKey = loadKey
         }
     }
 

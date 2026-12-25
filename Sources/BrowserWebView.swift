@@ -3524,13 +3524,17 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     private func performClearOlderDownloads(keeping keptURL: URL) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let removed = DownloadFileStore.clearDownloads(except: keptURL)
-            presentDownloadAlert(
-                title: localized(zh: "清理完成", en: "Cleanup complete"),
-                message: localized(
-                    zh: "已删除 \(removed) 个旧下载文件，刚下载的文件已保留。",
-                    en: "Removed \(removed) older download(s); the file you just downloaded was kept."
+            // UIKit presentation must be on the main thread;
+            // the background queue only deletes files.
+            DispatchQueue.main.async { [self] in
+                presentDownloadAlert(
+                    title: localized(zh: "清理完成", en: "Cleanup complete"),
+                    message: localized(
+                        zh: "已删除 \(removed) 个旧下载文件，刚下载的文件已保留。",
+                        en: "Removed \(removed) older download(s); the file you just downloaded was kept."
+                    )
                 )
-            )
+            }
         }
     }
 

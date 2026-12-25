@@ -1511,12 +1511,51 @@ enum ProxyTester {
             lock.unlock()
             closure?()
         }
+
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return cancelled
+        }
     }
 
-    private static func runCancellable<T: Sendable>(
+    private final class TestResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Result?
+        func store(_ result: Result) {
+            lock.lock(); value = result; lock.unlock()
+        }
+        func poll() -> Result? {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+    }
+
+    private final class DetailedResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: DetailedResult?
+        func store(_ result: DetailedResult) {
+            lock.lock(); value = result; lock.unlock()
+        }
+        func poll() -> DetailedResult? {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+    }
+
+    /// P2-4: deliberately concrete overloads, no generic
+    /// async function and no cancellation-handler wrapper
+    /// (same hazard class as the 1.5.5(22) crash). The
+    /// caller polls every 10ms and cancels the work task
+    /// once when either the enclosing task is cancelled or
+    /// the in-flight registry fires (proxy/credential change
+    /// via `cancelInFlight`), then keeps polling until the
+    /// work lands its result -- the same outcome awaiting
+    /// the task value gave, including for work that ignores
+    /// cancellation and runs to its own stage timeouts.
+    private static func runCancellable(
         accountID: UUID?,
-        operation: @escaping @Sendable () async -> T
-    ) async -> T {
+        operation: @escaping @Sendable () async -> Result
+    ) async -> Result {
         let box = CancellationBox()
         let token = UUID()
         let key = accountID?.uuidString ?? "unscoped"
@@ -1531,12 +1570,49 @@ enum ProxyTester {
             }
             inFlightLock.unlock()
         }
-        return await withTaskCancellationHandler {
-            let task = Task { await operation() }
-            box.setCancel { task.cancel() }
-            return await task.value
-        } onCancel: {
-            box.cancel()
+        let resultBox = TestResultBox()
+        let task = Task { resultBox.store(await operation()) }
+        box.setCancel { task.cancel() }
+        var cancelSent = false
+        while true {
+            if let value = resultBox.poll() { return value }
+            if (Task.isCancelled || box.isCancelled), !cancelSent {
+                cancelSent = true
+                task.cancel()
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    private static func runCancellable(
+        accountID: UUID?,
+        operation: @escaping @Sendable () async -> DetailedResult
+    ) async -> DetailedResult {
+        let box = CancellationBox()
+        let token = UUID()
+        let key = accountID?.uuidString ?? "unscoped"
+        inFlightLock.lock()
+        inFlight[key, default: [:]][token] = { box.cancel() }
+        inFlightLock.unlock()
+        defer {
+            inFlightLock.lock()
+            inFlight[key]?.removeValue(forKey: token)
+            if inFlight[key]?.isEmpty == true {
+                inFlight.removeValue(forKey: key)
+            }
+            inFlightLock.unlock()
+        }
+        let resultBox = DetailedResultBox()
+        let task = Task { resultBox.store(await operation()) }
+        box.setCancel { task.cancel() }
+        var cancelSent = false
+        while true {
+            if let value = resultBox.poll() { return value }
+            if (Task.isCancelled || box.isCancelled), !cancelSent {
+                cancelSent = true
+                task.cancel()
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
     }
 
@@ -1583,14 +1659,10 @@ enum ProxyTester {
             return Result(succeeded: false, exitIP: nil,
                           milliseconds: nil, message: "invalid")
         }
-        async let proxyFetch = fetchExitIP(
-            settings: settings, password: password, timeout: 6
-        )
-        async let directFetch = fetchDirectExitIP(
-            settings: settings, timeout: 6,
+        let (proxyResult, directResult) = await fetchExitIPPair(
+            settings: settings, password: password, timeout: 6,
             includeDirectComparison: includeDirectComparison
         )
-        let (proxyResult, directResult) = await (proxyFetch, directFetch)
         if Task.isCancelled {
             return Result(succeeded: false, exitIP: nil, milliseconds: nil,
                           message: "cancelled", cancelled: true)
@@ -1730,14 +1802,10 @@ enum ProxyTester {
         let ipTimeout = remaining() > 5
             ? min(6, remaining() - 4)
             : max(0.5, remaining() / 2)
-        async let proxyFetch = fetchExitIP(
-            settings: settings, password: password, timeout: ipTimeout
-        )
-        async let directFetch = fetchDirectExitIP(
-            settings: settings, timeout: ipTimeout,
+        let (proxyResult, directResult) = await fetchExitIPPair(
+            settings: settings, password: password, timeout: ipTimeout,
             includeDirectComparison: includeDirectComparison
         )
-        let (proxyResult, directResult) = await (proxyFetch, directFetch)
         if Task.isCancelled {
             lines.append(t("proxy_stage_cancelled"))
             return finish(lines: lines, succeeded: false,
@@ -1850,6 +1918,58 @@ enum ProxyTester {
         "https://ifconfig.me/ip"
     ]
 
+    /// P2-5: proxy/direct exit-IP pair without async-let bindings.
+    /// Both fetches still run concurrently (the direct
+    /// comparison must not extend the stage window) and are
+    /// joined by counting completions into a box the caller
+    /// polls every 10ms; caller cancellation cancels both.
+    private final class ExitIPPairBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var proxy: ExitIPFetch?
+        private var direct: ExitIPFetch?
+        private var finished = 0
+        func storeProxy(_ value: ExitIPFetch?) {
+            lock.lock(); proxy = value; finished += 1; lock.unlock()
+        }
+        func storeDirect(_ value: ExitIPFetch?) {
+            lock.lock(); direct = value; finished += 1; lock.unlock()
+        }
+        func poll() -> (proxy: ExitIPFetch?, direct: ExitIPFetch?)? {
+            lock.lock(); defer { lock.unlock() }
+            guard finished == 2 else { return nil }
+            return (proxy, direct)
+        }
+    }
+
+    private static func fetchExitIPPair(
+        settings: ProxySettings?, password: String,
+        timeout: TimeInterval, includeDirectComparison: Bool
+    ) async -> (proxy: ExitIPFetch?, direct: ExitIPFetch?) {
+        let box = ExitIPPairBox()
+        let proxyTask = Task {
+            box.storeProxy(await fetchExitIP(
+                settings: settings, password: password,
+                timeout: timeout
+            ))
+        }
+        let directTask = Task {
+            box.storeDirect(await fetchDirectExitIP(
+                settings: settings, timeout: timeout,
+                includeDirectComparison: includeDirectComparison
+            ))
+        }
+        var cancelSent = false
+        while true {
+            if let pair = box.poll() { return pair }
+            if Task.isCancelled, !cancelSent {
+                cancelSent = true
+                proxyTask.cancel()
+                directTask.cancel()
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
     private static func fetchDirectExitIP(
         settings: ProxySettings?, timeout: TimeInterval,
         includeDirectComparison: Bool
@@ -1864,26 +1984,37 @@ enum ProxyTester {
         return await fetchExitIP(settings: nil, password: "", timeout: timeout)
     }
 
+    /// P2-6: sequential fallback over the echo endpoints
+    /// instead of a task-group race. First valid answer
+    /// wins, as before; `timeout` stays the total stage
+    /// budget (the race bounded the stage at roughly
+    /// `timeout` too): each attempt gets at least an equal
+    /// share of the time remaining and at least half the
+    /// total budget while that much remains, so the first
+    /// endpoint keeps a realistic window yet a hung attempt
+    /// cannot eat the whole stage and starve the fallbacks.
+    /// Fast failures leave more for the later attempts.
     private static func fetchExitIP(
         settings: ProxySettings?, password: String, timeout: TimeInterval
     ) async -> ExitIPFetch? {
-        await withTaskGroup(of: ExitIPFetch?.self) { group in
-            for endpoint in exitIPEndpoints {
-                group.addTask {
-                    await fetchExitIPOnce(
-                        endpoint: endpoint, settings: settings,
-                        password: password, timeout: timeout
-                    )
-                }
+        let deadline = Date().addingTimeInterval(timeout)
+        for (index, endpoint) in exitIPEndpoints.enumerated() {
+            if Task.isCancelled { return nil }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return nil }
+            let attemptsLeft = exitIPEndpoints.count - index
+            let attemptTimeout = min(
+                remaining,
+                max(remaining / Double(attemptsLeft), timeout / 2)
+            )
+            if let result = await fetchExitIPOnce(
+                endpoint: endpoint, settings: settings,
+                password: password, timeout: attemptTimeout
+            ) {
+                return result
             }
-            for await result in group {
-                if let result {
-                    group.cancelAll()
-                    return result
-                }
-            }
-            return nil
         }
+        return nil
     }
 
     private static func fetchExitIPOnce(
@@ -2038,6 +2169,23 @@ enum ProxyTester {
 
     // MARK: - TCP probe
 
+    /// P2-7: callback probe, no cancellation-handler wrapper
+    /// and no continuation. The async shell polls every
+    /// 10ms and calls `probe.finish(false)` explicitly when
+    /// the enclosing task is cancelled, exactly what the
+    /// old onCancel did.
+    private final class TCPResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Bool?
+        func store(_ result: Bool) {
+            lock.lock(); value = result; lock.unlock()
+        }
+        func poll() -> Bool? {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+    }
+
     private static func tcpReachable(
         host: String, port: Int, timeout: TimeInterval
     ) async -> Bool {
@@ -2045,54 +2193,64 @@ enum ProxyTester {
             return false
         }
         let probe = TCPProbe()
-        return await withTaskCancellationHandler {
-            await probe.run(host: host, port: nwPort, timeout: timeout)
-        } onCancel: {
-            probe.finish(false)
+        let box = TCPResultBox()
+        probe.run(host: host, port: nwPort, timeout: timeout) { ok in
+            box.store(ok)
+        }
+        var cancelSent = false
+        while true {
+            if let ok = box.poll() { return ok }
+            if Task.isCancelled, !cancelSent {
+                cancelSent = true
+                probe.finish(false)
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
     }
 
-    /// Single-shot NWConnection probe with timeout and external
-    /// cancellation, resuming its continuation exactly once.
+    /// Single-shot NWConnection probe with timeout and
+    /// external cancellation, invoking its completion
+    /// exactly once. A finish that lands before `run`
+    /// (external cancel racing setup) is remembered and
+    /// delivered to the completion as soon as it registers.
     private final class TCPProbe: @unchecked Sendable {
         private let lock = NSLock()
-        private var continuation: CheckedContinuation<Bool, Never>?
+        private var completion: (@Sendable (Bool) -> Void)?
         private var connection: NWConnection?
         private var finished = false
         private var pendingResult: Bool?
 
         func run(
-            host: String, port: NWEndpoint.Port, timeout: TimeInterval
-        ) async -> Bool {
-            await withCheckedContinuation { cont in
-                lock.lock()
-                if finished, let pendingResult {
-                    lock.unlock()
-                    cont.resume(returning: pendingResult)
-                    return
-                }
-                continuation = cont
-                let connection = NWConnection(
-                    host: NWEndpoint.Host(host), port: port, using: .tcp
-                )
-                self.connection = connection
+            host: String, port: NWEndpoint.Port, timeout: TimeInterval,
+            completion: @escaping @Sendable (Bool) -> Void
+        ) {
+            lock.lock()
+            if finished, let pendingResult {
                 lock.unlock()
-                connection.stateUpdateHandler = { [weak self] state in
-                    switch state {
-                    case .ready:
-                        self?.finish(true)
-                    case .failed, .cancelled:
-                        self?.finish(false)
-                    default:
-                        break
-                    }
-                }
-                connection.start(queue: .global(qos: .utility))
-                DispatchQueue.global().asyncAfter(
-                    deadline: .now() + timeout
-                ) { [weak self] in
+                completion(pendingResult)
+                return
+            }
+            self.completion = completion
+            let connection = NWConnection(
+                host: NWEndpoint.Host(host), port: port, using: .tcp
+            )
+            self.connection = connection
+            lock.unlock()
+            connection.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    self?.finish(true)
+                case .failed, .cancelled:
                     self?.finish(false)
+                default:
+                    break
                 }
+            }
+            connection.start(queue: .global(qos: .utility))
+            DispatchQueue.global().asyncAfter(
+                deadline: .now() + timeout
+            ) { [weak self] in
+                self?.finish(false)
             }
         }
 
@@ -2104,13 +2262,13 @@ enum ProxyTester {
             }
             finished = true
             pendingResult = ok
-            let cont = continuation
-            continuation = nil
+            let completion = completion
+            self.completion = nil
             let conn = connection
             connection = nil
             lock.unlock()
             conn?.cancel()
-            cont?.resume(returning: ok)
+            completion?(ok)
         }
     }
 

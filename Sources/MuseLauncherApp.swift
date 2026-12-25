@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 @main
@@ -40,8 +41,12 @@ struct MuseLauncherApp: App {
                     // file across the bootstrap placeholder, so
                     // a cold launch from Files still imports
                     // once ContentView appears.
-                    Task { @MainActor in
-                        CredentialImportInbox.shared.receive(url.standardizedFileURL)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            CredentialImportInbox.shared.receive(
+                                url.standardizedFileURL
+                            )
+                        }
                     }
                 }
         }
@@ -53,6 +58,12 @@ struct MuseLauncherApp: App {
 /// nothing heavy exists until `startIfNeeded()` runs.
 @MainActor
 private final class LaunchBootstrap: ObservableObject {
+    /// Delay before constructing the heavy stores, so the
+    /// placeholder commits a frame first (see startIfNeeded).
+    /// One of the launch chain's tuned deferrals; the
+    /// ContentView-side ones live with that view.
+    private static let launchStoreDeferral: TimeInterval = 0.05
+
     @Published private(set) var accountStore: AccountStore?
     @Published private(set) var webViewStore: WebViewStore?
     private var started = false
@@ -60,21 +71,30 @@ private final class LaunchBootstrap: ObservableObject {
     func startIfNeeded() {
         guard !started else { return }
         started = true
-        Task { @MainActor in
-            // Let the placeholder commit a frame before any
-            // store construction touches disk/Keychain/observers.
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 50_000_000)
-            let accountStore = AccountStore()
-            // Yield between the two constructions so the
-            // placeholder stays responsive even if the account
-            // load above took a while.
-            await Task.yield()
-            let webViewStore = WebViewStore()
-            // Publish together: ContentView is only ever built
-            // with both stores present, never half-bootstrapped.
-            self.accountStore = accountStore
-            self.webViewStore = webViewStore
+        // Cold-launch chain stays off Swift Concurrency:
+        // main-queue GCD timers + assumeIsolated (build 22
+        // crash FD74313F was a task-allocator fatal in an
+        // async launch frame on iOS 17.1.2). Let the
+        // placeholder commit a frame before any store
+        // construction touches disk/Keychain/observers, and
+        // give the placeholder another runloop turn between
+        // the two constructions.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.launchStoreDeferral
+        ) { [self] in
+            MainActor.assumeIsolated {
+                let accountStore = AccountStore()
+                DispatchQueue.main.async { [self] in
+                    MainActor.assumeIsolated {
+                        let webViewStore = WebViewStore()
+                        // Publish together: ContentView is
+                        // only ever built with both stores
+                        // present, never half-bootstrapped.
+                        self.accountStore = accountStore
+                        self.webViewStore = webViewStore
+                    }
+                }
+            }
         }
     }
 }
@@ -103,7 +123,7 @@ private struct LaunchBootstrapView: View {
                 .accessibilityLabel("Muse")
             }
         }
-        .task {
+        .onAppear {
             bootstrap.startIfNeeded()
         }
     }

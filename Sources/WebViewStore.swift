@@ -922,7 +922,8 @@ final class WebViewStore: ObservableObject {
         let delegate = BrowserWebViewDelegate(
             accountID: account.id,
             onStateChange: { [weak self, weak webView] accountID, state in
-                Task { @MainActor in
+                DispatchQueue.main.async { [weak self, weak webView] in
+                    MainActor.assumeIsolated {
                     // A trailing KVO publish from a removed /
                     // replaced page must not resurrect its
                     // navigation state in the store.
@@ -937,6 +938,7 @@ final class WebViewStore: ObservableObject {
                         if accountID == self.selectedAccountID {
                             self.publishSelectedNavigationState()
                         }
+                    }
                     }
                 }
             },
@@ -999,17 +1001,20 @@ final class WebViewStore: ObservableObject {
             }
         }
         delegate.onTerminated = { [weak self, weak webView] id in
-            Task { @MainActor in
+            DispatchQueue.main.async { [weak self, weak webView] in
+                MainActor.assumeIsolated {
                 guard let self, let webView,
                       self.webViews[id] === webView else { return }
                 if !self.terminatedAccountIDs.contains(id) { self.terminatedAccountIDs.insert(id) }
                 // The terminated overlay supersedes any ordinary
                 // failure banner for this account.
                 self.pageLoadFailures.removeValue(forKey: id)
+                }
             }
         }
         delegate.onRecoveryChanged = { [weak self, weak webView] id, recovering in
-            Task { @MainActor in
+            DispatchQueue.main.async { [weak self, weak webView] in
+                MainActor.assumeIsolated {
                 guard let self, let webView,
                       self.webViews[id] === webView else { return }
                 if recovering {
@@ -1017,23 +1022,28 @@ final class WebViewStore: ObservableObject {
                 } else {
                     if self.recoveringAccountIDs.contains(id) { self.recoveringAccountIDs.remove(id) }
                 }
+                }
             }
         }
         delegate.onLoadFailed = { [weak self, weak webView] id, failure in
-            Task { @MainActor in
+            DispatchQueue.main.async { [weak self, weak webView] in
+                MainActor.assumeIsolated {
                 guard let self, let webView,
                       self.webViews[id] === webView,
                       self.loadBlockedReasons[id] == nil,
                       !self.terminatedAccountIDs.contains(id)
                 else { return }
                 self.pageLoadFailures[id] = failure
+                }
             }
         }
         delegate.onLoadStarted = { [weak self, weak webView] id in
-            Task { @MainActor in
-                guard let self, let webView,
-                      self.webViews[id] === webView else { return }
-                self.pageLoadFailures.removeValue(forKey: id)
+            DispatchQueue.main.async { [weak self, weak webView] in
+                MainActor.assumeIsolated {
+                    guard let self, let webView,
+                          self.webViews[id] === webView else { return }
+                    self.pageLoadFailures.removeValue(forKey: id)
+                }
             }
         }
         delegate.languageMode = languageMode
@@ -1065,49 +1075,46 @@ final class WebViewStore: ObservableObject {
         let accountID = account.id
         let generation = loadGenerations[accountID] ?? 0
         initialLoadPending.insert(accountID)
-        Task { @MainActor in
-            // Let the first frame paint before cookie work +
-            // first navigation compete with it. The pending
-            // gate above already queues explicit loads, and
-            // the generation/identity guard below drops this
-            // task if a rebuild superseded the web view in
-            // the meantime, so the yield cannot navigate a
-            // stale page or skip the cookie gate.
-            await Task.yield()
-            let cleared = await CredentialService.applyPendingCookies(for: accountID)
-            // A newer web view superseded this one; it owns the
-            // pending/blocked state now. (Explicit loads during
-            // the pending window queue instead of bumping the
-            // generation, so they never supersede this task.)
-            guard (self.loadGenerations[accountID] ?? 0) == generation,
-                  self.webViews[accountID] === webView else { return }
-            self.initialLoadPending.remove(accountID)
-            if !cleared {
-                // Pending imported cookies could not be cleared:
-                // navigating would risk replay, so stay blocked
-                // (proxy reason, if any, takes precedence). Save
-                // the target so the retry rebuild lands on it.
-                if proxyUsable {
-                    self.setLoadBlockedReason(.cookieCleanupFailed, for: accountID)
+        // GCD + completion, no Swift Task frame: this is
+        // the exact cold-launch stack of the build 22
+        // crash (makeWebView -> applyPendingCookies).
+        // The pending gate above already queues explicit
+        // loads, and the generation/identity guard drops
+        // the result if a rebuild superseded the web view.
+        DispatchQueue.main.async { [weak self, weak webView] in
+            MainActor.assumeIsolated {
+                guard let self, let webView else { return }
+                CredentialService.applyPendingCookies(
+                    for: accountID
+                ) { [weak self, weak webView] cleared in
+                    guard let self, let webView,
+                          (self.loadGenerations[accountID] ?? 0)
+                              == generation,
+                          self.webViews[accountID] === webView
+                    else { return }
+                    self.initialLoadPending.remove(accountID)
+                    if !cleared {
+                        if proxyUsable {
+                            self.setLoadBlockedReason(
+                                .cookieCleanupFailed, for: accountID
+                            )
+                        }
+                        self.resumeURLs[accountID] =
+                            self.queuedLoadURLs[accountID] ?? initialURL
+                        return
+                    }
+                    guard proxyUsable else {
+                        self.resumeURLs[accountID] =
+                            self.queuedLoadURLs[accountID] ?? initialURL
+                        return
+                    }
+                    self.setLoadBlockedReason(nil, for: accountID)
+                    let target = self.queuedLoadURLs
+                        .removeValue(forKey: accountID) ?? initialURL
+                    self.resumeURLs[accountID] = target
+                    webView.load(URLRequest(url: target))
                 }
-                self.resumeURLs[accountID] =
-                    self.queuedLoadURLs[accountID] ?? initialURL
-                return
             }
-            guard proxyUsable else {
-                self.resumeURLs[accountID] =
-                    self.queuedLoadURLs[accountID] ?? initialURL
-                return
-            }
-            self.setLoadBlockedReason(nil, for: accountID)
-            // A load queued while pending/blocked (including one
-            // requested in the window after a fixing rebuild but
-            // before this task cleared the old reason) wins over
-            // the initial URL and is not swallowed.
-            let target = self.queuedLoadURLs.removeValue(forKey: accountID)
-                ?? initialURL
-            self.resumeURLs[accountID] = target
-            webView.load(URLRequest(url: target))
         }
         return webView
     }
@@ -1626,27 +1633,29 @@ final class WebViewStore: ObservableObject {
         }
     }
 
-    /// Resume-once box for the JS timeout/cancel races
-    /// below. A result (or cancellation) arriving before the
-    /// continuation registers is stored, not lost.
+    /// Resume-once callback box for the JS timeout races
+    /// below (P1-6: no continuation in the probe chain).
+    /// A result arriving before the completion registers
+    /// is stored, not lost; the async shells poll
+    /// `finishedValue()` instead of registering one.
     private final class JSResumeBox: @unchecked Sendable {
         private let lock = NSLock()
-        private var continuation: CheckedContinuation<Any?, Never>?
+        private var completion: ((Any?) -> Void)?
         private var earlyResult: Any??
         private var finished = false
 
-        func setContinuation(
-            _ continuation: CheckedContinuation<Any?, Never>
+        func setCompletion(
+            _ completion: @escaping (Any?) -> Void
         ) {
             lock.lock()
             if finished {
                 let result = earlyResult ?? nil
                 earlyResult = nil
                 lock.unlock()
-                continuation.resume(returning: result)
+                completion(result)
                 return
             }
-            self.continuation = continuation
+            self.completion = completion
             lock.unlock()
         }
 
@@ -1657,11 +1666,19 @@ final class WebViewStore: ObservableObject {
                 return
             }
             finished = true
-            let pending = continuation
-            continuation = nil
+            let pending = completion
+            completion = nil
             if pending == nil { earlyResult = value }
             lock.unlock()
-            pending?.resume(returning: value)
+            pending?(value)
+        }
+
+        /// Outer nil while unfinished; `.some(value)`
+        /// (value itself possibly nil) once resumed.
+        func finishedValue() -> Any?? {
+            lock.lock()
+            defer { lock.unlock() }
+            return finished ? .some(earlyResult ?? nil) : nil
         }
     }
 
@@ -1672,6 +1689,66 @@ final class WebViewStore: ObservableObject {
     /// reservation never released, and cancellation could
     /// not interrupt the await. The abandoned JS may still
     /// finish later; its result is discarded.
+    /// Callback core: completion runs exactly once, on
+    /// the main queue (synchronously only for an invalid
+    /// timeout, before any JS is started). The GCD
+    /// timeout is the bound; a late JS result after the
+    /// timeout is discarded by the resume-once box.
+    private func evaluateJavaScript(
+        _ script: String, in webView: WKWebView,
+        timeout: TimeInterval,
+        completion: @escaping (Any?) -> Void
+    ) {
+        guard timeout > 0, timeout <= 120 else {
+            completion(nil)
+            return
+        }
+        let box = JSResumeBox()
+        box.setCompletion(completion)
+        let work = DispatchWorkItem { box.resume(nil) }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + timeout, execute: work
+        )
+        webView.evaluateJavaScript(script) { value, _ in
+            work.cancel()
+            box.resume(value)
+        }
+    }
+
+    private func callAsyncJavaScript(
+        _ script: String, in webView: WKWebView,
+        timeout: TimeInterval,
+        completion: @escaping (Any?) -> Void
+    ) {
+        guard timeout > 0, timeout <= 120 else {
+            completion(nil)
+            return
+        }
+        let box = JSResumeBox()
+        box.setCompletion(completion)
+        let work = DispatchWorkItem { box.resume(nil) }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + timeout, execute: work
+        )
+        webView.callAsyncJavaScript(
+            script, arguments: [:], in: nil,
+            contentWorld: .page
+        ) { result in
+            work.cancel()
+            switch result {
+            case .success(let value): box.resume(value)
+            case .failure: box.resume(nil)
+            }
+        }
+    }
+
+    /// Async shells over the callback cores for the
+    /// existing await callers. They poll the resume-once
+    /// box instead of bridging with a continuation, so
+    /// the probe chain carries no Swift-concurrency
+    /// continuation at all. A cancelled caller returns
+    /// nil early (callers discard cancelled results);
+    /// the GCD timeout still bounds the abandoned JS.
     private func evaluateJavaScript(
         _ script: String, in webView: WKWebView,
         timeout: TimeInterval
@@ -1680,26 +1757,10 @@ final class WebViewStore: ObservableObject {
             return nil
         }
         let box = JSResumeBox()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation {
-                (continuation: CheckedContinuation<Any?, Never>) in
-                box.setContinuation(continuation)
-                let work = DispatchWorkItem { box.resume(nil) }
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + timeout, execute: work
-                )
-                webView.evaluateJavaScript(script) { value, _ in
-                    work.cancel()
-                    box.resume(value)
-                }
-            }
-        } onCancel: {
-            // Cancellation (feed/workflow/probe teardown)
-            // must not park until the JS timeout: resume nil
-            // now; the abandoned script's result is discarded
-            // by the resume-once box.
-            box.resume(nil)
-        }
+        evaluateJavaScript(
+            script, in: webView, timeout: timeout
+        ) { box.resume($0) }
+        return await pollJSResult(box)
     }
 
     private func callAsyncJavaScript(
@@ -1710,27 +1771,17 @@ final class WebViewStore: ObservableObject {
             return nil
         }
         let box = JSResumeBox()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation {
-                (continuation: CheckedContinuation<Any?, Never>) in
-                box.setContinuation(continuation)
-                let work = DispatchWorkItem { box.resume(nil) }
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + timeout, execute: work
-                )
-                Task { @MainActor in
-                    let value = try? await webView.callAsyncJavaScript(script, arguments: [:], in: nil,
-                    contentWorld: .page)
-                
-                    work.cancel()
-                    box.resume(value)
-                    }
-                    
-                    
-                
-            }
-        } onCancel: {
-            box.resume(nil)
+        callAsyncJavaScript(
+            script, in: webView, timeout: timeout
+        ) { box.resume($0) }
+        return await pollJSResult(box)
+    }
+
+    private func pollJSResult(_ box: JSResumeBox) async -> Any? {
+        while true {
+            if let value = box.finishedValue() { return value }
+            if Task.isCancelled { return nil }
+            try? await Task.sleep(nanoseconds: 5_000_000)
         }
     }
 
@@ -4270,8 +4321,44 @@ final class WebViewStore: ObservableObject {
             configuration: configuration, delegate: delegate,
             delegateQueue: nil
         )
-        defer { session.finishTasksAndInvalidate() }
-        return await delegate.download(request, in: session)
+        // Async shell over the callback download (P2-10):
+        // poll a concrete box, no continuation. A
+        // cancelled caller cancels the transfer itself
+        // before returning nil, so a direct download never
+        // outlives its caller's cancellation.
+        let box = AvatarDataBox()
+        delegate.download(request, in: session) { data in
+            session.finishTasksAndInvalidate()
+            box.store(data)
+        }
+        while true {
+            if let data = box.poll() { return data }
+            if Task.isCancelled {
+                delegate.cancel()
+                return nil
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    /// Concrete result box for the avatar-download async
+    /// shell (no generic box, no continuation). Outer
+    /// nil while unfinished; `.some(data)` once done.
+    private final class AvatarDataBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Data??
+
+        func store(_ data: Data?) {
+            lock.lock()
+            if result == nil { result = .some(data) }
+            lock.unlock()
+        }
+
+        func poll() -> Data?? {
+            lock.lock()
+            defer { lock.unlock() }
+            return result
+        }
     }
 
     private func fetchAvatarInPage(
@@ -4473,9 +4560,12 @@ final class WebViewStore: ObservableObject {
             if let host = webView.url?.host,
                URLPolicy.isMuseHost(host)
                 || URLPolicy.isMetaIdentityHost(host) {
-                let raw = try? await webView.callAsyncJavaScript(
+                // Timeout wrapper (P1-3), not the raw async
+                // API: a wedged WebContent otherwise parks
+                // the diagnostic (and the probe slot) forever.
+                let raw = await callAsyncJavaScript(
                     InjectedScripts.identityDiagnosticScript,
-                    arguments: [:], in: nil, contentWorld: .page
+                    in: webView, timeout: 25
                 )
                 if webViews[accountID] === webView,
                    let json = raw as? String,
@@ -4883,7 +4973,7 @@ private final class HiddenMetaNavigationDelegate: NSObject,
 /// chunks on the URLSession delegate queue (never the main
 /// thread), re-validates every redirect hop, and aborts past
 /// the byte cap instead of holding an unbounded body. Single
-/// use: one download, one continuation, resumed exactly once
+/// use: one download, one completion, called exactly once
 /// (the lock makes finish/cancel races safe).
 private final class AvatarDownloadDelegate: NSObject,
     URLSessionDataDelegate, @unchecked Sendable {
@@ -4891,7 +4981,9 @@ private final class AvatarDownloadDelegate: NSObject,
     private let allowRedirect: (URL) -> Bool
     private var data = Data()
     private var hops = 0
-    private var continuation: CheckedContinuation<Data?, Never>?
+    private var completion: (@Sendable (Data?) -> Void)?
+    private var earlyResult: Data??
+    private var finished = false
     private let lock = NSLock()
 
     init(maxBytes: Int, allowRedirect: @escaping (URL) -> Bool) {
@@ -4900,36 +4992,40 @@ private final class AvatarDownloadDelegate: NSObject,
     }
 
     private var task: URLSessionDataTask?
-    private var cancelled = false
 
+    /// Callback download (P2-10): no continuation.
+    /// Completion runs on the delegate queue, or
+    /// synchronously when cancellation already latched
+    /// before the download started (the task is then
+    /// never created).
     func download(
         _ request: URLRequest,
-        in session: URLSession
-    ) async -> Data? {
-        await withCheckedContinuation {
-            (continuation: CheckedContinuation<Data?, Never>) in
-            lock.lock()
-            if cancelled {
-                lock.unlock()
-                continuation.resume(returning: nil)
-                return
-            }
-            self.continuation = continuation
-            let task = session.dataTask(with: request)
-            self.task = task
+        in session: URLSession,
+        completion: @escaping @Sendable (Data?) -> Void
+    ) {
+        lock.lock()
+        if finished {
+            let result = earlyResult ?? nil
+            earlyResult = nil
             lock.unlock()
-            task.resume()
+            completion(result)
+            return
         }
+        self.completion = completion
+        let task = session.dataTask(with: request)
+        self.task = task
+        lock.unlock()
+        task.resume()
     }
 
     /// Cancels the transfer itself (proxy/forceProxy change,
     /// removal, backgrounding, memory warning). Safe before
-    /// download() starts and after it finishes: the flag
-    /// makes a late start return nil without connecting,
-    /// and finish() is resume-once under the lock.
+    /// download() starts and after it finishes: the
+    /// finished latch makes a late start return nil
+    /// without connecting, and finish() is once-only
+    /// under the lock.
     func cancel() {
         lock.lock()
-        cancelled = true
         let task = self.task
         lock.unlock()
         task?.cancel()
@@ -4938,11 +5034,19 @@ private final class AvatarDownloadDelegate: NSObject,
 
     private func finish(_ result: Data?) {
         lock.lock()
-        let continuation = self.continuation
-        self.continuation = nil
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let completion = self.completion
+        self.completion = nil
         self.task = nil
+        if completion == nil {
+            earlyResult = result
+        }
         lock.unlock()
-        continuation?.resume(returning: result)
+        completion?(result)
     }
 
     func urlSession(

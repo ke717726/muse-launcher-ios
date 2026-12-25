@@ -225,6 +225,10 @@ struct WorkGroupDetailView: View {
     @State private var showingManualContinue = false
     @State private var isScanning = false
     @State private var scanMessage: String?
+    /// Initial (on-appear) scan, owned explicitly so
+    /// onDisappear can cancel it the way .task did.
+    @State private var initialScanTask: Task<Void, Never>?
+    @State private var isAppeared = false
 
     private var group: WorkGroup? {
         store.workGroups.first { $0.id == groupID }
@@ -326,8 +330,29 @@ struct WorkGroupDetailView: View {
                     )
                 }
             }
-            .task {
-                await scan(activateAll: false)
+            .onAppear {
+                isAppeared = true
+                // GCD, not .task: defer past the sheet's first
+                // frame, then run the same scan in an owned
+                // task that onDisappear cancels (below), so
+                // dismissing still stops the scan recording
+                // threads for a view that is gone. The
+                // isAppeared check covers a dismissal that
+                // lands before this block runs.
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard isAppeared, initialScanTask == nil
+                        else { return }
+                        initialScanTask = Task {
+                            await scan(activateAll: false)
+                        }
+                    }
+                }
+            }
+            .onDisappear {
+                isAppeared = false
+                initialScanTask?.cancel()
+                initialScanTask = nil
             }
         }
     }
@@ -546,8 +571,9 @@ struct WorkGroupDetailView: View {
         var scannedAny = false
         // Two passes: newly activated pages need time to load/hydrate
         // before their sidebar links exist. Dismissing the sheet
-        // cancels the .task scan; honour it instead of recording
-        // threads (and publishing) for a view that is gone.
+        // cancels the initial scan task (onDisappear); honour it
+        // instead of recording threads (and publishing) for a
+        // view that is gone.
         for pass in 0..<2 {
             if Task.isCancelled { return }
             if pass > 0 {
@@ -617,6 +643,10 @@ struct ManualContinuationView: View {
     @State private var isFilling = false
     @State private var fillTask: Task<Void, Never>?
     @State private var resultMessage: String?
+    /// Initial page-info load, owned explicitly so
+    /// onDisappear can cancel it the way .task did.
+    @State private var pageInfoTask: Task<Void, Never>?
+    @State private var isAppeared = false
 
     var body: some View {
         NavigationStack {
@@ -686,17 +716,42 @@ struct ManualContinuationView: View {
                     }
                 }
             }
-            .task {
-                targetID = candidates.first?.id
-                let info = await webViewStore.currentPageInfo(accountID: sourceAccount.id)
-                // Do not overwrite text the user started typing
-                // while the page info was loading.
-                if text.isEmpty {
-                    text = template(info: info)
+            .onAppear {
+                isAppeared = true
+                // GCD, not .task: defer past the sheet's first
+                // frame, then load in an owned task that
+                // onDisappear cancels (below), matching the
+                // old .task cancellation. The isAppeared
+                // check covers a dismissal that lands before
+                // this block runs; pageInfoTask == nil keeps
+                // a duplicate onAppear from starting a second
+                // load (onDisappear clears it, so a later
+                // re-appear reloads as .task did).
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard isAppeared, pageInfoTask == nil
+                        else { return }
+                        pageInfoTask = Task {
+                            targetID = candidates.first?.id
+                            let info = await webViewStore
+                                .currentPageInfo(
+                                    accountID: sourceAccount.id
+                                )
+                            // Do not overwrite text the user
+                            // started typing while the page
+                            // info was loading.
+                            if text.isEmpty {
+                                text = template(info: info)
+                            }
+                            isLoadingInfo = false
+                        }
+                    }
                 }
-                isLoadingInfo = false
             }
             .onDisappear {
+                isAppeared = false
+                pageInfoTask?.cancel()
+                pageInfoTask = nil
                 fillTask?.cancel()
                 fillTask = nil
             }
