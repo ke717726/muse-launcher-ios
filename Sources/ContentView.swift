@@ -1381,7 +1381,7 @@ struct ContentView: View {
         .padding(.vertical, 6)
     }
 
-    private var webViewArea: some View {
+    @ViewBuilder private var webViewArea: some View {
         // Visible (fallback-resolved) selection, not the raw
         // stored ID: stale/empty stored ID hid the page while
         // the chrome showed the fallback account (fixed8).
