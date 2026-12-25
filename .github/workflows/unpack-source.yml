@@ -18,7 +18,7 @@ jobs:
         run: |
           set -e
           ZIP=MuseLauncher-1.5.5-source.zip
-          if [ ! -f "$ZIP" ]; then ZIP=MuseLauncher-1.5.5-23-source-fixed.zip; fi
+          if ! unzip -t "$ZIP" >/dev/null 2>&1; then ZIP=MuseLauncher-1.5.5-23-source-fixed.zip; fi
           test -f "$ZIP"
           echo "source zip: $ZIP"
           ls -l "$ZIP"
