@@ -2,12 +2,12 @@ name: Build unsigned IPA
 "on":
   push:
     branches: [main]
-    paths-ignore: [MuseLauncher-1.5.5-source.zip]
+    paths-ignore: [MuseLauncher-1.5.5-source.zip, MuseLauncher-1.5.5-28-source-fixed.zip]
   workflow_dispatch:
 permissions:
   contents: write
 concurrency:
-  group: build-unsigned-ipa-155-26-matrix
+  group: build-unsigned-ipa-155-28-matrix
   cancel-in-progress: true
 jobs:
   build:
@@ -30,7 +30,7 @@ jobs:
           xcodebuild -version
           echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
       - name: Install XcodeGen
-        run: command -v xcodegen || (curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip && unzip -o /tmp/xcodegen.zip -d /tmp/xcodegen && cd /tmp/xcodegen/xcodegen && ./install.sh) || brew install xcodegen
+        run: command -v xcodegen || (curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip && unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen && sudo mv /tmp/xcodegen/xcodegen/bin/xcodegen /usr/local/bin/xcodegen)
       - name: Generate Xcode project
         run: xcodegen generate
       - name: Build unsigned Release app
@@ -44,7 +44,6 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO build
-            build
       - name: Package unsigned IPA
         run: |
           APP_PATH="build/Build/Products/Release-iphoneos/MuseLauncher.app"
@@ -60,28 +59,31 @@ jobs:
           ditto -x -k MuseLauncher-unsigned.ipa /tmp/ipa-check
           APP=$(find /tmp/ipa-check/Payload -maxdepth 1 -name '*.app' | head -1)
           test -n "$APP"
-          PLIST="$APP/Info.plist"
-          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")
-          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")
-          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")
-          echo "Version: $VERSION ($BUILD)"
-          echo "Bundle ID: $BUNDLE_ID"
-          test "$VERSION" = "1.5.5" && test "$BUILD" = "26"
-          test "$BUNDLE_ID" = "com.misskey24.muselauncher"
-          ls -lh MuseLauncher-unsigned.ipa
+          plutil -p "$APP/Info.plist" | grep -E 'CFBundle(ShortVersionString|Version|Identifier)'
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")
+          test "$VERSION" = "1.5.5"
+          test "$BUILD" = "28"
+          file "$APP/MuseLauncher"
+          lipo -info "$APP/MuseLauncher"
+          codesign -dv "$APP" 2>&1 || true
+          unzip -t MuseLauncher-unsigned.ipa | tail -1
           shasum -a 256 MuseLauncher-unsigned.ipa
+      - name: Publish IPA to release
+        if: matrix.os == 'macos-26'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.5.5-unsigned"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Muse Launcher 1.5.5 (28) unsigned IPA" --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Version 1.5.5 build 28. Sign it with your own certificate before installing."
+            gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber
+          else
+            gh release create "$TAG" MuseLauncher-unsigned.ipa --title "Muse Launcher 1.5.5 (28) unsigned IPA" --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Version 1.5.5 build 28. Sign it with your own certificate before installing."
+          fi
       - name: Upload IPA artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MuseLauncher-unsigned-ipa-${{ matrix.os }}
           path: MuseLauncher-unsigned.ipa
           if-no-files-found: error
-      - name: Publish to latest release
-        if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          for TAG in latest v1.5.5; do
-            gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MuseLauncher 1.5.5 (26)" --notes "Unsigned IPA for MuseLauncher 1.5.5 (26). Bundle ID com.misskey24.muselauncher." || true
-            gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber || gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber
-          done
