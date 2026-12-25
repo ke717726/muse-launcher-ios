@@ -317,7 +317,7 @@ final class WebViewStore: ObservableObject {
     }
 
     private func resumeDeferredRecoveryIfNeeded(accountID: UUID) {
-        guard deferredTerminatedAccountIDs.contains(accountID),
+        guard deferredself.terminatedAccountIDs.contains(accountID),
               accountID == selectedAccountID,
               !pageInteractionSuspended,
               KeyboardActivityCenter.shared.isForeground,
@@ -328,15 +328,15 @@ final class WebViewStore: ObservableObject {
         if delegate.resumeDeferredRecovery(
             fallbackURL: resumeURLs[accountID] ?? Self.homeURL
         ) {
-            deferredTerminatedAccountIDs.remove(accountID)
-            if terminatedAccountIDs.contains(accountID) { terminatedAccountIDs.remove(accountID) }
+            deferredself.terminatedAccountIDs.remove(accountID)
+            if self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.remove(accountID) }
             pageLoadFailures.removeValue(forKey: accountID)
         } else if !delegate.hasDeferredRecovery {
             // Store/delegate disagreement (delegate already
             // exhausted or was reset): never leave a black
             // page with no entry -- show manual recovery.
-            deferredTerminatedAccountIDs.remove(accountID)
-            if !terminatedAccountIDs.contains(accountID) { terminatedAccountIDs.insert(accountID) }
+            deferredself.terminatedAccountIDs.remove(accountID)
+            if !self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.insert(accountID) }
         }
     }
 
@@ -722,8 +722,8 @@ final class WebViewStore: ObservableObject {
             resumeURLs[account.id] = target
             return
         }
-        if terminatedAccountIDs.contains(account.id) { terminatedAccountIDs.remove(account.id) }
-        deferredTerminatedAccountIDs.remove(account.id)
+        if self.terminatedAccountIDs.contains(account.id) { self.terminatedAccountIDs.remove(account.id) }
+        deferredself.terminatedAccountIDs.remove(account.id)
         pageLoadFailures.removeValue(forKey: account.id)
         delegates[account.id]?.beginManualRecovery()
         if let webView = webViews[account.id] {
@@ -980,8 +980,8 @@ final class WebViewStore: ObservableObject {
             Task { @MainActor in
                 guard let self, let webView,
                       self.webViews[id] === webView else { return }
-                self.deferredTerminatedAccountIDs.insert(id)
-                if recoveringAccountIDs.contains(id) { recoveringAccountIDs.remove(id) }
+                self.deferredself.terminatedAccountIDs.insert(id)
+                if self.recoveringAccountIDs.contains(id) { self.recoveringAccountIDs.remove(id) }
             }
         }
         delegate.onURLChanged = { [weak self, weak webView] id, url in
@@ -1002,7 +1002,7 @@ final class WebViewStore: ObservableObject {
             Task { @MainActor in
                 guard let self, let webView,
                       self.webViews[id] === webView else { return }
-                if !terminatedAccountIDs.contains(id) { terminatedAccountIDs.insert(id) }
+                if !self.terminatedAccountIDs.contains(id) { self.terminatedAccountIDs.insert(id) }
                 // The terminated overlay supersedes any ordinary
                 // failure banner for this account.
                 self.pageLoadFailures.removeValue(forKey: id)
@@ -1013,9 +1013,9 @@ final class WebViewStore: ObservableObject {
                 guard let self, let webView,
                       self.webViews[id] === webView else { return }
                 if recovering {
-                    if !recoveringAccountIDs.contains(id) { recoveringAccountIDs.insert(id) }
+                    if !self.recoveringAccountIDs.contains(id) { self.recoveringAccountIDs.insert(id) }
                 } else {
-                    if recoveringAccountIDs.contains(id) { recoveringAccountIDs.remove(id) }
+                    if self.recoveringAccountIDs.contains(id) { self.recoveringAccountIDs.remove(id) }
                 }
             }
         }
@@ -1159,9 +1159,9 @@ final class WebViewStore: ObservableObject {
         }
         delegates[accountID]?.detach()
         delegates.removeValue(forKey: accountID)
-        if terminatedAccountIDs.contains(accountID) { terminatedAccountIDs.remove(accountID) }
-        deferredTerminatedAccountIDs.remove(accountID)
-        if recoveringAccountIDs.contains(accountID) { recoveringAccountIDs.remove(accountID) }
+        if self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.remove(accountID) }
+        deferredself.terminatedAccountIDs.remove(accountID)
+        if self.recoveringAccountIDs.contains(accountID) { self.recoveringAccountIDs.remove(accountID) }
         pageLoadFailures.removeValue(forKey: accountID)
         navigationStates.removeValue(forKey: accountID)
         if accountID == selectedAccountID {
@@ -1243,7 +1243,7 @@ final class WebViewStore: ObservableObject {
     // MARK: - Theme / auto-approve application
 
     private func handlePageFinished(accountID: UUID) {
-        if terminatedAccountIDs.contains(accountID) { terminatedAccountIDs.remove(accountID) }
+        if self.terminatedAccountIDs.contains(accountID) { self.terminatedAccountIDs.remove(accountID) }
         pageLoadFailures.removeValue(forKey: accountID)
         // No theme re-injection here: the atDocumentEnd user
         // script already applied it to this document, and
@@ -1673,7 +1673,7 @@ final class WebViewStore: ObservableObject {
         }
         let box = JSResumeBox()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+            await withCheckedContinuation { (continuation: CheckedContinuation<Any?, Never>) in
                 box.setContinuation(continuation)
                 let work = DispatchWorkItem { box.resume(nil) }
                 DispatchQueue.main.asyncAfter(
@@ -1702,7 +1702,7 @@ final class WebViewStore: ObservableObject {
         }
         let box = JSResumeBox()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+            await withCheckedContinuation { (continuation: CheckedContinuation<Any?, Never>) in
                 box.setContinuation(continuation)
                 let work = DispatchWorkItem { box.resume(nil) }
                 DispatchQueue.main.asyncAfter(
@@ -4896,7 +4896,7 @@ private final class AvatarDownloadDelegate: NSObject,
         _ request: URLRequest,
         in session: URLSession
     ) async -> Data? {
-        await withCheckedContinuation { continuation in
+        await withCheckedContinuation { (continuation: CheckedContinuation<Any?, Never>) in
             lock.lock()
             if cancelled {
                 lock.unlock()
