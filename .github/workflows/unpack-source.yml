@@ -1,4 +1,4 @@
-name: Unpack MuseLauncher 1.5.5 (21) source
+name: Unpack MuseLauncher 1.5.5 (22) source
 "on":
   workflow_dispatch:
   push:
@@ -18,7 +18,7 @@ jobs:
         run: |
           set -e
           ZIP=MuseLauncher-1.5.5-source.zip
-          if [ ! -f "$ZIP" ]; then ZIP=MuseLauncher-1.5.5-21-source-fixed7.zip; fi
+          if [ ! -f "$ZIP" ]; then ZIP=MuseLauncher-1.5.5-22-source-fixed.zip; fi
           test -f "$ZIP"
           echo "source zip: $ZIP"
           ls -l "$ZIP"
@@ -38,8 +38,8 @@ jobs:
           if [ -f /tmp/src/.github/workflows/build.yml ]; then echo "build.yml present in source zip"; grep -n "1.5" /tmp/src/.github/workflows/build.yml || true; fi
           find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github ! -name .gitignore -exec rm -rf {} +
           cp -a /tmp/src/. .
-          rm -rf hidden MuseLauncher-1.5.5-source.zip MuseLauncher-1.5.5-21-source-fixed7.zip
-          if [ -f codemagic.yaml ]; then sed -i 's/CFBundleShortVersionString) = "1.5.4"/CFBundleShortVersionString) = "1.5.5"/g; s/CFBundleVersion) = "20"/CFBundleVersion) = "21"/g; s/MuseLauncher-1.5.4-unsigned/MuseLauncher-1.5.5-unsigned/g; s/1.5.4 (20)/1.5.5 (21)/g' codemagic.yaml; fi
+          rm -rf hidden MuseLauncher-1.5.5-source.zip MuseLauncher-1.5.5-22-source-fixed.zip
+          if [ -f codemagic.yaml ]; then sed -i 's/CFBundleShortVersionString) = "1.5.4"/CFBundleShortVersionString) = "1.5.5"/g; s/CFBundleVersion) = "20"/CFBundleVersion) = "22"/g; s/MuseLauncher-1.5.4-unsigned/MuseLauncher-1.5.5-unsigned/g; s/1.5.4 (20)/1.5.5 (22)/g' codemagic.yaml; fi
           grep -n "1.5" codemagic.yaml || true
           echo "=== build.yml in source zip vs repo (kept repo .github, token cannot edit workflows) ==="
           git diff HEAD -- .github/workflows/build.yml || true
@@ -53,5 +53,5 @@ jobs:
           git add -A
           git status --short
           git diff --cached --stat
-          git commit -m "MuseLauncher 1.5.5 (21) source, remove hidden (Bundle ID unchanged)"
+          git commit -m "MuseLauncher 1.5.5 (22) source, remove hidden (Bundle ID unchanged)"
           git push origin HEAD:main
