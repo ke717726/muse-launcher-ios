@@ -63,7 +63,7 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")
           test "$VERSION" = "1.5.6"
-          test "$BUILD" = "29"
+          test "$BUILD" = "31"
           file "$APP/MuseLauncher"
           lipo -info "$APP/MuseLauncher"
           codesign -dv "$APP" 2>&1 || true
@@ -76,10 +76,10 @@ jobs:
         run: |
           TAG="v1.5.6-unsigned"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "Muse Launcher 1.5.6 (29) unsigned IPA" --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Version 1.5.6 build 29. Sign it with your own certificate before installing."
+            gh release edit "$TAG" --title "Muse Launcher 1.5.6 (31) unsigned IPA" --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Version 1.5.6 build 29. Sign it with your own certificate before installing."
             gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber
           else
-            gh release create "$TAG" MuseLauncher-unsigned.ipa --title "Muse Launcher 1.5.6 (29) unsigned IPA" --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Version 1.5.6 build 29. Sign it with your own certificate before installing."
+            gh release create "$TAG" MuseLauncher-unsigned.ipa --title "Muse Launcher 1.5.6 (31) unsigned IPA" --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Version 1.5.6 build 29. Sign it with your own certificate before installing."
           fi
       - name: Upload IPA artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
