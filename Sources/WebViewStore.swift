@@ -526,8 +526,11 @@ final class WebViewStore: ObservableObject {
         let accountID = account.id
         let generation = loadGenerations[accountID] ?? 0
         initialLoadPending.insert(accountID)
-        Task { @MainActor in
-            let cleared = await CredentialService.applyPendingCookies(for: accountID)
+        // 8s timeout: pending-cookie replay must never hang first load.
+        var initialLoadFinished = false
+        let finishInitialLoad: @MainActor (Bool) -> Void = { [weak self] cleared in
+            guard let self, !initialLoadFinished else { return }
+            initialLoadFinished = true
             // A newer web view superseded this one; it owns the
             // pending/blocked state now. (Explicit loads during
             // the pending window queue instead of bumping the
@@ -561,6 +564,13 @@ final class WebViewStore: ObservableObject {
                 ?? initialURL
             self.resumeURLs[accountID] = target
             webView.load(URLRequest(url: target))
+        }
+        Task { @MainActor in
+            let cleared = await CredentialService.applyPendingCookies(for: accountID)
+            finishInitialLoad(cleared)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            MainActor.assumeIsolated { finishInitialLoad(true) }
         }
         return webView
     }
