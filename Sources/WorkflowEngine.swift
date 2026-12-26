@@ -905,7 +905,9 @@ final class WorkflowStore: ObservableObject {
             // Redundant text on finished runs: attention raw text,
             // reply baselines (nothing resumes), long summaries.
             for index in newRuns.indices where isTerminal(newRuns[index]) {
-                if let rawText = newRuns[index].attention?.rawText { newRuns[index].attention?.rawText = Self.capped(rawText, 2_000) }
+                if let rawText = newRuns[index].attention?.rawText {
+                    newRuns[index].attention?.rawText = Self.capped(rawText, 2_000)
+                }
                 newRuns[index].baselineAssistantText = ""
                 for nodeIndex in newRuns[index].nodes.indices {
                     newRuns[index].nodes[nodeIndex].baselineAssistantText = ""
@@ -950,7 +952,9 @@ final class WorkflowStore: ObservableObject {
             // likewise resume-critical and untouched at this stage.
             for index in newRuns.indices where newRuns[index].status.isActive {
                 newRuns[index].summary = Self.capped(newRuns[index].summary, 4_000)
-                if let rawText = newRuns[index].attention?.rawText { newRuns[index].attention?.rawText = Self.capped(rawText, 20_000) }
+                if let rawText = newRuns[index].attention?.rawText {
+                    newRuns[index].attention?.rawText = Self.capped(rawText, 20_000)
+                }
                 for nodeIndex in newRuns[index].nodes.indices {
                     newRuns[index].nodes[nodeIndex].outputSummary = Self.capped(
                         newRuns[index].nodes[nodeIndex].outputSummary, 1_000
@@ -1000,7 +1004,9 @@ final class WorkflowStore: ObservableObject {
             // baselines to the snapshot tail limit, task excerpt.
             for index in newRuns.indices where newRuns[index].status.isActive {
                 newRuns[index].task = Self.capped(newRuns[index].task, 2_000)
-                if let rawText = newRuns[index].attention?.rawText { newRuns[index].attention?.rawText = Self.capped(rawText, 2_000) }
+                if let rawText = newRuns[index].attention?.rawText {
+                    newRuns[index].attention?.rawText = Self.capped(rawText, 2_000)
+                }
                 if newRuns[index].baselineAssistantText.utf8.count > 80_000 {
                     newRuns[index].baselineAssistantText =
                         String(newRuns[index].baselineAssistantText.suffix(80_000))

@@ -349,18 +349,24 @@ struct KeyboardCollapsibleBar<Content: View>: View {
 
     var body: some View {
         let keyboardVisible = keyboardCenter.isVisible
-        // K1: keep the slot height constant; only hide. The
-        // old 76<->0 instant collapse resized the WKWebView a
-        // second time on top of the system safe-area animation
-        // (composer jumped twice). Trade-off: a blank slot
-        // remains above the keyboard.
+        // Collapse the slot itself (76 -> 0) the instant the
+        // keyboard appears, and restore it on hide. Keeping the
+        // height constant left a 76pt blank band between the
+        // page and the keyboard. The change is not animated
+        // (see the type comment): one layout pass, then the
+        // composer rides the system's keyboard safe-area
+        // animation alone. Content stays resident at its
+        // natural height (fixedSize + clipped, never removed),
+        // so the bar's scroll offset survives both flips.
         content
             .fixedSize(horizontal: false, vertical: true)
-            .frame(height: height, alignment: .top)
+            .frame(height: keyboardVisible ? 0 : height,
+                   alignment: .top)
             .clipped()
             .opacity(keyboardVisible ? 0 : 1)
             .allowsHitTesting(!keyboardVisible)
             .accessibilityHidden(keyboardVisible)
+            .animation(nil, value: keyboardVisible)
     }
 }
 

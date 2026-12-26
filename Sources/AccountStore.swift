@@ -1192,6 +1192,10 @@ final class AccountStore: ObservableObject {
         // stays scheduled and retries with the in-memory records.
         pendingThreadScanCommit?.cancel()
         pendingThreadScanCommit = nil
+        // Same for a coalesced settings persist: this write
+        // already serialized the current settings.
+        pendingSettingsPersist?.cancel()
+        pendingSettingsPersist = nil
         return true
     }
 
@@ -2020,36 +2024,54 @@ final class AccountStore: ObservableObject {
     func setThemeMode(_ mode: ThemeMode) {
         guard themeMode != mode else { return }
         themeMode = mode
-        persist()
+        scheduleSettingsPersist()
     }
 
     func setLanguageMode(_ mode: LanguageMode) {
         guard languageMode != mode else { return }
         languageMode = mode
-        persist()
+        scheduleSettingsPersist()
     }
 
     func setAutoApproveLevel(_ level: Int) {
         let clamped = min(1, max(0, level))
         guard autoApproveLevel != clamped else { return }
         autoApproveLevel = clamped
-        persist()
+        scheduleSettingsPersist()
     }
 
     func setLiquidGlassEnabled(_ enabled: Bool) {
         guard liquidGlassEnabled != enabled else { return }
         liquidGlassEnabled = enabled
-        persist()
+        scheduleSettingsPersist()
     }
 
     func setTaskBoardEnabled(_ enabled: Bool) {
         guard taskBoardEnabled != enabled else { return }
-        commit(
-            accounts: accounts,
-            selectedID: selectedAccountID,
-            nextSeq: nextSeq,
-            taskBoard: enabled
-        )
+        taskBoardEnabled = enabled
+        scheduleSettingsPersist()
+    }
+
+    /// Coalesced settings persistence: a settings tap used to run
+    /// the full serialize + backup rotation + fsync synchronously
+    /// on the main actor, felt as a hitch under the sheet/toggle
+    /// animation. The value publishes immediately (UI is live);
+    /// the write lands after a short quiet window, merging rapid
+    /// toggles into one commit. Any other commit in the meantime
+    /// serializes the current settings and cancels this (see
+    /// commit). Trade-off: killing the app inside the 300ms
+    /// window loses only the last settings change, never account
+    /// data.
+    private var pendingSettingsPersist: Task<Void, Never>?
+
+    private func scheduleSettingsPersist() {
+        pendingSettingsPersist?.cancel()
+        pendingSettingsPersist = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingSettingsPersist = nil
+            self.persist()
+        }
     }
 
     func noteUpdateCheck(info: UpdateChecker.UpdateInfo?) {
@@ -2067,7 +2089,7 @@ final class AccountStore: ObservableObject {
         // simply stays unpersisted; the next launch rechecks,
         // or the user's next explicit commit carries it.
         guard loadFailure == nil, !backupRotationFrozen else { return }
-        persist()
+        scheduleSettingsPersist()
     }
 
     var updateCheckDue: Bool {

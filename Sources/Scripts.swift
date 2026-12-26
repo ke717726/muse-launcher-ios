@@ -476,7 +476,7 @@ enum InjectedScripts {
         // and, once editing ends, collects header images first,
         // so a deferred header avatar is still repaired.
         if (editingActive()) {
-          schedule(2500);
+          schedule(4000);
           return;
         }
         try {
@@ -531,12 +531,12 @@ enum InjectedScripts {
         // life. The header avatar cannot change that fast; the
         // load/error listeners still repair a late avatar at once.
         var now = Date.now();
-        if (now - lastScanAt < 2500) {
-          schedule(2500 - (now - lastScanAt));
+        if (now - lastScanAt < 4000) {
+          schedule(4000 - (now - lastScanAt));
           return;
         }
         if (editingActive()) {
-          schedule(2500);
+          schedule(4000);
           return;
         }
         lastScanAt = now;
@@ -578,14 +578,14 @@ enum InjectedScripts {
       }, true);
       try {
         var observer = new MutationObserver(function () {
-          schedule(2500);
+          schedule(4000);
         });
         observer.observe(document.documentElement, {
           childList: true, subtree: true
         });
       } catch (e) {}
       scan();
-      setTimeout(scan, 2600);
+      setTimeout(scan, 4100);
       setTimeout(scan, 6000);
     })();
     """
@@ -981,7 +981,7 @@ enum InjectedScripts {
         if (inputPaused()) return;
         if (isEditing()) {
           var editNow = Date.now();
-          if (editNow - state.lastEditingScanAt < 3000) return;
+          if (editNow - state.lastEditingScanAt < 4000) return;
           state.lastEditingScanAt = editNow;
         }
         state.labelCache = new WeakMap();
@@ -1003,7 +1003,7 @@ enum InjectedScripts {
         if (state.debounce) clearTimeout(state.debounce);
         // Typing mutations land past the input-pause window
         // instead of waking a scan that would only bounce off it.
-        state.debounce = setTimeout(scan, inputPaused() ? 1700 : 1200);
+        state.debounce = setTimeout(scan, inputPaused() ? 2000 : 1500);
       }
 
       state.observer = new MutationObserver(schedule);
@@ -1011,7 +1011,7 @@ enum InjectedScripts {
       // Mutation debounce is the primary trigger; the interval is
       // only a backstop for cards that appear without a DOM
       // mutation we observe, so it can run slower than 2.5s.
-      state.timer = setInterval(scan, 4000);
+      state.timer = setInterval(scan, 6000);
       // First scan is deferred, not immediate: injection happens
       // on selection/page-finish, exactly when the page (and
       // possibly the keyboard) is busiest. A card already on

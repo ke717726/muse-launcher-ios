@@ -862,9 +862,26 @@ final class WebViewStore: ObservableObject {
     /// the large start script inside the hide animation. A
     /// switch/off/remove in between clears the pending restart,
     /// so nothing restarts for an account no longer desired.
+    private var keyboardStopDeferred = false
+
     private func handleKeyboardVisibilityChange(_ visible: Bool) {
         if visible {
-            applyAutoApprove(keyboardVisible: true)
+            // Defer the stop-script evaluation past the keyboard
+            // animation: it used to run in the willShow turn,
+            // competing with the safe-area resize. The scanner's
+            // own input pause covers the gap; if the keyboard
+            // hides again first, nothing was stopped and no
+            // restart is owed.
+            if keyboardStopDeferred { return }
+            keyboardStopDeferred = true
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard let self else { return }
+                self.keyboardStopDeferred = false
+                if KeyboardActivityCenter.shared.isVisible {
+                    self.applyAutoApprove(keyboardVisible: true)
+                }
+            }
         } else if autoApprovePendingRestartID != nil {
             scheduleAutoApproveDeferred()
         }

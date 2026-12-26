@@ -441,10 +441,12 @@ enum ZipArchive {
     /// only grows by what the stream actually produced.
     private static func inflateRaw(_ data: Data, expectedSize: Int) -> Data? {
         guard !data.isEmpty else { return nil }
-        let placeholder = UnsafeMutablePointer<UInt8>.allocate(capacity: 1); defer { placeholder.deallocate() }; var stream = compression_stream(
+        let placeholder = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer { placeholder.deallocate() }
+        var stream = compression_stream(
             dst_ptr: placeholder,
             dst_size: 0,
-            src_ptr: UnsafePointer(placeholder),
+            src_ptr: placeholder,
             src_size: 0,
             state: nil
         )

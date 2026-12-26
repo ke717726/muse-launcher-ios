@@ -204,7 +204,19 @@ struct ContentView: View {
                 syncWebViewStore()
                 ensureActivatedWebViews()
                 if let newID {
-                    probeIdentity(accountID: newID)
+                    // Defer the identity/avatar DOM scans past the
+                    // switch + account-bar animation: running them
+                    // in the same turn as the tap competed with the
+                    // page swap for the main thread and the new
+                    // page's JS. A rapid re-switch supersedes this
+                    // probe (selection re-checked after the wait).
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        if accountStore.selectedAccountID == newID,
+                           scenePhase == .active {
+                            probeIdentity(accountID: newID)
+                        }
+                    }
                 }
             }
             .onChange(of: accountStore.accounts.map(\.id)) { _, _ in
@@ -265,7 +277,7 @@ struct ContentView: View {
                 // whether or not the sheet is up.
                 guard accountStore.taskBoardEnabled else { return }
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    try? await Task.sleep(nanoseconds: 6_000_000_000)
                     if accountStore.taskBoardEnabled, scenePhase == .active,
                        !KeyboardActivityCenter.shared.isBusyForPageWork {
                         await taskBoard.refresh(
@@ -797,7 +809,7 @@ struct ContentView: View {
                             "account-\(newID.uuidString)", anchor: .center
                         )
                     } else {
-                        withAnimation(.easeInOut(duration: 0.25)) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
                             proxy.scrollTo(
                                 "account-\(newID.uuidString)", anchor: .center
                             )
@@ -815,7 +827,7 @@ struct ContentView: View {
         // overshoot frames re-laying-out the glass capsule on
         // iOS 17 for no visual gain.
         .animation(
-            .easeInOut(duration: 0.25),
+            .easeInOut(duration: 0.18),
             value: accountStore.selectedAccountID
         )
     }
