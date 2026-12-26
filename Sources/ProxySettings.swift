@@ -544,11 +544,27 @@ extension ProxyTester {
         guard usernameBytes.count <= 255, passwordBytes.count <= 255 else {
             return ["socks-diagnostic-credential-too-long"]
         }
-        let probe = SocksHandshakeProbe(
+        // Two CONNECT forms: domain (ATYP=3, target name in clear
+        // text) and IPv4 literal (ATYP=1, 104.26.12.205 is one of
+        // api.ipify.org's addresses). If the domain form times out
+        // while the literal succeeds, something on the path is
+        // dropping flows that carry the target name in clear text.
+        let domain = Array("api.ipify.org".utf8)
+        let domainProbe = SocksHandshakeProbe(
             host: settings.host, port: nwPort,
-            username: usernameBytes, password: passwordBytes
+            username: usernameBytes, password: passwordBytes,
+            label: "domain",
+            connectRequest: [5, 1, 0, 3, UInt8(domain.count)] + domain + [0x01, 0xBB]
         )
-        return await probe.run()
+        var lines = await domainProbe.run()
+        let ipProbe = SocksHandshakeProbe(
+            host: settings.host, port: nwPort,
+            username: usernameBytes, password: passwordBytes,
+            label: "ip",
+            connectRequest: [5, 1, 0, 1, 104, 26, 12, 205, 0x01, 0xBB]
+        )
+        lines += await ipProbe.run()
+        return lines
     }
 
     /// Reachable means a final 2xx/3xx status. 403 (WAF/bot block) and
@@ -604,6 +620,8 @@ private final class SocksHandshakeProbe: @unchecked Sendable {
     private let connection: NWConnection
     private let username: [UInt8]
     private let password: [UInt8]
+    private let label: String
+    private let connectRequest: [UInt8]
     private let queue = DispatchQueue(label: "muselauncher.socks-diagnostic")
 
     private var stage: Stage = .tcp
@@ -613,10 +631,16 @@ private final class SocksHandshakeProbe: @unchecked Sendable {
     private var timer: DispatchWorkItem?
     private var continuation: CheckedContinuation<[String], Never>?
 
-    init(host: String, port: NWEndpoint.Port, username: [UInt8], password: [UInt8]) {
+    init(
+        host: String, port: NWEndpoint.Port,
+        username: [UInt8], password: [UInt8],
+        label: String, connectRequest: [UInt8]
+    ) {
         connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
         self.username = username
         self.password = password
+        self.label = label
+        self.connectRequest = connectRequest
     }
 
     func run() async -> [String] {
@@ -650,7 +674,7 @@ private final class SocksHandshakeProbe: @unchecked Sendable {
             // timeout if the path never becomes usable.
             _ = error
         case .failed(let error):
-            lines.append("socks-\(stage.rawValue)-failed-\(describe(error))")
+            lines.append("socks-\(label)-\(stage.rawValue)-failed-\(describe(error))")
             finish()
         case .cancelled:
             finish()
@@ -664,7 +688,7 @@ private final class SocksHandshakeProbe: @unchecked Sendable {
         connection.send(
             content: Data(bytes), completion: .contentProcessed { [weak self] error in
                 guard let self, !self.done, let error else { return }
-                self.lines.append("socks-\(self.stage.rawValue)-send-failed-\(self.describe(error))")
+                self.lines.append("socks-\(label)-\(self.stage.rawValue)-send-failed-\(self.describe(error))")
                 self.finish()
             }
         )
@@ -680,12 +704,12 @@ private final class SocksHandshakeProbe: @unchecked Sendable {
                 if self.done { return }
             }
             if let error {
-                self.lines.append("socks-\(self.stage.rawValue)-recv-failed-\(self.describe(error))")
+                self.lines.append("socks-\(label)-\(self.stage.rawValue)-recv-failed-\(self.describe(error))")
                 self.finish()
                 return
             }
             if isComplete {
-                self.lines.append("socks-\(self.stage.rawValue)-closed")
+                self.lines.append("socks-\(label)-\(self.stage.rawValue)-closed")
                 self.finish()
                 return
             }
@@ -702,22 +726,22 @@ private final class SocksHandshakeProbe: @unchecked Sendable {
             let version = buffer[0], method = buffer[1]
             buffer.removeFirst(2)
             guard version == 5, method != 0xFF else {
-                lines.append("socks-greeting-fail-\(method)")
+                lines.append("socks-\(label)-greeting-fail-\(method)")
                 finish()
                 return
             }
             if method == 2 {
-                lines.append("socks-greeting-ok")
+                lines.append("socks-\(label)-greeting-ok")
                 stage = .auth
                 send(
                     [1, UInt8(username.count)] + username
                         + [UInt8(password.count)] + password
                 )
             } else if method == 0 {
-                lines.append(hasCredential ? "socks-greeting-noauth" : "socks-greeting-ok")
+                lines.append(hasCredential ? "socks-\(label)-greeting-noauth" : "socks-\(label)-greeting-ok")
                 sendConnect()
             } else {
-                lines.append("socks-greeting-method-\(method)")
+                lines.append("socks-\(label)-greeting-method-\(method)")
                 finish()
             }
         case .auth:
@@ -725,24 +749,23 @@ private final class SocksHandshakeProbe: @unchecked Sendable {
             let status = buffer[1]
             buffer.removeFirst(2)
             guard status == 0 else {
-                lines.append("socks-auth-fail-\(status)")
+                lines.append("socks-\(label)-auth-fail-\(status)")
                 finish()
                 return
             }
-            lines.append("socks-auth-ok")
+            lines.append("socks-\(label)-auth-ok")
             sendConnect()
         case .connect:
             guard buffer.count >= 4 else { return }
             let reply = buffer[1]
-            lines.append("socks-connect-rep-\(reply)")
+            lines.append("socks-\(label)-connect-rep-\(reply)")
             finish()
         }
     }
 
     private func sendConnect() {
         stage = .connect
-        let domain = Array("api.ipify.org".utf8)
-        send([5, 1, 0, 3, UInt8(domain.count)] + domain + [0x01, 0xBB]) // :443
+        send(connectRequest)
     }
 
     /// Five seconds per step; re-armed on every send.
@@ -750,7 +773,7 @@ private final class SocksHandshakeProbe: @unchecked Sendable {
         timer?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.done else { return }
-            self.lines.append("socks-\(self.stage.rawValue)-timeout")
+            self.lines.append("socks-\(label)-\(self.stage.rawValue)-timeout")
             self.finish()
         }
         timer = work
