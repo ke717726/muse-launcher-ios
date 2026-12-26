@@ -1,5 +1,5 @@
 #!/bin/sh
-# Package MuseLauncher-1.5.5-source.zip from the WORKTREE, by manifest.
+# Package MuseLauncher-1.5.6-source.zip from the WORKTREE, by manifest.
 #
 # Why this script exists (the three-way trap): HEAD, the git index and the
 # worktree can all disagree (staged-but-then-edited files show as MM,
@@ -35,10 +35,10 @@
 #   Scripts/package-source.sh [--check] [--allow-diverged-worktree] [output]
 # --check validates everything (including the divergence gate) and
 # writes nothing. Output, if given, must be a path whose basename is
-# exactly MuseLauncher-1.5.5-source.zip, in an existing directory, and
+# exactly MuseLauncher-1.5.6-source.zip, in an existing directory, and
 # either the repo root or outside the repo -- never a manifest file,
 # never a repo subdirectory (the zip would become stray tree content).
-# Default output: MuseLauncher-1.5.5-source.zip in the repo root.
+# Default output: MuseLauncher-1.5.6-source.zip in the repo root.
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
@@ -56,14 +56,14 @@ for arg in "$@"; do
       OUT="$arg" ;;
   esac
 done
-[ -n "$OUT" ] || OUT="MuseLauncher-1.5.5-source.zip"
+[ -n "$OUT" ] || OUT="MuseLauncher-1.5.6-source.zip"
 case "$OUT" in
   */*) OUT_DIR="${OUT%/*}"; OUT_BASE="${OUT##*/}" ;;
   *) OUT_DIR="."; OUT_BASE="$OUT" ;;
 esac
 [ -n "$OUT_DIR" ] || OUT_DIR="/"
-[ "$OUT_BASE" = "MuseLauncher-1.5.5-source.zip" ] \
-  || { echo "error: output basename must be MuseLauncher-1.5.5-source.zip, got $OUT_BASE" >&2; exit 2; }
+[ "$OUT_BASE" = "MuseLauncher-1.5.6-source.zip" ] \
+  || { echo "error: output basename must be MuseLauncher-1.5.6-source.zip, got $OUT_BASE" >&2; exit 2; }
 [ -d "$OUT_DIR" ] || { echo "error: output directory does not exist: $OUT_DIR" >&2; exit 2; }
 OUT_ABS="$(CDPATH= cd -- "$OUT_DIR" && pwd)/$OUT_BASE"
 case "$OUT_ABS" in
@@ -82,10 +82,10 @@ command -v python3 >/dev/null 2>&1 || { echo "error: python3 required" >&2; exit
 # privacy category<->reason pairing/permission keys/document types/
 # bilingual strings/L10n/icon/manifest-vs-tree/script exec bits).
 sh Scripts/validate-swift-syntax.sh --structured "$ROOT"
-# Manifest hygiene: sorted, unique, exactly the 1.5.5 (28) 46-file set.
+# Manifest hygiene: sorted, unique, exactly the 1.5.6 (29) 46-file set.
 LIST="$(grep -v '^#' "$MANIFEST" | grep -v '^$')"
 COUNT="$(printf '%s\n' "$LIST" | wc -l | tr -d ' ')"
-[ "$COUNT" -eq 46 ] || { echo "error: manifest has $COUNT entries, expected exactly 46 for 1.5.5 (28)" >&2; exit 1; }
+[ "$COUNT" -eq 46 ] || { echo "error: manifest has $COUNT entries, expected exactly 46 for 1.5.6 (29)" >&2; exit 1; }
 printf '%s\n' "$LIST" | LC_ALL=C sort -c 2>/dev/null \
   || { echo "error: $MANIFEST list is not sorted" >&2; exit 1; }
 DUPES="$(printf '%s\n' "$LIST" | uniq -d)"

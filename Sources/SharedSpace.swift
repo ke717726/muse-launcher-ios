@@ -93,6 +93,21 @@ struct SharedFileEntry: Identifiable, Codable, Equatable, Sendable {
     var createdAt: Date
 }
 
+/// Result of a feed attempt, handed back to the UI for feedback and
+/// manual fallback. Feeding only attaches the file; it never sends.
+enum SharedFeedOutcome: Equatable {
+    /// The page accepted the attachment via the injected script.
+    case attached
+    /// Payload over the in-page feed limit; staged for manual picking.
+    case tooLarge(stagedURL: URL?)
+    /// The script could not attach; staged for manual picking/sharing.
+    case failed(stagedURL: URL?)
+    /// Binding validation refused the feed (account not bound).
+    case notBound
+    /// Nothing to feed / source file missing.
+    case unavailable
+}
+
 // MARK: - Store
 
 /// Owns shared spaces and their files.
@@ -111,294 +126,18 @@ final class SharedSpaceStore: ObservableObject {
     @Published private(set) var entriesBySpace: [UUID: [SharedFileEntry]] = [:]
     /// Spaces whose manifest could not be read (files kept on disk).
     @Published private(set) var degradedSpaceIDs: Set<UUID> = []
-    /// False until the background launch load lands. The
-    /// index and every space manifest (up to 100 x 16MB)
-    /// used to decode synchronously on the main actor in
-    /// `init`, an extreme-case watchdog risk; now `init`
-    /// returns immediately, mutations queue behind the load
-    /// on the mutation lock, and the list shows a loading
-    /// state instead of a false empty list.
-    @Published private(set) var isLoaded = false
-    /// Spaces whose manifest was recovered from
-    /// `manifest.json.bak` at launch (main missing/damaged/
-    /// incomplete). Rolling back is never silent: the detail
-    /// view banners it, and the main manifest is rewritten
-    /// from the recovered entries (damaged main archived,
-    /// backup preserved) once load lands.
-    @Published private(set) var recoveredSpaceIDs: Set<UUID> = []
-    /// The space index itself was recovered from
-    /// `workspaces.json.bak` at launch; bannered in the list
-    /// and rewritten to the main file after load.
-    @Published private(set) var indexRecoveredFromBackup = false
     @Published private(set) var isEnabled: Bool = true
     @Published var saveError: String?
     /// Import progress 0...1 while copying, nil when idle.
     @Published private(set) var importProgress: Double?
     @Published private(set) var importingName: String?
-    /// Generation guard for progress callbacks: copy progress is
-    /// reported from a detached task via a main-actor hop, so a
-    /// callback queued before the copy finished could otherwise
-    /// land after `importProgress` was cleared and leave a
-    /// stale progress bar on screen forever. Every begin/clear
-    /// bumps the generation; late callbacks for an older
-    /// generation are dropped.
-    private var importProgressGeneration = 0
-
-    private func beginImportProgress(name: String) -> Int {
-        importProgressGeneration += 1
-        importingName = name
-        importProgress = 0
-        return importProgressGeneration
-    }
-
-    private func updateImportProgress(
-        _ fraction: Double, generation: Int
-    ) {
-        guard generation == importProgressGeneration,
-              importProgress != nil else { return }
-        importProgress = fraction
-    }
-
-    private func clearImportProgress(generation: Int) {
-        guard generation == importProgressGeneration else { return }
-        importProgressGeneration += 1
-        importProgress = nil
-        importingName = nil
-    }
-
-    /// Outcome of a Bool/nil-shaped mutation, distinguishing a
-    /// user/page cancellation from a real save failure so the
-    /// UI never reports "save failed" for a cancelled rename,
-    /// delete, create or feed.
-    enum MutationOutcome: Equatable, Sendable {
-        case success
-        case cancelled
-        case failed
-    }
-
-    enum CreateSpaceOutcome: Equatable, Sendable {
-        case created(SharedSpace)
-        case cancelled
-        case failed
-    }
-
-    /// Runs synchronous heavy work detached (off the main
-    /// actor) but propagates cancellation into it: a plain
-    /// `Task.detached` never inherits the caller's cancellation,
-    /// so page dismissal could not stop a 512MB build. The
-    /// work itself must poll `Task.isCancelled` in its loops.
-    ///
-    /// Deliberately concrete overloads (P2-1): no generic
-    /// async function and no cancellation-handler wrapper
-    /// (same hazard class as the 1.5.5(22) FD74313F
-    /// swift_task_dealloc crash). The caller polls every
-    /// 10ms; on caller cancellation it cancels the detached
-    /// task once and keeps polling until the work lands its
-    /// result in the box, exactly as awaiting its value did.
-    private final class DetachedInt64Box: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: Int64?
-        private var done = false
-        func store(_ result: Int64?) {
-            lock.lock(); value = result; done = true; lock.unlock()
-        }
-        func poll() -> (done: Bool, value: Int64?) {
-            lock.lock(); defer { lock.unlock() }
-            return (done, value)
-        }
-    }
-
-    private final class DetachedFeedPayloadBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: FeedPayload?
-        private var done = false
-        func store(_ result: FeedPayload?) {
-            lock.lock(); value = result; done = true; lock.unlock()
-        }
-        func poll() -> (done: Bool, value: FeedPayload?) {
-            lock.lock(); defer { lock.unlock() }
-            return (done, value)
-        }
-    }
-
-    private final class DetachedExportBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: Result<URL, ExportError>?
-        func store(_ result: Result<URL, ExportError>) {
-            lock.lock(); value = result; lock.unlock()
-        }
-        func poll() -> Result<URL, ExportError>? {
-            lock.lock(); defer { lock.unlock() }
-            return value
-        }
-    }
-
-    private final class DetachedSalvageBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: SalvageResult?
-        func store(_ result: SalvageResult) {
-            lock.lock(); value = result; lock.unlock()
-        }
-        func poll() -> SalvageResult? {
-            lock.lock(); defer { lock.unlock() }
-            return value
-        }
-    }
-
-    private final class DetachedImportBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: Result<PendingSpaceImport, SpaceImportError>?
-        func store(
-            _ result: Result<PendingSpaceImport, SpaceImportError>
-        ) {
-            lock.lock(); value = result; lock.unlock()
-        }
-        func poll() -> Result<PendingSpaceImport, SpaceImportError>? {
-            lock.lock(); defer { lock.unlock() }
-            return value
-        }
-    }
-
-    nonisolated static func runCancellableDetached(
-        priority: TaskPriority = .userInitiated,
-        _ operation: @escaping @Sendable () -> Int64?
-    ) async -> Int64? {
-        let box = DetachedInt64Box()
-        let task = Task.detached(priority: priority) {
-            box.store(operation())
-        }
-        var cancelSent = false
-        while true {
-            let state = box.poll()
-            if state.done { return state.value }
-            if Task.isCancelled, !cancelSent {
-                cancelSent = true
-                task.cancel()
-            }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
-    }
-
-    nonisolated static func runCancellableDetached(
-        priority: TaskPriority = .userInitiated,
-        _ operation: @escaping @Sendable () -> FeedPayload?
-    ) async -> FeedPayload? {
-        let box = DetachedFeedPayloadBox()
-        let task = Task.detached(priority: priority) {
-            box.store(operation())
-        }
-        var cancelSent = false
-        while true {
-            let state = box.poll()
-            if state.done { return state.value }
-            if Task.isCancelled, !cancelSent {
-                cancelSent = true
-                task.cancel()
-            }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
-    }
-
-    nonisolated static func runCancellableDetached(
-        priority: TaskPriority = .userInitiated,
-        _ operation: @escaping @Sendable () -> Result<URL, ExportError>
-    ) async -> Result<URL, ExportError> {
-        let box = DetachedExportBox()
-        let task = Task.detached(priority: priority) {
-            box.store(operation())
-        }
-        var cancelSent = false
-        while true {
-            if let value = box.poll() { return value }
-            if Task.isCancelled, !cancelSent {
-                cancelSent = true
-                task.cancel()
-            }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
-    }
-
-    private nonisolated static func runCancellableDetached(
-        priority: TaskPriority = .userInitiated,
-        _ operation: @escaping @Sendable () -> SalvageResult
-    ) async -> SalvageResult {
-        let box = DetachedSalvageBox()
-        let task = Task.detached(priority: priority) {
-            box.store(operation())
-        }
-        var cancelSent = false
-        while true {
-            if let value = box.poll() { return value }
-            if Task.isCancelled, !cancelSent {
-                cancelSent = true
-                task.cancel()
-            }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
-    }
-
-    nonisolated static func runCancellableDetached(
-        priority: TaskPriority = .userInitiated,
-        _ operation: @escaping @Sendable ()
-            -> Result<PendingSpaceImport, SpaceImportError>
-    ) async -> Result<PendingSpaceImport, SpaceImportError> {
-        let box = DetachedImportBox()
-        let task = Task.detached(priority: priority) {
-            box.store(operation())
-        }
-        var cancelSent = false
-        while true {
-            if let value = box.poll() { return value }
-            if Task.isCancelled, !cancelSent {
-                cancelSent = true
-                task.cancel()
-            }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
-    }
-
-    /// fsyncs a directory so a newly created/renamed/removed
-    /// entry inside it survives a crash. Throws on failure
-    /// instead of swallowing it: callers that have not yet
-    /// committed (file import) can still abort cleanly.
-    nonisolated static func syncDirectoryThrowing(
-        _ directory: URL
-    ) throws {
-        let handle = try FileHandle(forReadingFrom: directory)
-        do {
-            try handle.synchronize()
-            try handle.close()
-        } catch {
-            try? handle.close()
-            throw error
-        }
-    }
-
-    /// Best-effort variant for post-commit cleanup (unlinking
-    /// an already-unreferenced file), where failing the whole
-    /// operation after the manifest landed would desync
-    /// memory from disk.
-    nonisolated static func syncDirectoryBestEffort(
-        _ directory: URL
-    ) {
-        try? syncDirectoryThrowing(directory)
-    }
 
     /// Reference-design cap for a single stored file.
     nonisolated static let maxFileSize: Int64 = 256 * 1024 * 1024
     /// In-page JS feed cap (base64 through evaluateJavaScript).
     nonisolated static let maxFeedSize: Int64 = 10 * 1024 * 1024
-    // nonisolated: read by the nonisolated background
-    // loadSnapshot; MainActor-isolated statics there are a
-    // compile error under strict concurrency.
-    nonisolated static let maxSpaces = 100
-    nonisolated static let maxEntriesPerSpace = 500
-    /// Per-space total bytes cap, matching the export/import
-    /// cap so a space can always be exported whole. Imports
-    /// that would cross it are refused as space-full;
-    /// pre-existing over-cap spaces stay readable/exportable
-    /// per file, they just cannot grow.
-    nonisolated static let maxTotalBytesPerSpace: Int64 = 512 * 1024 * 1024
+    static let maxSpaces = 100
+    static let maxEntriesPerSpace = 500
 
     private let fileManager = FileManager.default
 
@@ -410,10 +149,7 @@ final class SharedSpaceStore: ObservableObject {
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         let dir = base.appendingPathComponent("SharedSpace", isDirectory: true)
-        // No createDirectory here: this getter runs on the main
-        // actor (including at launch), and every writer creates
-        // its parent directory on its background queue instead.
-        // Reads of a not-yet-created directory simply miss.
+        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         Self.cachedRootDirectory = dir
         return dir
     }
@@ -440,547 +176,72 @@ final class SharedSpaceStore: ObservableObject {
     }
 
     init() {
-        // Background launch load (see isLoaded): hold the
-        // mutation lock from the start so every mutation /
-        // feed / export queues FIFO behind the load instead
-        // of acting on (or persisting over) the empty
-        // not-yet-loaded state. setEnabled defers through
-        // the same lock-release path as during a mutation.
-        let loadToken = UUID()
-        mutationLockOwner = loadToken
-        let root = rootDirectory
-        let pickDirectory = manualPickDirectory
-        // Utility QoS: decoding every manifest must not
-        // compete with first paint / first web view for CPU.
-        // isLoaded stays false (loading placeholder, not a
-        // false empty list) and the mutation lock queues every
-        // mutation behind this load, so nothing can persist
-        // over the not-yet-loaded state meanwhile. GCD, not
-        // Task.detached (P3-7): the cold-launch load stays
-        // off Swift Concurrency; only applying the snapshot
-        // (which awaits index/manifest repair) hops back
-        // through a main-actor Task.
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let snapshot = Self.loadSnapshot(root: root)
-            DispatchQueue.main.async { [weak self] in
-                Task { @MainActor [weak self] in
-                    await self?.applyLoadSnapshot(
-                        snapshot,
-                        loadToken: loadToken,
-                        root: root,
-                        pickDirectory: pickDirectory
-                    )
-                }
-            }
-        }
-    }
-
-    /// Applies the background load on the main actor, repairs
-    /// any `.bak` recovery back into the main files, starts
-    /// launch pruning, then releases the mutation lock so
-    /// queued operations run against the loaded state.
-    private func applyLoadSnapshot(
-        _ snapshot: LoadSnapshot,
-        loadToken: UUID,
-        root: URL,
-        pickDirectory: URL
-    ) async {
-        spaces = snapshot.spaces
-        entriesBySpace = snapshot.entriesBySpace
-        degradedSpaceIDs = snapshot.degradedSpaceIDs
-        recoveredSpaceIDs = snapshot.recoveredSpaceIDs
-        indexRecoveredFromBackup = snapshot.indexRecoveredFromBackup
-        isEnabled = snapshot.isEnabled
-        indexPersistenceBlocked = snapshot.indexPersistenceBlocked
-        indexPruneSafe = snapshot.indexPruneSafe
-        if let saveError = snapshot.saveError {
-            self.saveError = saveError
-        }
-        isLoaded = true
-        // Index repair: a backup-recovered index is rewritten
-        // to the main file now (the writer archives the
-        // damaged main aside and preserves `.bak`), instead
-        // of leaving the main file corrupt until some later
-        // mutation happens to persist.
-        if indexRecoveredFromBackup, !indexPersistenceBlocked {
-            _ = await persistIndex()
-        }
-        // Manifest repair, same idea per recovered space.
-        for spaceID in recoveredSpaceIDs
-        where !degradedSpaceIDs.contains(spaceID) {
-            _ = await persistManifest(spaceID: spaceID)
-        }
-        // Staged feed/export copies live in Documents (visible
-        // in Files) for manual picking; they are not an
-        // archive. Prune stale ones at launch so sensitive
-        // file copies do not accumulate indefinitely, detached
-        // so deleting staged copies never blocks the UI.
-        let knownSpaceIDs = Set(spaces.map(\.id))
-        let indexWasLoaded = indexPruneSafe
-        Task.detached(priority: .utility) {
-            Self.pruneStagedCopies(in: pickDirectory)
-            Self.pruneImportStaging()
-            Self.prunePersistArtifacts(in: root)
-            if indexWasLoaded {
-                Self.pruneOrphanSpaceDirectories(
-                    in: root, knownSpaceIDs: knownSpaceIDs
-                )
-            }
-        }
-        releaseMutationLock(loadToken)
-    }
-
-    /// Whether an index (main or backup) was actually decoded at
-    /// launch. Orphan-directory pruning is only safe then: with a
-    /// corrupt/missing index the in-memory space list is empty
-    /// while the directories on disk are the only copy left.
-    /// Orphan pruning is only safe when the *main* index decoded
-    /// completely (right version, within cap, no duplicate ids):
-    /// a backup-derived, truncated or duplicate-filtered list
-    /// may omit recoverable spaces whose directories must not
-    /// be deleted.
-    private var indexPruneSafe = false
-
-    /// Deletes `<root>/<UUID>` directories no loaded space claims:
-    /// leftovers of a create/import that died between making the
-    /// directory and persisting the index, or of a delete whose
-    /// background removal was interrupted by termination. Only
-    /// UUID-named directories are touched.
-    private nonisolated static func pruneOrphanSpaceDirectories(
-        in root: URL,
-        knownSpaceIDs: Set<UUID>
-    ) {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: root.path) else {
-            return
-        }
-        // Age gate: this runs detached after launch, and a space
-        // created in the meantime has a UUID the captured known
-        // set cannot contain. Only directories untouched for an
-        // hour are orphans; a fresh one is somebody's new space.
-        // The gate is re-checked against the whole subtree
-        // (space dir, files/, manifest) and against a fresh
-        // read of the on-disk index immediately before removal:
-        // checking only the space directory's mtime once, then
-        // deleting later, raced a space created/imported into
-        // after launch (imports touch files/, not the space
-        // directory itself) and could delete a live space.
-        let cutoff = Date().addingTimeInterval(-3600)
-        for name in names {
-            guard let id = UUID(uuidString: name),
-                  !knownSpaceIDs.contains(id) else {
-                continue
-            }
-            let url = root.appendingPathComponent(name)
-            guard Self.directoryIsStale(url, cutoff: cutoff) else {
-                continue
-            }
-            let identity = Self.fileIdentity(of: url)
-            // Fresh index read: a space created after launch is
-            // in the persisted index even though the captured
-            // known set cannot contain it. If either index copy
-            // mentions this id, it is not an orphan.
-            if Self.indexOnDiskMentions(spaceID: id, in: root) {
-                continue
-            }
-            // Re-validate right before deleting: same directory
-            // (identity), still stale everywhere in its subtree.
-            guard Self.fileIdentity(of: url) == identity,
-                  identity != nil,
-                  Self.directoryIsStale(url, cutoff: cutoff) else {
-                continue
-            }
-            try? fm.removeItem(at: url)
-            Self.syncDirectoryBestEffort(root)
-        }
-    }
-
-    /// Stable identity of a file/directory (device + inode), so
-    /// a prune can prove the item it is about to delete is the
-    /// same one it stat-checked, not a fresh replacement at
-    /// the same path.
-    private nonisolated static func fileIdentity(
-        of url: URL
-    ) -> String? {
-        let attributes = try? FileManager.default
-            .attributesOfItem(atPath: url.path)
-        guard let device = (attributes?[.systemNumber] as? NSNumber)?.uint64Value,
-              let inode = (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
-        else { return nil }
-        return "\(device):\(inode)"
-    }
-
-    /// Whether a space/staging directory shows no activity
-    /// since `cutoff`: its own mtime, `files/` mtime and the
-    /// manifest mtimes must all be old (or absent). A missing
-    /// or unreadable timestamp counts as recent (keep it).
-    private nonisolated static func directoryIsStale(
-        _ url: URL, cutoff: Date
-    ) -> Bool {
-        let fm = FileManager.default
-        let candidates = [
-            url,
-            url.appendingPathComponent("files", isDirectory: true),
-            url.appendingPathComponent("manifest.json"),
-            url.appendingPathComponent("manifest.json.bak")
-        ]
-        for candidate in candidates {
-            guard fm.fileExists(atPath: candidate.path) else {
-                continue
-            }
-            let modified = (try? fm.attributesOfItem(
-                atPath: candidate.path
-            ))?[.modificationDate] as? Date
-            guard let modified, modified < cutoff else {
-                return false
-            }
-        }
-        return true
-    }
-
-    /// Whether the persisted index (main or backup) currently
-    /// on disk lists `spaceID`. Bounded read; an unreadable
-    /// index answers true (keep the directory) rather than
-    /// risking deletion of the only copy.
-    private nonisolated static func indexOnDiskMentions(
-        spaceID: UUID, in root: URL
-    ) -> Bool {
-        let fm = FileManager.default
-        let indexURL = root.appendingPathComponent("workspaces.json")
-        for url in [indexURL, indexURL.appendingPathExtension("bak")] {
-            guard fm.fileExists(atPath: url.path) else { continue }
-            let size = (try? fm.attributesOfItem(atPath: url.path))?[.size]
-                as? NSNumber
-            guard let size, size.intValue <= 16 * 1024 * 1024,
-                  let data = try? Data(contentsOf: url),
-                  data.count <= 16 * 1024 * 1024 else {
-                return true
-            }
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            guard let index = try? decoder.decode(
-                SharedSpaceIndexFile.self, from: data
-            ) else {
-                // Undecodable index may still name this space;
-                // a raw scan is the conservative answer.
-                if String(decoding: data, as: UTF8.self)
-                    .contains(spaceID.uuidString) {
-                    return true
-                }
-                continue
-            }
-            if index.spaces.contains(where: { $0.id == spaceID }) {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// Removes stale persist artifacts that otherwise never
-    /// clear: `*.tmp-*` temp files left by a crash mid-write
-    /// (older than a day; the serial writer cannot still be
-    /// using one that old) and `*.corrupt-*` archives older
-    /// than 30 days, keeping the newest archive per file for
-    /// manual recovery. Runs at launch over the root (index
-    /// artifacts) and each space directory (manifest ones).
-    private nonisolated static func prunePersistArtifacts(
-        in root: URL
-    ) {
-        let fm = FileManager.default
-        var directories = [root]
-        if let names = try? fm.contentsOfDirectory(atPath: root.path) {
-            for name in names where UUID(uuidString: name) != nil {
-                directories.append(
-                    root.appendingPathComponent(name, isDirectory: true)
-                )
-            }
-        }
-        let tmpCutoff = Date().addingTimeInterval(-24 * 60 * 60)
-        let corruptCutoff = Date().addingTimeInterval(-30 * 24 * 60 * 60)
-        for directory in directories {
-            guard let names = try? fm.contentsOfDirectory(
-                atPath: directory.path
-            ) else { continue }
-            var corruptByBase: [String: [(url: URL, modified: Date)]] = [:]
-            for name in names {
-                let url = directory.appendingPathComponent(name)
-                let attributes = try? fm.attributesOfItem(
-                    atPath: url.path
-                )
-                guard (attributes?[.type] as? FileAttributeType)
-                        == .typeRegular,
-                      let modified = attributes?[.modificationDate]
-                        as? Date else { continue }
-                if name.contains(".tmp-") {
-                    if modified < tmpCutoff {
-                        try? fm.removeItem(at: url)
-                    }
-                } else if let range = name.range(of: ".corrupt-") {
-                    let base = String(name[..<range.lowerBound])
-                    corruptByBase[base, default: []]
-                        .append((url, modified))
-                }
-            }
-            for archives in corruptByBase.values {
-                let sorted = archives.sorted { $0.modified > $1.modified }
-                for archive in sorted.dropFirst()
-                where archive.modified < corruptCutoff {
-                    try? fm.removeItem(at: archive.url)
-                }
-            }
-        }
-    }
-
-    // MARK: Disk-space precheck
-
-    /// Whether the volume holding `directory` has room for
-    /// `bytes` more (plus headroom, so an import never fills the
-    /// disk to zero). Unknown capacity (resource values
-    /// unavailable) allows the operation: the copy itself still
-    /// fails cleanly on ENOSPC, just later. Every path that can
-    /// materialize hundreds of MB -- archive copy + extraction +
-    /// commit copy peaks over 1.5GB at the caps -- checks this
-    /// *before* writing, so the failure is an explicit
-    /// insufficient-disk error instead of a half-written staging
-    /// tree and a generic save failure.
-    nonisolated static func hasAvailableSpace(
-        forBytes bytes: Int64,
-        at directory: URL
-    ) -> Bool {
-        guard bytes > 0 else { return true }
-        let values = try? directory.resourceValues(forKeys: [
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeAvailableCapacityKey
-        ])
-        let available = values?.volumeAvailableCapacityForImportantUsage
-            ?? values?.volumeAvailableCapacity.map(Int64.init)
-        guard let available else { return true }
-        return available >= bytes + 16 * 1024 * 1024
+        load()
+        // Staged feed/export copies live in Documents (visible in
+        // Files) for manual picking; they are not an archive.
+        // Prune stale ones at launch so sensitive file copies do
+        // not accumulate indefinitely.
+        Self.pruneStagedCopies(in: manualPickDirectory)
+        // Import staging left by a killed/crashed import session.
+        Self.pruneImportStaging()
     }
 
     // MARK: Loading
 
-    // SharedSpaceIndexFile/SharedSpaceManifestFile are fileprivate top-level types
-    // (below the store) so the background persist writer can
-    // encode and validate them off the main actor.
+    private struct IndexFile: Codable {
+        var version: Int
+        var enabled: Bool
+        var spaces: [SharedSpace]
+    }
 
-    private nonisolated static func jsonDecoder() -> JSONDecoder {
+    private struct ManifestFile: Codable {
+        var version: Int
+        var spaceID: UUID
+        var entries: [SharedFileEntry]
+    }
+
+    private static func jsonEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        // Compact: manifests are rewritten on the main actor per
+        // entry mutation; pretty-printing only inflates the
+        // serialize/fsync/re-parse cycle. Parsers read either form.
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }
+
+    private static func jsonDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
     }
 
-    /// Set when an index file (main or `.bak`) exists on disk but
-    /// neither copy decodes. The space list is then *unknown*,
-    /// not empty: persisting the empty in-memory list would
-    /// overwrite the only record of every space (and orphan
-    /// pruning would later delete their directories), so index
-    /// persists are refused and the damaged files are preserved
-    /// untouched for manual recovery, mirroring WorkflowStore.
-    private var indexPersistenceBlocked = false
-
-    /// Everything the background launch load decoded, applied
-    /// to the store in one main-actor step.
-    private struct LoadSnapshot: Sendable {
-        var spaces: [SharedSpace] = []
-        var entriesBySpace: [UUID: [SharedFileEntry]] = [:]
-        var degradedSpaceIDs: Set<UUID> = []
-        var recoveredSpaceIDs: Set<UUID> = []
-        var isEnabled = true
-        var indexPersistenceBlocked = false
-        var indexPruneSafe = false
-        var indexRecoveredFromBackup = false
-        var saveError: String?
-    }
-
-    /// Reads the index and every manifest off the main actor.
-    /// A main file that is missing, undecodable, or merely
-    /// *incomplete* (truncated/duplicate/over-cap, entries
-    /// whose files are missing or size-mismatched) falls back
-    /// to a complete `.bak` when one exists, marked recovered
-    /// so the rollback is bannered and repaired -- never
-    /// silent. Only when neither copy is complete does the
-    /// space degrade / the index block, preserving both
-    /// damaged files untouched.
-    private nonisolated static func loadSnapshot(
-        root: URL
-    ) -> LoadSnapshot {
-        let fm = FileManager.default
-        var snapshot = LoadSnapshot()
-        let indexURL = root.appendingPathComponent("workspaces.json")
-        let backupIndexURL = indexURL.appendingPathExtension("bak")
-        func indexIsComplete(_ index: SharedSpaceIndexFile) -> Bool {
-            index.version == 1
-                && index.spaces.count <= maxSpaces
-                && Set(index.spaces.map(\.id)).count
-                    == index.spaces.count
-                && index.spaces.allSatisfy {
-                    $0.boundAccounts.count <= 50
-                        && Set($0.boundAccounts.map(\.id)).count
-                            == $0.boundAccounts.count
-                        && !$0.name.isEmpty && $0.name.count <= 32
-                }
-        }
-        let mainIndex = readJSON(
-            SharedSpaceIndexFile.self, from: indexURL
-        )
-        let backupIndex = readJSON(
-            SharedSpaceIndexFile.self, from: backupIndexURL
-        )
-        let index: SharedSpaceIndexFile?
-        if let mainIndex, indexIsComplete(mainIndex) {
-            index = mainIndex
-            snapshot.indexPruneSafe = true
-        } else if let backupIndex, indexIsComplete(backupIndex) {
-            index = backupIndex
-            snapshot.indexRecoveredFromBackup = true
-        } else if let mainIndex {
-            index = mainIndex
-            snapshot.indexPersistenceBlocked = true
-            snapshot.saveError = "save_failed"
-        } else if let backupIndex {
-            index = backupIndex
-            snapshot.indexRecoveredFromBackup = true
-            snapshot.indexPersistenceBlocked = true
-            snapshot.saveError = "save_failed"
-        } else {
-            index = nil
-            if fm.fileExists(atPath: indexURL.path)
-                || fm.fileExists(atPath: backupIndexURL.path) {
-                snapshot.indexPersistenceBlocked = true
-                snapshot.saveError = "save_failed"
-            }
-        }
-        guard let index else { return snapshot }
-        snapshot.isEnabled = index.enabled
-        var seenSpaceIDs = Set<UUID>()
-        snapshot.spaces = Array(index.spaces.prefix(maxSpaces))
-            .filter { seenSpaceIDs.insert($0.id).inserted }
-            .map { space in
-                var space = space
-                var seenBound = Set<UUID>()
-                space.boundAccounts = Array(
-                    space.boundAccounts
-                        .filter { seenBound.insert($0.id).inserted }
-                        .prefix(50)
+    private func load() {
+        let index = readJSON(IndexFile.self, from: indexFileURL)
+            ?? readJSON(IndexFile.self, from: indexFileURL.appendingPathExtension("bak"))
+        guard let index else { return }
+        isEnabled = index.enabled
+        spaces = Array(index.spaces.prefix(Self.maxSpaces))
+        for space in spaces {
+            if let manifest = readJSON(ManifestFile.self, from: manifestFileURL(space.id))
+                ?? readJSON(ManifestFile.self,
+                            from: manifestFileURL(space.id).appendingPathExtension("bak")) {
+                entriesBySpace[space.id] = Array(
+                    manifest.entries.prefix(Self.maxEntriesPerSpace)
                 )
-                return space
-            }
-        for space in snapshot.spaces {
-            let spaceDir = root.appendingPathComponent(
-                space.id.uuidString, isDirectory: true
-            )
-            let manifestURL = spaceDir
-                .appendingPathComponent("manifest.json")
-            let filesDir = spaceDir
-                .appendingPathComponent("files", isDirectory: true)
-            func readManifest(
-                _ url: URL
-            ) -> SharedSpaceManifestFile? {
-                guard let manifest = readJSON(
-                    SharedSpaceManifestFile.self, from: url
-                ), manifest.version == 1,
-                   manifest.spaceID == space.id else {
-                    return nil
-                }
-                return manifest
-            }
-            // Valid entries plus whether the manifest is
-            // complete: every entry valid, within cap, and
-            // its file present at exactly the recorded size.
-            // Entries used to be trusted without ever checking
-            // the bytes exist, so a missing/truncated file
-            // listed as healthy until feed/export failed.
-            func evaluate(
-                _ manifest: SharedSpaceManifestFile
-            ) -> (entries: [SharedFileEntry], complete: Bool) {
-                var seenEntryIDs = Set<UUID>()
-                var seenStoredNames = Set<String>()
-                var complete = manifest.entries.count
-                    <= maxEntriesPerSpace
-                var valid: [SharedFileEntry] = []
-                for entry in manifest.entries {
-                    guard entry.size >= 0,
-                          entry.size <= maxFileSize,
-                          !entry.fileName.isEmpty,
-                          entry.fileName.count <= 255,
-                          entry.storedFileName
-                            == (entry.storedFileName as NSString)
-                                .lastPathComponent,
-                          !entry.storedFileName.contains("/"),
-                          !entry.storedFileName.contains("\\"),
-                          entry.summary.count <= 500,
-                          entry.mimeType.count <= 128,
-                          (entry.sourceAccountName?.count ?? 0) <= 64,
-                          seenEntryIDs.insert(entry.id).inserted,
-                          seenStoredNames.insert(
-                              entry.storedFileName.lowercased()
-                          ).inserted else {
-                        complete = false
-                        continue
-                    }
-                    let fileURL = filesDir.appendingPathComponent(
-                        entry.storedFileName
-                    )
-                    let attributes = try? fm.attributesOfItem(
-                        atPath: fileURL.path
-                    )
-                    let actualSize = (attributes?[.size] as? NSNumber)?
-                        .int64Value
-                    if (attributes?[.type] as? FileAttributeType)
-                            != .typeRegular
-                        || actualSize != entry.size {
-                        complete = false
-                    }
-                    valid.append(entry)
-                }
-                return (
-                    Array(valid.prefix(maxEntriesPerSpace)),
-                    complete && valid.count == manifest.entries.count
-                )
-            }
-            let mainManifest = readManifest(manifestURL)
-            let backupManifest = readManifest(
-                manifestURL.appendingPathExtension("bak")
-            )
-            let mainEval = mainManifest.map(evaluate)
-            let backupEval = backupManifest.map(evaluate)
-            if let mainEval, mainEval.complete {
-                snapshot.entriesBySpace[space.id] = mainEval.entries
-            } else if let backupEval, backupEval.complete {
-                snapshot.entriesBySpace[space.id] = backupEval.entries
-                snapshot.recoveredSpaceIDs.insert(space.id)
-            } else if let mainEval {
-                snapshot.entriesBySpace[space.id] = mainEval.entries
-                snapshot.degradedSpaceIDs.insert(space.id)
-            } else if let backupEval {
-                snapshot.entriesBySpace[space.id] = backupEval.entries
-                snapshot.degradedSpaceIDs.insert(space.id)
-                snapshot.recoveredSpaceIDs.insert(space.id)
+            } else if fileManager.fileExists(atPath: manifestFileURL(space.id).path) {
+                // Manifest present but unreadable: keep the space and
+                // its files, flag it, never wipe anything at launch.
+                entriesBySpace[space.id] = []
+                degradedSpaceIDs.insert(space.id)
             } else {
-                snapshot.entriesBySpace[space.id] = []
-                if fm.fileExists(atPath: manifestURL.path)
-                    || fm.fileExists(
-                        atPath: manifestURL
-                            .appendingPathExtension("bak").path
-                    ) {
-                    snapshot.degradedSpaceIDs.insert(space.id)
-                }
+                entriesBySpace[space.id] = []
             }
         }
-        if snapshot.indexRecoveredFromBackup
-            || !snapshot.recoveredSpaceIDs.isEmpty,
-           snapshot.saveError == nil {
-            snapshot.saveError = "共享空间数据已从备份恢复，请核对文件列表。 / Shared-space data was recovered from backup; please check the file list."
-        }
-        return snapshot
     }
 
-    private nonisolated static func readJSON<T: Decodable>(
-        _ type: T.Type, from url: URL
-    ) -> T? {
-        let fm = FileManager.default
-        let attributes = try? fm.attributesOfItem(atPath: url.path)
+    private func readJSON<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
+        let attributes = try? fileManager.attributesOfItem(atPath: url.path)
         if let size = attributes?[.size] as? NSNumber,
            size.intValue > 16 * 1024 * 1024 {
             return nil
@@ -989,399 +250,217 @@ final class SharedSpaceStore: ObservableObject {
               data.count <= 16 * 1024 * 1024 else {
             return nil
         }
-        return try? jsonDecoder().decode(type, from: data)
+        return try? Self.jsonDecoder().decode(type, from: data)
     }
 
-    // MARK: Background persistence
-    //
-    // Encoding, current-file validation, .bak rotation and both
-    // fsyncs used to run synchronously on the main actor at
-    // every mutation (rename/delete/import batch): a manifest
-    // persist could read+decode up to 16MB, copy a corrupt file
-    // aside, and fsync twice while blocking the UI. Now every
-    // persist captures a Sendable snapshot on the main actor and
-    // submits it synchronously -- before any suspension point --
-    // to a serial background writer, then awaits its outcome:
-    //
-    // - Submission order is exactly main-actor mutation order,
-    //   and the writer is FIFO with no coalescing, so a later
-    //   index write (e.g. a space deletion) can never land
-    //   before an earlier manifest write it must follow, and a
-    //   checked caller only reports success once its snapshot
-    //   is durably on disk.
-    // - A caller whose space was deleted while its persist was
-    //   queued must re-validate after the await (see
-    //   `persistImportedEntries`): the bytes landing does not
-    //   make the import a success once the space is gone.
-    // - `persistManifest` refuses to write for a space that no
-    //   longer exists (or whose entries are missing) instead of
-    //   recreating its directory with an empty manifest -- that
-    //   resurrection is what made delete-during-import report
-    //   a false success.
+    /// Atomic write with .bak rotation: the previously committed
+    /// file becomes the backup before the new one lands -- but only
+    /// when that file still decodes. Rotating a damaged/degraded
+    /// main (corrupt manifest, truncated index) into .bak would
+    /// destroy the last good backup in the very act of recovering;
+    /// instead the damaged file is archived aside untouched, .bak
+    /// is preserved, and the new file lands. If the damaged file
+    /// cannot be archived, the write is refused rather than
+    /// destroying the only copy.
+    /// Last bytes this store committed per file, keyed by
+    /// size+mtime. writeJSON used to re-read and fully decode the
+    /// current file (twice) on the main actor just to decide the
+    /// .bak rotation; a stat match proves the disk file is still
+    /// the valid one we wrote. Any mismatch falls back to the
+    /// read+decode check below.
+    private var committedCache: [URL: (size: Int, modified: Date, data: Data)] = [:]
+    /// Bytes last rotated into each file's `.bak` this launch.
+    private var lastBackupData: [URL: Data] = [:]
 
-    private let persistWriter = SharedSpacePersistWriter()
-    /// Bumped on every index-persist submission so a failed
-    /// fire-and-forget write (`setEnabled`) only rolls back when
-    /// no newer index snapshot has superseded it.
-    private var indexPersistGeneration = 0
-
-    // MARK: Mutation transaction lock
-    //
-    // Import batches append entries in memory before the batch
-    // manifest persist lands. Without isolation a concurrent
-    // export/feed could ship uncommitted entries, a second
-    // batch's manifest could persist the first batch's entries
-    // (which then resurrect after the first batch rolls back),
-    // and a rename/delete rollback could clobber a manifest a
-    // concurrent import already landed. Every mutating
-    // operation -- and feed/export snapshot+build -- therefore
-    // runs under one FIFO async lock. Nested paths call the *Impl functions directly instead
-    // of re-entering (no @TaskLocal: see CredentialService
-    // 1.5.5(22) swift_task_dealloc crash).
-    private var mutationLockOwner: UUID?
-    /// FIFO ticket queue (tokens only, no continuations):
-    /// waiters poll for their turn, see acquireMutationLock.
-    private var mutationLockQueue: [UUID] = []
-    private var pendingEnabledChange: Bool?
-    private var indexRepairPending = false
-
-    // Deliberately concrete (no generic/rethrows/@TaskLocal,
-    // no optimize-none band-aid): 1.5.5(22) crash log
-    // FD74313F shows swift_task_dealloc ->
-    // swift_Concurrency_fatalError in a generic lock
-    // specialization on iOS 17.1.2 when built with Xcode 26.4
-    // (task-allocator LIFO violation); a generic mutation
-    // lock is the same hazard class. Callers acquire a UUID
-    // token, run their Impl, and release explicitly exactly
-    // once.
-    //
-    // P2-2: waiting is a 10ms poll on a FIFO ticket queue
-    // (the CredentialService polling shape), with no waiter
-    // continuations, no cancellation handler and no
-    // onCancel Task. Ticket order preserves the old FIFO
-    // wake-up order; a waiter cancelled while queued removes
-    // its own ticket and never takes the lock.
-    private func acquireMutationLock() async -> UUID? {
-        // Idle fast path must honour cancellation too: a task
-        // cancelled before it even queued must not take the
-        // lock and run a heavy operation (up to 512MB).
-        if Task.isCancelled { return nil }
-        let token = UUID()
-        if mutationLockOwner == nil, mutationLockQueue.isEmpty {
-            mutationLockOwner = token
-            return token
+    private func stat(of url: URL) -> (size: Int, modified: Date)? {
+        let attributes = try? fileManager.attributesOfItem(atPath: url.path)
+        guard let size = (attributes?[.size] as? NSNumber)?.intValue,
+              let modified = attributes?[.modificationDate] as? Date else {
+            return nil
         }
-        mutationLockQueue.append(token)
-        while true {
-            if Task.isCancelled {
-                mutationLockQueue.removeAll { $0 == token }
-                // Last waiter gone with the lock free: nobody
-                // will release it, so flush any deferred index
-                // change here instead of stranding it.
-                if mutationLockOwner == nil,
-                   mutationLockQueue.isEmpty {
-                    flushDeferredIndexChanges()
+        return (size: size, modified: modified)
+    }
+
+    private func writeJSON<T: Codable>(_ value: T, to url: URL) -> Bool {
+        guard let data = try? Self.jsonEncoder().encode(value) else { return false }
+        // Write dedupe: identical bytes already committed (stat
+        // proves the disk file is still that write) skip the
+        // .bak rotation and both fsyncs. Rename-to-same-name and
+        // other no-op mutations used to pay full price.
+        if let stat = stat(of: url),
+           let cached = committedCache[url],
+           cached.size == stat.size, cached.modified == stat.modified,
+           cached.data == data {
+            return true
+        }
+        do {
+            try fileManager.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            if fileManager.fileExists(atPath: url.path) {
+                let cachedCommitted: Data? = {
+                    guard let stat = stat(of: url),
+                          let cached = committedCache[url],
+                          cached.size == stat.size,
+                          cached.modified == stat.modified else {
+                        return nil
+                    }
+                    return cached.data
+                }()
+                if let committed = cachedCommitted
+                    ?? (readJSON(T.self, from: url) != nil
+                        ? try? Data(contentsOf: url) : nil) {
+                    // Skip re-writing a .bak that already holds
+                    // exactly these bytes.
+                    if lastBackupData[url] != committed
+                        || !fileManager.fileExists(
+                            atPath: url.appendingPathExtension("bak").path
+                        ) {
+                        // `committed` is exactly the bytes currently
+                        // at `url` (stat-verified cache hit, or just
+                        // read back from disk), and that file was
+                        // fsynced when it landed. Hard-linking it
+                        // into `.bak` therefore preserves the same
+                        // durable inode with no byte copy and no
+                        // second data fsync; the main write below
+                        // replaces `url` with a fresh inode, leaving
+                        // `.bak` on the old one. Nothing ever edits
+                        // these files in place, so the shared inode
+                        // cannot change under the backup. Fall back
+                        // to a full atomic copy if linking fails.
+                        do {
+                            try atomicLinkBackup(
+                                from: url,
+                                to: url.appendingPathExtension("bak")
+                            )
+                        } catch {
+                            try atomicWrite(
+                                committed,
+                                to: url.appendingPathExtension("bak")
+                            )
+                        }
+                        lastBackupData[url] = committed
+                    }
+                } else {
+                    let stamp = Int(Date().timeIntervalSince1970)
+                    let archive = url.appendingPathExtension(
+                        "corrupt-\(stamp)-\(UUID().uuidString.prefix(8))"
+                    )
+                    try fileManager.copyItem(at: url, to: archive)
                 }
-                return nil
             }
-            if mutationLockOwner == nil,
-               mutationLockQueue.first == token {
-                mutationLockQueue.removeFirst()
-                mutationLockOwner = token
-                // Cancelled in the same instant the lock freed
-                // up: hand it straight on (release runs any
-                // deferred index change first) without running
-                // the operation.
-                if Task.isCancelled {
-                    releaseMutationLock(token)
-                    return nil
+            try atomicWrite(data, to: url)
+            if let stat = stat(of: url), stat.size == data.count {
+                committedCache[url] = (size: stat.size, modified: stat.modified, data: data)
+            } else {
+                committedCache[url] = nil
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Write-temp-fsync-rename, with the temp file written through
+    /// a single handle (the old path wrote the bytes, reopened the
+    /// file, then fsynced). The file data is fsynced before the
+    /// rename lands, exactly as before; the containing directory
+    /// is fsynced after the rename so the new directory entry
+    /// itself is durable across a crash, which the old code did
+    /// not guarantee. Directory fsync is best-effort: the rename
+    /// has already landed, so failing the write here would report
+    /// failure for a file that is in fact committed and desync
+    /// callers' rollback logic from disk.
+    private func atomicWrite(_ data: Data, to url: URL) throws {
+        let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
+        do {
+            guard fileManager.createFile(atPath: tmp.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            let handle = try FileHandle(forWritingTo: tmp)
+            do {
+                if !data.isEmpty {
+                    try handle.write(contentsOf: data)
                 }
-                return token
+                try handle.synchronize()
+                try handle.close()
+            } catch {
+                try? handle.close()
+                throw error
             }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
-    }
-
-    private func releaseMutationLock(_ token: UUID) {
-        guard mutationLockOwner == token else { return }
-        // Deferred index changes submit before the next waiter
-        // mutates, so FIFO writer order matches state order.
-        // They run synchronously here on the main actor, and
-        // the head waiter can only observe the freed lock on
-        // its next poll after this function returns, so the
-        // ordering guarantee is unchanged.
-        flushDeferredIndexChanges()
-        mutationLockOwner = nil
-    }
-
-    private func flushDeferredIndexChanges() {
-        if let pendingEnabledChange {
-            self.pendingEnabledChange = nil
-            applyEnabledChange(pendingEnabledChange)
-        }
-        if indexRepairPending {
-            indexRepairPending = false
-            submitIndexRepair()
-        }
-    }
-
-    /// Fire-and-forget index persist of the current state, used
-    /// to repair a superseded failed index write after the
-    /// mutation that superseded it has rolled back.
-    private func submitIndexRepair() {
-        guard !indexPersistenceBlocked else { return }
-        indexPersistGeneration += 1
-        persistWriter.submit(
-            payload: .index(SharedSpaceIndexFile(
-                version: 1, enabled: isEnabled, spaces: spaces
-            )),
-            to: indexFileURL
-        ) { [weak self] landed in
-            guard !landed else { return }
-            Task { @MainActor [weak self] in
-                self?.saveError = "save_failed"
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try fileManager.moveItem(at: tmp, to: url)
             }
+        } catch {
+            try? fileManager.removeItem(at: tmp)
+            throw error
         }
+        syncDirectory(url.deletingLastPathComponent())
     }
 
-    /// P2-3 completion plumbing for the two checked persists
-    /// below: no checked continuation anywhere on this
-    /// path. The writer already had a completion API
-    /// (`SharedSpacePersistWriter.submit`); the store now
-    /// exposes completion cores too, and the async wrappers
-    /// the existing callers use poll a result box every 10ms
-    /// instead of suspending on a continuation. Submission
-    /// still happens synchronously, in main-actor order,
-    /// before the wrapper first suspends.
-    private final class PersistCancelFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-        func markCancelled() {
-            lock.lock(); cancelled = true; lock.unlock()
+    /// Atomically points `url` at the same inode as `source` via a
+    /// hard link staged under a temp name, then renames it over
+    /// `url` and fsyncs the directory. The source bytes were
+    /// fsynced when `source` itself landed, so no data copy or
+    /// data fsync is needed for the backup to be durable.
+    private func atomicLinkBackup(from source: URL, to url: URL) throws {
+        let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
+        do {
+            try fileManager.linkItem(at: source, to: tmp)
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try fileManager.moveItem(at: tmp, to: url)
+            }
+        } catch {
+            try? fileManager.removeItem(at: tmp)
+            throw error
         }
-        var isCancelled: Bool {
-            lock.lock(); defer { lock.unlock() }
-            return cancelled
-        }
+        syncDirectory(url.deletingLastPathComponent())
     }
 
-    private final class PersistResultBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: Bool?
-        func store(_ result: Bool) {
-            lock.lock(); value = result; lock.unlock()
-        }
-        func poll() -> Bool? {
-            lock.lock(); defer { lock.unlock() }
-            return value
-        }
-    }
-
-    /// Persists the index snapshot. Cancellation is honoured
-    /// only before submission: once the job is queued on the
-    /// serial writer it cannot be recalled, so a cancellation
-    /// arriving while queued does not turn a landed write into
-    /// a reported failure (callers roll back on false, which
-    /// would desync memory from the landed disk state). It
-    /// only suppresses the `saveError` banner, via the flag
-    /// the async wrapper marks when its task is cancelled.
-    /// `force` is for rollback paths (deleting a half-built
-    /// import space) that must land even though the caller's
-    /// task was cancelled. Completion runs on the main actor.
-    private func persistIndex(
-        force: Bool = false,
-        cancelFlag: PersistCancelFlag,
-        completion: @escaping @MainActor (Bool) -> Void
-    ) {
-        if !force, cancelFlag.isCancelled {
-            completion(false)
+    /// Best-effort fsync of a directory so a rename inside it
+    /// survives a crash. See `atomicWrite` for why failures are
+    /// not propagated.
+    private func syncDirectory(_ directory: URL) {
+        guard let handle = try? FileHandle(forReadingFrom: directory) else {
             return
         }
-        guard !indexPersistenceBlocked else {
-            if !cancelFlag.isCancelled { saveError = "save_failed" }
-            completion(false)
-            return
-        }
-        let payload = SharedSpacePersistPayload.index(
-            SharedSpaceIndexFile(version: 1, enabled: isEnabled, spaces: spaces)
-        )
-        let url = indexFileURL
-        indexPersistGeneration += 1
-        let generation = indexPersistGeneration
-        persistWriter.submit(payload: payload, to: url) { [weak self] landed in
-            Task { @MainActor [weak self] in
-                guard let self else {
-                    completion(landed)
-                    return
-                }
-                if !landed {
-                    if !cancelFlag.isCancelled {
-                        self.saveError = "save_failed"
-                    }
-                    if generation != self.indexPersistGeneration {
-                        // A newer index snapshot superseded this
-                        // failed write; if that one also fails
-                        // and rolls back, the current state
-                        // still needs a repair write once the
-                        // mutation lock releases.
-                        self.indexRepairPending = true
-                    }
-                }
-                completion(landed)
-            }
-        }
+        try? handle.synchronize()
+        try? handle.close()
     }
 
     @discardableResult
-    private func persistIndex(force: Bool = false) async -> Bool {
-        let cancelFlag = PersistCancelFlag()
-        if Task.isCancelled { cancelFlag.markCancelled() }
-        let box = PersistResultBox()
-        // Synchronous submission (see above): enqueued in
-        // main-actor order before this function first suspends.
-        persistIndex(force: force, cancelFlag: cancelFlag) { landed in
-            box.store(landed)
-        }
-        while true {
-            if let ok = box.poll() { return ok }
-            if Task.isCancelled { cancelFlag.markCancelled() }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
+    private func persistIndex() -> Bool {
+        let ok = writeJSON(
+            IndexFile(version: 1, enabled: isEnabled, spaces: spaces),
+            to: indexFileURL
+        )
+        if !ok { saveError = "save_failed" }
+        return ok
     }
 
-    /// `allowDegradedRepair` is only for the explicit repair
-    /// flow, which has already salvaged a replacement entry
-    /// list; ordinary mutations stay refused while degraded.
-    /// `force` mirrors `persistIndex(force:)` for rollbacks.
-    /// Completion runs on the main actor.
-    private func persistManifest(
-        spaceID: UUID,
-        allowDegradedRepair: Bool = false,
-        force: Bool = false,
-        cancelFlag: PersistCancelFlag,
-        completion: @escaping @MainActor (Bool) -> Void
-    ) {
-        if !force, cancelFlag.isCancelled {
-            completion(false)
-            return
-        }
-        // Never resurrect a deleted space: a missing space (or
-        // missing entry list) is a failed persist, not an empty
-        // manifest written into a recreated directory.
-        // A degraded space's in-memory list is a filtered subset
-        // (or empty) of the on-disk manifest: writing it back
-        // would permanently drop the omitted entries' index,
-        // and the rotation would then overwrite the last backup
-        // that still named them. Ordinary mutations are refused
-        // until the manifest is recovered; the damaged files
-        // stay untouched on disk. (Deleting the whole space is
-        // the explicit exception: it writes only the index.)
-        guard allowDegradedRepair
-                || !degradedSpaceIDs.contains(spaceID) else {
-            saveError = "space_degraded_note"
-            completion(false)
-            return
-        }
-        guard space(id: spaceID) != nil,
-              let entries = entriesBySpace[spaceID] else {
-            if !cancelFlag.isCancelled { saveError = "save_failed" }
-            completion(false)
-            return
-        }
-        let payload = SharedSpacePersistPayload.manifest(
-            SharedSpaceManifestFile(
+    @discardableResult
+    private func persistManifest(spaceID: UUID) -> Bool {
+        let ok = writeJSON(
+            ManifestFile(
                 version: 1,
                 spaceID: spaceID,
-                entries: entries
-            )
+                entries: entriesBySpace[spaceID] ?? []
+            ),
+            to: manifestFileURL(spaceID)
         )
-        let url = manifestFileURL(spaceID)
-        persistWriter.submit(payload: payload, to: url) { [weak self] landed in
-            Task { @MainActor [weak self] in
-                if !landed, !cancelFlag.isCancelled {
-                    self?.saveError = "save_failed"
-                }
-                completion(landed)
-            }
-        }
-    }
-
-    @discardableResult
-    private func persistManifest(
-        spaceID: UUID,
-        allowDegradedRepair: Bool = false,
-        force: Bool = false
-    ) async -> Bool {
-        let cancelFlag = PersistCancelFlag()
-        if Task.isCancelled { cancelFlag.markCancelled() }
-        let box = PersistResultBox()
-        persistManifest(
-            spaceID: spaceID,
-            allowDegradedRepair: allowDegradedRepair,
-            force: force,
-            cancelFlag: cancelFlag
-        ) { landed in
-            box.store(landed)
-        }
-        while true {
-            if let ok = box.poll() { return ok }
-            if Task.isCancelled { cancelFlag.markCancelled() }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
+        if !ok { saveError = "save_failed" }
+        return ok
     }
 
     func setEnabled(_ enabled: Bool) {
-        // While a mutation transaction holds the lock (or a
-        // waiter is queued for it and will mutate next), an
-        // index snapshot taken now would capture its
-        // optimistic state and could resurrect it after
-        // rollback. Defer to lock release, where the snapshot
-        // is taken in FIFO order.
-        if mutationLockOwner != nil || !mutationLockQueue.isEmpty {
-            pendingEnabledChange = enabled
-            return
-        }
-        applyEnabledChange(enabled)
-    }
-
-    private func applyEnabledChange(_ enabled: Bool) {
         guard isEnabled != enabled else { return }
-        guard !indexPersistenceBlocked else {
-            saveError = "save_failed"
-            return
-        }
         isEnabled = enabled
-        indexPersistGeneration += 1
-        let generation = indexPersistGeneration
-        persistWriter.submit(
-            payload: .index(
-                SharedSpaceIndexFile(
-                    version: 1, enabled: isEnabled, spaces: spaces
-                )
-            ),
-            to: indexFileURL
-        ) { [weak self] landed in
-            guard !landed else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.saveError = "save_failed"
-                if generation == self.indexPersistGeneration,
-                   self.isEnabled == enabled {
-                    self.isEnabled = !enabled
-                } else if generation != self.indexPersistGeneration {
-                    // Superseded by a mutation snapshot that may
-                    // itself fail and roll back, leaving this
-                    // enabled value optimistic-only. Repair the
-                    // index once the lock releases (or now).
-                    if self.mutationLockOwner == nil,
-                       self.mutationLockQueue.isEmpty {
-                        self.submitIndexRepair()
-                    } else {
-                        self.indexRepairPending = true
-                    }
-                }
-            }
-        }
+        persistIndex()
     }
 
     // MARK: Space management
@@ -1418,46 +497,12 @@ final class SharedSpaceStore: ObservableObject {
         name: String,
         colorHex: String,
         boundAccounts: [SharedSpace.BoundAccount]
-    ) async -> SharedSpace? {
-        switch await createSpaceOutcome(
-            name: name, colorHex: colorHex,
-            boundAccounts: boundAccounts
-        ) {
-        case .created(let space): return space
-        case .cancelled, .failed: return nil
-        }
-    }
-
-    func createSpaceOutcome(
-        name: String,
-        colorHex: String,
-        boundAccounts: [SharedSpace.BoundAccount]
-    ) async -> CreateSpaceOutcome {
-        guard let token = await acquireMutationLock() else {
-            return .cancelled
-        }
-        let result = await createSpaceImpl(
-            name: name, colorHex: colorHex,
-            boundAccounts: boundAccounts
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func createSpaceImpl(
-        name: String,
-        colorHex: String,
-        boundAccounts: [SharedSpace.BoundAccount]
-    ) async -> CreateSpaceOutcome {
+    ) -> SharedSpace? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 32,
-              !boundAccounts.isEmpty, boundAccounts.count <= 50,
-              spaces.count < Self.maxSpaces,
-              !indexPersistenceBlocked else {
-            if indexPersistenceBlocked, !Task.isCancelled {
-                saveError = "save_failed"
-            }
-            return Task.isCancelled ? .cancelled : .failed
+              !boundAccounts.isEmpty,
+              spaces.count < Self.maxSpaces else {
+            return nil
         }
         var seen = Set<UUID>()
         let bound = boundAccounts.filter { seen.insert($0.id).inserted }
@@ -1468,203 +513,49 @@ final class SharedSpaceStore: ObservableObject {
             createdAt: Date(),
             boundAccounts: bound
         )
-        // Directory creation off the main actor, before the
-        // space becomes visible: a visible space with no
-        // directory yet could be deleted (or imported into)
-        // against a half-created tree.
-        let filesDir = filesDirectory(space.id)
-        let spaceDir = spaceDirectory(space.id)
-        let rootDir = rootDirectory
-        let created = await Task.detached(priority: .userInitiated) {
-            do {
-                try FileManager.default.createDirectory(
-                    at: filesDir,
-                    withIntermediateDirectories: true
-                )
-                // Fsync each new directory entry (files/ in the
-                // space dir, space dir in the root, root in its
-                // parent) so a crash cannot keep the index
-                // entry for a space whose directory vanished.
-                try SharedSpaceStore.syncDirectoryThrowing(filesDir)
-                try SharedSpaceStore.syncDirectoryThrowing(spaceDir)
-                try SharedSpaceStore.syncDirectoryThrowing(rootDir)
-                return true
-            } catch {
-                return false
-            }
-        }.value
-        guard created else {
-            if !Task.isCancelled { saveError = "save_failed" }
-            let directory = spaceDirectory(space.id)
-            Task.detached(priority: .utility) {
-                try? FileManager.default.removeItem(at: directory)
-            }
-            return Task.isCancelled ? .cancelled : .failed
-        }
-        // Cancelled (or cap reached) while creation ran: the
-        // space never became visible, so removing its fresh
-        // directory is a clean abort, not a save failure.
-        guard !Task.isCancelled, spaces.count < Self.maxSpaces else {
-            if !Task.isCancelled { saveError = "save_failed" }
-            let directory = spaceDirectory(space.id)
-            Task.detached(priority: .utility) {
-                try? FileManager.default.removeItem(at: directory)
-            }
-            return Task.isCancelled ? .cancelled : .failed
+        do {
+            try fileManager.createDirectory(
+                at: filesDirectory(space.id),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            saveError = "save_failed"
+            return nil
         }
         spaces.append(space)
         entriesBySpace[space.id] = []
-        // Manifest first, index second. The index is what makes
-        // the space exist after a relaunch, so it must land last:
-        // the old order (index, then manifest) left a ghost space
-        // in the persisted index when the manifest write failed --
-        // memory rolled back, but the next launch resurrected an
-        // empty space the user never successfully created. With
-        // this order a failure at either step leaves at most an
-        // orphan directory, which launch pruning removes. The
-        // writer is FIFO, so the index job submitted second
-        // also lands second. A space deleted while these
-        // persists were queued is a failed creation, not a
-        // success: the deletion's index job was submitted after
-        // ours and wins on disk, and memory no longer has it.
-        let manifestLanded = await persistManifest(spaceID: space.id)
-        let indexLanded = manifestLanded ? await persistIndex() : false
-        guard indexLanded, self.space(id: space.id) != nil else {
+        guard persistIndex(), persistManifest(spaceID: space.id) else {
             spaces.removeAll { $0.id == space.id }
             entriesBySpace.removeValue(forKey: space.id)
-            sortedEntriesCache.removeValue(forKey: space.id)
-            persistWriter.forget(manifestFileURL(space.id))
-            if !Task.isCancelled { saveError = "save_failed" }
-            let directory = spaceDirectory(space.id)
-            Task.detached(priority: .utility) {
-                try? FileManager.default.removeItem(at: directory)
-            }
-            // Cancellation before the index job was submitted
-            // aborted the creation; it is not a save failure.
-            // (Cancellation after submission cannot recall the
-            // job, and a landed index returns .created above.)
-            return Task.isCancelled && !indexLanded
-                ? .cancelled : .failed
+            try? fileManager.removeItem(at: spaceDirectory(space.id))
+            return nil
         }
-        return .created(space)
+        return space
     }
 
     /// Renames a space. The binding itself can never be edited.
     @discardableResult
-    func renameSpace(id: UUID, name: String) async -> Bool {
-        await renameSpaceOutcome(id: id, name: name) == .success
-    }
-
-    func renameSpaceOutcome(
-        id: UUID, name: String
-    ) async -> MutationOutcome {
-        guard let token = await acquireMutationLock() else {
-            return .cancelled
-        }
-        let result = await renameSpaceImpl(id: id, name: name)
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func renameSpaceImpl(
-        id: UUID, name: String
-    ) async -> MutationOutcome {
+    func renameSpace(id: UUID, name: String) -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 32,
               let index = spaces.firstIndex(where: { $0.id == id }) else {
-            return Task.isCancelled ? .cancelled : .failed
+            return false
         }
         let old = spaces[index].name
-        let newName = String(trimmed.prefix(32))
-        spaces[index].name = newName
-        if await persistIndex() {
-            // Deleted while the persist was queued: the rename
-            // landed in an index snapshot the deletion's later
-            // snapshot supersedes, so it is not a success.
-            return space(id: id)?.name == newName
-                ? .success : .failed
-        }
-        // Roll back only our own change: a newer rename (or a
-        // deletion) that landed meanwhile must not be clobbered.
-        if let current = spaces.firstIndex(where: { $0.id == id }),
-           spaces[current].name == newName {
-            spaces[current].name = old
-        }
-        return Task.isCancelled ? .cancelled : .failed
+        spaces[index].name = String(trimmed.prefix(32))
+        if persistIndex() { return true }
+        spaces[index].name = old
+        return false
     }
 
     /// Deletes a space, its manifest and all of its files. This is the
-    /// only way to dissolve a binding. Returns false (and keeps
-    /// the space) when the index persist fails, so callers never
-    /// report a deletion that a relaunch would resurrect.
-    @discardableResult
-    func deleteSpace(id: UUID) async -> Bool {
-        await deleteSpaceOutcome(id: id) == .success
-    }
-
-    func deleteSpaceOutcome(id: UUID) async -> MutationOutcome {
-        guard let token = await acquireMutationLock() else {
-            return .cancelled
-        }
-        let result = await deleteSpaceImpl(id: id)
-        releaseMutationLock(token)
-        return result
-    }
-
-    /// `force` is the rollback path (half-built import space):
-    /// it must delete even when the caller's task was
-    /// cancelled, so cancellation is not honoured there.
-    @discardableResult
-    private func deleteSpaceImpl(
-        id: UUID, force: Bool = false
-    ) async -> MutationOutcome {
-        guard let index = spaces.firstIndex(where: { $0.id == id }) else {
-            // Already gone: deleting again must not persist an
-            // index snapshot (which could overwrite a newer
-            // state) or recreate anything.
-            return Task.isCancelled && !force
-                ? .cancelled : .failed
-        }
-        let removedSpace = spaces[index]
-        let oldEntries = entriesBySpace[id]
-        let wasDegraded = degradedSpaceIDs.contains(id)
+    /// only way to dissolve a binding.
+    func deleteSpace(id: UUID) {
         spaces.removeAll { $0.id == id }
         entriesBySpace.removeValue(forKey: id)
         degradedSpaceIDs.remove(id)
-        // Only delete files after the index persist lands;
-        // otherwise a restart would resurrect the space
-        // pointing at deleted files. Roll back on failure. The
-        // FIFO writer guarantees every manifest job submitted
-        // before this deletion (e.g. an in-flight import's) has
-        // already landed when this index job completes, so the
-        // directory removal below cannot race a queued manifest
-        // write recreating the directory; manifests submitted
-        // after the deletion are refused by `persistManifest`.
-        guard await persistIndex(force: force) else {
-            if space(id: id) == nil {
-                spaces.insert(
-                    removedSpace, at: min(index, spaces.count)
-                )
-                entriesBySpace[id] = oldEntries
-                if wasDegraded { degradedSpaceIDs.insert(id) }
-            }
-            return Task.isCancelled && !force
-                ? .cancelled : .failed
-        }
-        sortedEntriesCache.removeValue(forKey: id)
-        persistWriter.forget(manifestFileURL(id))
-        // Removing up to 512MB of files synchronously froze the
-        // UI on the main actor. The index no longer references
-        // the directory, so removal can finish in the background;
-        // if the app dies first, launch pruning of orphan space
-        // directories finishes the job.
-        let directory = spaceDirectory(id)
-        let rootDir = rootDirectory
-        Task.detached(priority: .utility) {
-            try? FileManager.default.removeItem(at: directory)
-            SharedSpaceStore.syncDirectoryBestEffort(rootDir)
-        }
-        return .success
+        persistIndex()
+        try? fileManager.removeItem(at: spaceDirectory(id))
     }
 
     // MARK: Binding validation
@@ -1720,14 +611,12 @@ final class SharedSpaceStore: ObservableObject {
 
     // MARK: Importing files
 
-    enum ImportError: Error, Equatable, Sendable {
-        case cancelled
+    enum ImportError: Error, Equatable {
         case notBound
         case tooLarge
         case spaceFull
         case unreadable
         case saveFailed
-        case insufficientDisk
     }
 
     /// Copies picked files into the space. `actingAccountID` is the
@@ -1737,7 +626,10 @@ final class SharedSpaceStore: ObservableObject {
     ///
     /// The manifest is persisted once for the whole batch (after
     /// the last file, or after the last landed file on a partial
-    /// failure), not once per file. Entries are appended in memory as they
+    /// failure), not once per file: every persist rewrites the
+    /// manifest and its `.bak` with an fsync each on the main
+    /// actor, so a large batch used to pay up to two main-thread
+    /// fsyncs per file. Entries are appended in memory as they
     /// land; if the single batch persist fails, the whole batch
     /// is rolled back (entries and files) so memory never claims
     /// files the on-disk manifest does not have. Trade-off: a
@@ -1749,54 +641,12 @@ final class SharedSpaceStore: ObservableObject {
         urls: [URL],
         actingAccount: Account?
     ) async -> Result<Int, ImportError> {
-        guard let token = await acquireMutationLock() else {
-            return .failure(.cancelled)
-        }
-        let result = await importFilesImpl(
-            spaceID: spaceID, urls: urls,
-            actingAccount: actingAccount
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func importFilesImpl(
-        spaceID: UUID,
-        urls: [URL],
-        actingAccount: Account?
-    ) async -> Result<Int, ImportError> {
         guard let actingAccount, canUse(spaceID: spaceID, accountID: actingAccount.id) else {
             return .failure(.notBound)
-        }
-        guard urls.count <= Self.maxEntriesPerSpace else {
-            return .failure(.spaceFull)
         }
         var importedEntries: [SharedFileEntry] = []
         importedEntries.reserveCapacity(urls.count)
         for url in urls {
-            // Execution-time cancellation (page gone / cancel
-            // button), not only while waiting for the lock:
-            // stop before the next file and roll the whole
-            // uncommitted batch back, so a cancelled batch
-            // imports nothing instead of silently finishing.
-            if Task.isCancelled {
-                await rollbackImportedEntries(
-                    importedEntries, spaceID: spaceID
-                )
-                return .failure(.cancelled)
-            }
-            guard canUse(spaceID: spaceID, accountID: actingAccount.id) else {
-                if importedEntries.isEmpty { return .failure(.notBound) }
-                guard await persistImportedEntries(
-                    importedEntries, spaceID: spaceID,
-                    actingAccountID: actingAccount.id
-                ) else {
-                    return .failure(
-                        Task.isCancelled ? .cancelled : .saveFailed
-                    )
-                }
-                return .success(importedEntries.count)
-            }
             let result = await importOneFile(
                 spaceID: spaceID,
                 sourceURL: url,
@@ -1808,38 +658,16 @@ final class SharedSpaceStore: ObservableObject {
             case .success(let entry):
                 importedEntries.append(entry)
             case .failure(let error):
-                if error == .cancelled || Task.isCancelled {
-                    await rollbackImportedEntries(
-                        importedEntries, spaceID: spaceID
-                    )
-                    return .failure(.cancelled)
-                }
                 if importedEntries.isEmpty { return .failure(error) }
                 // Partial success: keep what landed, report the count.
-                guard await persistImportedEntries(
-                    importedEntries, spaceID: spaceID,
-                    actingAccountID: actingAccount.id
-                ) else {
-                    return .failure(
-                        Task.isCancelled ? .cancelled : .saveFailed
-                    )
+                guard await persistImportedEntries(importedEntries, spaceID: spaceID) else {
+                    return .failure(.saveFailed)
                 }
                 return .success(importedEntries.count)
             }
         }
-        if Task.isCancelled {
-            await rollbackImportedEntries(
-                importedEntries, spaceID: spaceID
-            )
-            return .failure(.cancelled)
-        }
-        guard await persistImportedEntries(
-            importedEntries, spaceID: spaceID,
-            actingAccountID: actingAccount.id
-        ) else {
-            return .failure(
-                Task.isCancelled ? .cancelled : .saveFailed
-            )
+        guard await persistImportedEntries(importedEntries, spaceID: spaceID) else {
+            return .failure(.saveFailed)
         }
         return .success(importedEntries.count)
     }
@@ -1847,68 +675,21 @@ final class SharedSpaceStore: ObservableObject {
     /// Persists the manifest once for a batch of entries that were
     /// appended with `persistManifestAfter: false`. On failure the
     /// batch is rolled back so in-memory entries and the on-disk
-    /// manifest stay in agreement. Degraded spaces never reach
-    /// here: their manifest must not be overwritten (see
-    /// `persistManifest`).
+    /// manifest stay in agreement. Only a landed manifest rebuild
+    /// clears the degraded flag; clearing it before the write
+    /// would let a failed import present the space as healthy
+    /// (and exportable as empty).
     private func persistImportedEntries(
         _ entries: [SharedFileEntry],
-        spaceID: UUID,
-        actingAccountID: UUID? = nil
-    ) async -> Bool {
-        // Binding rechecked at commit time, not only at batch
-        // start: a binding/space change during the copies must
-        // not land entries under a stale authorization.
-        if let actingAccountID,
-           !canUse(spaceID: spaceID, accountID: actingAccountID) {
-            await rollbackImportedEntries(entries, spaceID: spaceID)
-            return false
-        }
-        guard !entries.isEmpty else {
-            // Nothing to persist is only a success if the space
-            // the batch targeted still exists and the batch was
-            // not cancelled.
-            return !Task.isCancelled && space(id: spaceID) != nil
-        }
-        // The space may have been deleted between files of the
-        // batch (entries appended in memory, manifest not yet
-        // persisted): persisting then would recreate its
-        // directory with an empty manifest and report the batch
-        // as imported into a space that no longer exists.
-        guard batchStillPresent(entries, spaceID: spaceID) else {
-            await rollbackImportedEntries(entries, spaceID: spaceID)
-            return false
-        }
-        guard await persistManifest(spaceID: spaceID) else {
-            await rollbackImportedEntries(entries, spaceID: spaceID)
-            return false
-        }
-        // Deleted while the persist was queued: the manifest
-        // bytes landed, but the deletion's index write (queued
-        // after it) and directory removal win, so the batch did
-        // not import anywhere. Roll back and fail, never report
-        // a partial/full success for a deleted space.
-        guard batchStillPresent(entries, spaceID: spaceID),
-              actingAccountID.map({
-                  canUse(spaceID: spaceID, accountID: $0)
-              }) ?? true else {
-            await rollbackImportedEntries(entries, spaceID: spaceID)
-            return false
-        }
-        return true
-    }
-
-    /// Whether the space still exists and still holds every
-    /// entry of an in-flight batch.
-    private func batchStillPresent(
-        _ entries: [SharedFileEntry],
         spaceID: UUID
-    ) -> Bool {
-        guard space(id: spaceID) != nil,
-              let current = entriesBySpace[spaceID] else {
+    ) async -> Bool {
+        guard !entries.isEmpty else { return true }
+        guard persistManifest(spaceID: spaceID) else {
+            await rollbackImportedEntries(entries, spaceID: spaceID)
             return false
         }
-        let currentIDs = Set(current.map(\.id))
-        return entries.allSatisfy { currentIDs.contains($0.id) }
+        degradedSpaceIDs.remove(spaceID)
+        return true
     }
 
     /// Removes batch entries (memory first, then their files off
@@ -1920,12 +701,10 @@ final class SharedSpaceStore: ObservableObject {
         let ids = Set(entries.map(\.id))
         entriesBySpace[spaceID]?.removeAll { ids.contains($0.id) }
         let urls = entries.map { fileURL(spaceID: spaceID, entry: $0) }
-        let filesDir = filesDirectory(spaceID)
         await Task.detached(priority: .userInitiated) {
             for url in urls {
                 try? FileManager.default.removeItem(at: url)
             }
-            SharedSpaceStore.syncDirectoryBestEffort(filesDir)
         }.value
     }
 
@@ -1936,20 +715,7 @@ final class SharedSpaceStore: ObservableObject {
         sourceAccount: Account?,
         sourceAccountNameOverride: String? = nil
     ) async -> Result<SharedFileEntry, ImportError> {
-        guard let token = await acquireMutationLock() else {
-            return .failure(.cancelled)
-        }
-        // Binding gate at the store boundary, not only in
-        // the UI: a non-bound (or absent) acting account
-        // imports nothing.
-        guard let sourceAccount,
-              canUse(
-                  spaceID: spaceID, accountID: sourceAccount.id
-              ) else {
-            releaseMutationLock(token)
-            return .failure(.notBound)
-        }
-        let result = await importOneFile(
+        await importOneFile(
             spaceID: spaceID,
             sourceURL: sourceURL,
             displayName: displayName,
@@ -1957,8 +723,6 @@ final class SharedSpaceStore: ObservableObject {
             sourceAccountNameOverride: sourceAccountNameOverride,
             persistManifestAfter: true
         )
-        releaseMutationLock(token)
-        return result
     }
 
     /// Batch variant: with `persistManifestAfter: false` the entry
@@ -1984,34 +748,12 @@ final class SharedSpaceStore: ObservableObject {
         defer {
             if scoped { sourceURL.stopAccessingSecurityScopedResource() }
         }
-        // Stat + volume-capacity checks off the main actor (a
-        // batch paid both per file on it); the security scope
-        // above stays held across the await.
-        let root = rootDirectory
-        let check = await Task.detached(priority: .userInitiated) {
-            () -> (isRegular: Bool?, size: Int64?, fits: Bool) in
-            let values = try? sourceURL.resourceValues(
-                forKeys: [.fileSizeKey, .isRegularFileKey]
-            )
-            let size = values?.fileSize.map(Int64.init)
-            let fits = size.map {
-                SharedSpaceStore.hasAvailableSpace(
-                    forBytes: $0, at: root
-                )
-            } ?? true
-            return (values?.isRegularFile, size, fits)
-        }.value
-        if Task.isCancelled { return .failure(.cancelled) }
-        if check.isRegular == false {
+        let values = try? sourceURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        if values?.isRegularFile == false {
             return .failure(.unreadable)
         }
-        if let size = check.size, size > Self.maxFileSize {
+        if let size = values?.fileSize, Int64(size) > Self.maxFileSize {
             return .failure(.tooLarge)
-        }
-        // Refuse up front when the copy cannot fit, instead of
-        // filling the disk and failing mid-copy.
-        if check.size != nil, !check.fits {
-            return .failure(.insufficientDisk)
         }
         return await importEntry(
             spaceID: spaceID,
@@ -2020,7 +762,7 @@ final class SharedSpaceStore: ObservableObject {
             sourceAccountNameOverride: sourceAccountNameOverride,
             payload: .file(
                 sourceURL: sourceURL,
-                expectedSize: check.size ?? 0
+                expectedSize: Int64(values?.fileSize ?? 0)
             ),
             persistManifestAfter: persistManifestAfter
         )
@@ -2036,39 +778,10 @@ final class SharedSpaceStore: ObservableObject {
         displayName: String,
         actingAccount: Account?
     ) async -> Result<SharedFileEntry, ImportError> {
-        guard let token = await acquireMutationLock() else {
-            return .failure(.cancelled)
-        }
-        let result = await importDataImpl(
-            spaceID: spaceID, data: data,
-            displayName: displayName,
-            actingAccount: actingAccount
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func importDataImpl(
-        spaceID: UUID,
-        data: Data,
-        displayName: String,
-        actingAccount: Account?
-    ) async -> Result<SharedFileEntry, ImportError> {
         guard let actingAccount, canUse(spaceID: spaceID, accountID: actingAccount.id) else {
             return .failure(.notBound)
         }
         guard Int64(data.count) <= Self.maxFileSize else { return .failure(.tooLarge) }
-        let root = rootDirectory
-        let byteCount = Int64(data.count)
-        let fits = await Task.detached(priority: .userInitiated) {
-            SharedSpaceStore.hasAvailableSpace(
-                forBytes: byteCount, at: root
-            )
-        }.value
-        if Task.isCancelled { return .failure(.cancelled) }
-        guard fits else {
-            return .failure(.insufficientDisk)
-        }
         return await importEntry(
             spaceID: spaceID,
             displayName: displayName,
@@ -2085,12 +798,13 @@ final class SharedSpaceStore: ObservableObject {
     }
 
     /// Shared import core for file copies and in-memory data. All
-    /// byte movement (stream copy / data write, both fsynced),
-    /// directory creation, the text-summary read and the
-    /// manifest persist run off the main actor; the main actor
-    /// only does the cheap bookkeeping (name allocation, entry
-    /// append). With `persistManifestAfter: false` the caller
-    /// owns that persist.
+    /// byte movement (stream copy / data write, both fsynced) and
+    /// the text-summary read run off the main actor; the main
+    /// actor only does the cheap bookkeeping (name allocation,
+    /// entry append, and -- when `persistManifestAfter` is true --
+    /// the single manifest persist). With
+    /// `persistManifestAfter: false` the caller owns that persist
+    /// and the degraded-flag clearing that follows it.
     private func importEntry(
         spaceID: UUID,
         displayName: String,
@@ -2099,27 +813,8 @@ final class SharedSpaceStore: ObservableObject {
         payload: ImportPayload,
         persistManifestAfter: Bool
     ) async -> Result<SharedFileEntry, ImportError> {
-        // Degraded manifest: refuse before copying any bytes, so
-        // the failure is explicit and nothing is staged into a
-        // space whose entry index must not be overwritten.
-        if Task.isCancelled { return .failure(.cancelled) }
-        guard !degradedSpaceIDs.contains(spaceID) else {
-            saveError = "space_degraded_note"
-            return .failure(.saveFailed)
-        }
         guard space(id: spaceID) != nil else { return .failure(.unreadable) }
         guard (entriesBySpace[spaceID]?.count ?? 0) < Self.maxEntriesPerSpace else {
-            return .failure(.spaceFull)
-        }
-        // Per-space total cap, checked before copying when
-        // the size is known and again on the written bytes.
-        let knownSize: Int64
-        switch payload {
-        case .file(_, let expectedSize): knownSize = expectedSize
-        case .data(let data): knownSize = Int64(data.count)
-        }
-        if knownSize > 0,
-           totalSize(for: spaceID) > Self.maxTotalBytesPerSpace - knownSize {
             return .failure(.spaceFull)
         }
         let cleanName = Self.sanitizedFileName(displayName)
@@ -2129,40 +824,19 @@ final class SharedSpaceStore: ObservableObject {
             ? entryID.uuidString
             : "\(entryID.uuidString).\(ext.lowercased())"
         let destination = filesDirectory(spaceID).appendingPathComponent(storedName)
-        // Directory creation off the main actor, then re-validate
-        // before any byte moves: if the space was deleted while
-        // creation ran, fail instead of copying into a recreated
-        // directory. The copy itself never creates directories,
-        // so a deletion mid-copy cannot resurrect the tree.
-        let filesDir = filesDirectory(spaceID)
-        let spaceDir = spaceDirectory(spaceID)
-        let created = await Task.detached(priority: .userInitiated) {
-            do {
-                try FileManager.default.createDirectory(
-                    at: filesDir,
-                    withIntermediateDirectories: true
-                )
-                // The files/ entry itself must be durable
-                // before any manifest can reference bytes in it.
-                try SharedSpaceStore.syncDirectoryThrowing(filesDir)
-                try SharedSpaceStore.syncDirectoryThrowing(spaceDir)
-                return true
-            } catch {
-                return false
-            }
-        }.value
-        if Task.isCancelled { return .failure(.cancelled) }
-        guard created else { return .failure(.saveFailed) }
-        guard space(id: spaceID) != nil else {
+        do {
+            try fileManager.createDirectory(
+                at: filesDirectory(spaceID),
+                withIntermediateDirectories: true
+            )
+        } catch {
             return .failure(.saveFailed)
-        }
-        guard (entriesBySpace[spaceID]?.count ?? 0) < Self.maxEntriesPerSpace else {
-            return .failure(.spaceFull)
         }
 
         let mime = Self.mimeType(forFileName: cleanName)
         let kind = SharedFileKind.detect(fileName: cleanName, mimeType: mime)
-        let progressGeneration = beginImportProgress(name: cleanName)
+        importingName = cleanName
+        importProgress = 0
         let writtenSize: Int64?
         switch payload {
         case .file(let sourceURL, let expectedSize):
@@ -2172,58 +846,21 @@ final class SharedSpaceStore: ObservableObject {
                 expectedSize: expectedSize
             ) { [weak self] fraction in
                 Task { @MainActor in
-                    self?.updateImportProgress(
-                        fraction, generation: progressGeneration
-                    )
+                    self?.importProgress = fraction
                 }
             }
         case .data(let data):
             writtenSize = await Self.writeData(data, to: destination)
         }
-        // Generation-guarded clear: a progress callback queued
-        // before this point cannot resurrect the progress bar.
-        clearImportProgress(generation: progressGeneration)
-        if Task.isCancelled {
-            await Self.removeFileDetached(destination)
-            return .failure(.cancelled)
-        }
+        importProgress = nil
+        importingName = nil
         guard let writtenSize else {
             await Self.removeFileDetached(destination)
             return .failure(.unreadable)
         }
-        // Fsync the files/ directory entry for the new file
-        // before the manifest may reference it: fsyncing only
-        // the file bytes left a crash window where the
-        // manifest survived but the directory entry did not.
-        // Failure here is still pre-commit, so abort cleanly.
-        let directorySynced = await Task.detached(
-            priority: .userInitiated
-        ) { () -> Bool in
-            do {
-                try SharedSpaceStore.syncDirectoryThrowing(filesDir)
-                return true
-            } catch {
-                return false
-            }
-        }.value
-        guard directorySynced else {
-            await Self.removeFileDetached(destination)
-            return .failure(
-                Task.isCancelled ? .cancelled : .saveFailed
-            )
-        }
-        if Task.isCancelled {
-            await Self.removeFileDetached(destination)
-            return .failure(.cancelled)
-        }
         guard writtenSize <= Self.maxFileSize else {
             await Self.removeFileDetached(destination)
             return .failure(.tooLarge)
-        }
-        guard totalSize(for: spaceID)
-                <= Self.maxTotalBytesPerSpace - writtenSize else {
-            await Self.removeFileDetached(destination)
-            return .failure(.spaceFull)
         }
         let summary: String
         if kind == .text {
@@ -2240,18 +877,9 @@ final class SharedSpaceStore: ObservableObject {
         // (or in a manifest written into its recreated directory)
         // and the entry cap is never exceeded. No suspension
         // point between here and the append.
-        if Task.isCancelled {
-            await Self.removeFileDetached(destination)
-            return .failure(.cancelled)
-        }
         guard space(id: spaceID) != nil else {
             await Self.removeFileDetached(destination)
             return .failure(.saveFailed)
-        }
-        if let sourceAccount,
-           !canUse(spaceID: spaceID, accountID: sourceAccount.id) {
-            await Self.removeFileDetached(destination)
-            return .failure(.notBound)
         }
         guard (entriesBySpace[spaceID]?.count ?? 0) < Self.maxEntriesPerSpace else {
             await Self.removeFileDetached(destination)
@@ -2276,18 +904,13 @@ final class SharedSpaceStore: ObservableObject {
         )
         entriesBySpace[spaceID, default: []].append(entry)
         if persistManifestAfter {
-            guard await persistManifest(spaceID: spaceID) else {
-                await rollbackImportedEntries([entry], spaceID: spaceID)
-                return .failure(
-                    Task.isCancelled ? .cancelled : .saveFailed
-                )
-            }
-            // Deleted while the persist was queued: not a
-            // success, however durably the manifest landed.
-            guard batchStillPresent([entry], spaceID: spaceID) else {
+            guard persistManifest(spaceID: spaceID) else {
                 await rollbackImportedEntries([entry], spaceID: spaceID)
                 return .failure(.saveFailed)
             }
+            // Only a landed manifest rebuild clears the degraded
+            // flag (see `persistImportedEntries`).
+            degradedSpaceIDs.remove(spaceID)
         }
         return .success(entry)
     }
@@ -2304,27 +927,11 @@ final class SharedSpaceStore: ObservableObject {
         _ data: Data,
         to destination: URL
     ) async -> Int64? {
-        await runCancellableDetached { () -> Int64? in
+        await Task.detached(priority: .userInitiated) { () -> Int64? in
             do {
-                guard FileManager.default.createFile(
-                    atPath: destination.path, contents: nil
-                ) else {
-                    return nil
-                }
+                try data.write(to: destination, options: [])
                 let handle = try FileHandle(forWritingTo: destination)
                 do {
-                    // Chunked slices (shared storage, no copy): one
-                    // 256MB write call can stall on flash writeback
-                    // and gives no chance to fail partway cleanly.
-                    var offset = 0
-                    while offset < data.count {
-                        if Task.isCancelled { throw CancellationError() }
-                        let end = min(offset + (1 << 20), data.count)
-                        try handle.write(contentsOf: data[
-                            (data.startIndex + offset)..<(data.startIndex + end)
-                        ])
-                        offset = end
-                    }
                     try handle.synchronize()
                     try handle.close()
                 } catch {
@@ -2335,7 +942,7 @@ final class SharedSpaceStore: ObservableObject {
             } catch {
                 return nil
             }
-        }
+        }.value
     }
 
     /// Best-effort removal of a (potentially large) failed-import
@@ -2343,9 +950,6 @@ final class SharedSpaceStore: ObservableObject {
     private nonisolated static func removeFileDetached(_ url: URL) async {
         await Task.detached(priority: .utility) {
             try? FileManager.default.removeItem(at: url)
-            SharedSpaceStore.syncDirectoryBestEffort(
-                url.deletingLastPathComponent()
-            )
         }.value
     }
 
@@ -2356,105 +960,16 @@ final class SharedSpaceStore: ObservableObject {
         text: String,
         actingAccount: Account?
     ) async -> Result<SharedFileEntry, ImportError> {
-        guard let token = await acquireMutationLock() else {
-            return .failure(.cancelled)
-        }
-        let result = await importPastedTextImpl(
-            spaceID: spaceID, text: text,
-            actingAccount: actingAccount
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func importPastedTextImpl(
-        spaceID: UUID,
-        text: String,
-        actingAccount: Account?
-    ) async -> Result<SharedFileEntry, ImportError> {
-        // Size gate first, on the UTF-8 count (no copy): the old
-        // path trimmed (copy), JSON-parsed Data(trimmed.utf8)
-        // (copy) and built Data(text.utf8) (copy) on the main
-        // actor before the 256MB check ever ran.
-        guard Int64(text.utf8.count) <= Self.maxFileSize else {
-            return .failure(.tooLarge)
-        }
-        // Whitespace scan + UTF-8 copy off the main actor: at
-        // the 256MB cap both are whole-paste passes.
-        let data = await Task.detached(priority: .userInitiated) {
-            () -> Data? in
-            guard text.contains(where: { !$0.isWhitespace }) else {
-                return nil
-            }
-            return Data(text.utf8)
-        }.value
-        if Task.isCancelled { return .failure(.cancelled) }
-        guard let data else { return .failure(.unreadable) }
-        return await importPastedDataImpl(
-            spaceID: spaceID,
-            data: data,
-            actingAccount: actingAccount
-        )
-    }
-
-    /// Clipboard entry point that never materializes the paste as
-    /// a String: the caller hands over the pasteboard's UTF-8
-    /// bytes (one copy, size-checked here before any conversion),
-    /// JSON detection is bounded to small pastes, and the write
-    /// itself is chunked off the main actor via `importData`.
-    func importPastedData(
-        spaceID: UUID,
-        data: Data,
-        actingAccount: Account?
-    ) async -> Result<SharedFileEntry, ImportError> {
-        guard let token = await acquireMutationLock() else {
-            return .failure(.cancelled)
-        }
-        let result = await importPastedDataImpl(
-            spaceID: spaceID, data: data,
-            actingAccount: actingAccount
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func importPastedDataImpl(
-        spaceID: UUID,
-        data: Data,
-        actingAccount: Account?
-    ) async -> Result<SharedFileEntry, ImportError> {
-        guard Int64(data.count) <= Self.maxFileSize else {
-            return .failure(.tooLarge)
-        }
-        // Content scan + JSON sniff off the main actor: the
-        // scan is a whole-paste pass at the cap, and the sniff
-        // parses up to 4MB.
-        let sniff = await Task.detached(priority: .userInitiated) {
-            () -> (hasContent: Bool, isJSON: Bool) in
-            // Non-whitespace byte exists? (UTF-8 continuation/
-            // lead bytes are all > 0x20, so this also accepts
-            // non-ASCII text; a paste of only Unicode spaces is
-            // the one case that slips through as a near-empty
-            // .txt.)
-            let hasContent = data.contains(where: { $0 > 0x20 })
-            // JSON sniffing parses the whole paste; only worth
-            // it for small ones. A multi-MB paste is .txt.
-            let isJSON = data.count <= 4 * 1024 * 1024
-                && (try? JSONSerialization.jsonObject(
-                    with: data
-                )) != nil
-            return (hasContent, isJSON)
-        }.value
-        if Task.isCancelled { return .failure(.cancelled) }
-        guard sniff.hasContent else {
-            return .failure(.unreadable)
-        }
-        let isJSON = sniff.isJSON
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.unreadable) }
+        let isJSON = (try? JSONSerialization.jsonObject(
+            with: Data(trimmed.utf8)
+        )) != nil
         let stamp = Self.fileNameTimestamp()
         let name = isJSON ? "pasted-\(stamp).json" : "pasted-\(stamp).txt"
-        return await importDataImpl(
+        return await importData(
             spaceID: spaceID,
-            data: data,
+            data: Data(text.utf8),
             displayName: name,
             actingAccount: actingAccount
         )
@@ -2469,7 +984,7 @@ final class SharedSpaceStore: ObservableObject {
         expectedSize: Int64,
         progress: @escaping @Sendable (Double) -> Void
     ) async -> Int64? {
-        await runCancellableDetached { () -> Int64? in
+        await Task.detached(priority: .userInitiated) { () -> Int64? in
             let fm = FileManager.default
             guard fm.createFile(atPath: destination.path, contents: nil),
                   let reader = try? FileHandle(forReadingFrom: source),
@@ -2484,7 +999,6 @@ final class SharedSpaceStore: ObservableObject {
             var lastReported = -1.0
             do {
                 while true {
-                    if Task.isCancelled { return nil }
                     let chunk = try reader.read(upToCount: 1 << 20) ?? Data()
                     if chunk.isEmpty { break }
                     try writer.write(contentsOf: chunk)
@@ -2504,49 +1018,22 @@ final class SharedSpaceStore: ObservableObject {
             } catch {
                 return nil
             }
-            if Task.isCancelled { return nil }
             progress(1)
             return total
-        }
+        }.value
     }
 
     // MARK: Entry mutations
 
     @discardableResult
-    func renameEntry(spaceID: UUID, entryID: UUID, name: String) async -> Bool {
-        await renameEntryOutcome(
-            spaceID: spaceID, entryID: entryID, name: name
-        ) == .success
-    }
-
-    func renameEntryOutcome(
-        spaceID: UUID, entryID: UUID, name: String
-    ) async -> MutationOutcome {
-        guard let token = await acquireMutationLock() else {
-            return .cancelled
-        }
-        let result = await renameEntryImpl(
-            spaceID: spaceID, entryID: entryID, name: name
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func renameEntryImpl(
-        spaceID: UUID, entryID: UUID, name: String
-    ) async -> MutationOutcome {
-        guard !degradedSpaceIDs.contains(spaceID) else {
-            saveError = "space_degraded_note"
-            return .failed
-        }
+    func renameEntry(spaceID: UUID, entryID: UUID, name: String) -> Bool {
         let clean = Self.sanitizedFileName(name)
         guard !clean.isEmpty,
               var entries = entriesBySpace[spaceID],
               let index = entries.firstIndex(where: { $0.id == entryID }) else {
-            return Task.isCancelled ? .cancelled : .failed
+            return false
         }
         let old = entries[index].fileName
-        let oldKind = entries[index].kind
         // Renaming onto a sibling's name would make feed/export
         // bundles carry two entries under one path; uniquify the
         // same way imports do instead of allowing the collision.
@@ -2557,85 +1044,21 @@ final class SharedSpaceStore: ObservableObject {
             mimeType: entries[index].mimeType
         )
         entriesBySpace[spaceID] = entries
-        if await persistManifest(spaceID: spaceID) {
-            // Deleted (space or entry) while queued: not a
-            // success the caller may report.
-            return entriesBySpace[spaceID]?
-                .first(where: { $0.id == entryID })?.fileName == finalName
-                ? .success : .failed
-        }
-        // Roll back only our own change, never a newer rename
-        // or a deletion that landed meanwhile.
-        if var current = entriesBySpace[spaceID],
-           let currentIndex = current.firstIndex(
-               where: { $0.id == entryID }
-           ),
-           current[currentIndex].fileName == finalName {
-            current[currentIndex].fileName = old
-            current[currentIndex].kind = oldKind
-            entriesBySpace[spaceID] = current
-        }
-        return Task.isCancelled ? .cancelled : .failed
+        if persistManifest(spaceID: spaceID) { return true }
+        entries[index].fileName = old
+        entriesBySpace[spaceID] = entries
+        return false
     }
 
-    /// Returns false (and keeps the entry) when the manifest
-    /// persist fails, so the UI never reports a deletion a
-    /// relaunch would resurrect.
-    @discardableResult
-    func deleteEntry(spaceID: UUID, entryID: UUID) async -> Bool {
-        await deleteEntryOutcome(spaceID: spaceID, entryID: entryID)
-            == .success
-    }
-
-    func deleteEntryOutcome(
-        spaceID: UUID, entryID: UUID
-    ) async -> MutationOutcome {
-        guard let token = await acquireMutationLock() else {
-            return .cancelled
-        }
-        let result = await deleteEntryImpl(
-            spaceID: spaceID, entryID: entryID
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func deleteEntryImpl(
-        spaceID: UUID, entryID: UUID
-    ) async -> MutationOutcome {
-        guard !degradedSpaceIDs.contains(spaceID) else {
-            saveError = "space_degraded_note"
-            return .failed
-        }
+    func deleteEntry(spaceID: UUID, entryID: UUID) {
         guard var entries = entriesBySpace[spaceID],
               let index = entries.firstIndex(where: { $0.id == entryID }) else {
-            return Task.isCancelled ? .cancelled : .failed
+            return
         }
         let entry = entries.remove(at: index)
         entriesBySpace[spaceID] = entries
-        guard await persistManifest(spaceID: spaceID) else {
-            // Reinsert only if the space still exists and the
-            // entry was not re-added meanwhile.
-            if var current = entriesBySpace[spaceID],
-               !current.contains(where: { $0.id == entryID }) {
-                current.insert(entry, at: min(index, current.count))
-                entriesBySpace[spaceID] = current
-            }
-            return Task.isCancelled ? .cancelled : .failed
-        }
-        // Manifest no longer references the file; unlinking a
-        // 256MB entry need not block the main actor. If the
-        // whole space was deleted meanwhile, its directory
-        // removal covers this file too.
-        let url = fileURL(spaceID: spaceID, entry: entry)
-        let filesDir = filesDirectory(spaceID)
-        Task.detached(priority: .utility) {
-            try? FileManager.default.removeItem(at: url)
-            SharedSpaceStore.syncDirectoryBestEffort(filesDir)
-        }
-        // The entry is gone from the landed manifest either
-        // way, even if the whole space was deleted meanwhile.
-        return .success
+        persistManifest(spaceID: spaceID)
+        try? fileManager.removeItem(at: fileURL(spaceID: spaceID, entry: entry))
     }
 
     // MARK: Feed payload preparation
@@ -2653,98 +1076,37 @@ final class SharedSpaceStore: ObservableObject {
         var totalSize: Int64
     }
 
-    /// Feed outcome distinguishing cancellation from an
-    /// unavailable payload, so callers do not report a
-    /// cancelled feed as a save/feed failure. The legacy
-    /// `prepareFeedPayloadAsync` nil wrapper is kept for
-    /// existing callers; new callers should use the outcome.
-    enum FeedPayloadOutcome: Sendable {
-        case payload(FeedPayload)
-        case cancelled
-        case unavailable
+    /// Synchronous compatibility wrapper: the read/zip/stage work
+    /// runs on the caller's actor. Prefer `prepareFeedPayloadAsync`,
+    /// which moves it off the main thread.
+    func prepareFeedPayload(
+        spaceID: UUID,
+        entryIDs: [UUID],
+        handoffPrompt: String
+    ) -> FeedPayload? {
+        guard let job = feedPayloadJob(
+            spaceID: spaceID, entryIDs: entryIDs, handoffPrompt: handoffPrompt
+        ) else { return nil }
+        return Self.buildFeedPayload(job)
     }
 
-    /// Builds the payload off the main thread: file reads, ZIP
-    /// assembly and the staging copy run in a detached task.
-    /// Only the cheap snapshot of space/entries/paths happens
-    /// on the main actor; everything handed to the detached
-    /// task is a Sendable value, so later store mutations
-    /// cannot race the build. (The old synchronous wrapper,
-    /// which ran all of this on the caller's actor, had no
-    /// callers and is gone.)
+    /// Same payload as `prepareFeedPayload`, but the file reads, ZIP
+    /// assembly (up to 64MB in memory) and staging copy run in a
+    /// detached task instead of blocking the main thread. Only the
+    /// cheap snapshot of space/entries/paths happens on the main
+    /// actor; everything handed to the detached task is a Sendable
+    /// value, so later store mutations cannot race the build.
     func prepareFeedPayloadAsync(
         spaceID: UUID,
         entryIDs: [UUID],
         handoffPrompt: String
     ) async -> FeedPayload? {
-        switch await prepareFeedPayloadOutcome(
-            spaceID: spaceID, entryIDs: entryIDs,
-            handoffPrompt: handoffPrompt
-        ) {
-        case .payload(let payload): return payload
-        case .cancelled, .unavailable: return nil
-        }
-    }
-
-    func prepareFeedPayloadOutcome(
-        spaceID: UUID,
-        entryIDs: [UUID],
-        handoffPrompt: String
-    ) async -> FeedPayloadOutcome {
-        guard let token = await acquireMutationLock() else {
-            return .cancelled
-        }
-        let result = await prepareFeedPayloadImpl(
-            spaceID: spaceID, entryIDs: entryIDs,
-            handoffPrompt: handoffPrompt
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func prepareFeedPayloadImpl(
-        spaceID: UUID,
-        entryIDs: [UUID],
-        handoffPrompt: String
-    ) async -> FeedPayloadOutcome {
-        if Task.isCancelled { return .cancelled }
         guard let job = feedPayloadJob(
             spaceID: spaceID, entryIDs: entryIDs, handoffPrompt: handoffPrompt
-        ) else {
-            return Task.isCancelled ? .cancelled : .unavailable
-        }
-        // Cancellable detached build: cancellation reaches the
-        // ZIP streaming / staging copy loops instead of the
-        // build running to completion after the page is gone.
-        let payload = await Self.runCancellableDetached {
+        ) else { return nil }
+        return await Task.detached(priority: .userInitiated) {
             Self.buildFeedPayload(job)
-        }
-        guard let payload else {
-            return Task.isCancelled ? .cancelled : .unavailable
-        }
-        if Task.isCancelled {
-            if let staged = payload.stagedURL {
-                Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: staged)
-                }
-            }
-            return .cancelled
-        }
-        // The space (or a selected entry) may have been deleted
-        // while the bundle was building: feeding its staged
-        // copy afterwards would deliver files from a space the
-        // user just deleted. Discard the staged copy and fail.
-        guard batchStillPresent(
-            job.files.map(\.entry), spaceID: spaceID
-        ) else {
-            if let staged = payload.stagedURL {
-                Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: staged)
-                }
-            }
-            return .unavailable
-        }
-        return .payload(payload)
+        }.value
     }
 
     /// Sendable snapshot of everything the payload build needs.
@@ -2784,7 +1146,6 @@ final class SharedSpaceStore: ObservableObject {
     private nonisolated static func buildFeedPayload(
         _ job: FeedPayloadJob
     ) -> FeedPayload? {
-        if Task.isCancelled { return nil }
         let space = job.space
         let selected = job.files.map(\.entry)
         let fm = FileManager.default
@@ -2806,10 +1167,6 @@ final class SharedSpaceStore: ObservableObject {
                 displayName: entry.fileName,
                 in: job.manualPickDirectory
             )
-            if Task.isCancelled {
-                if let staged { try? fm.removeItem(at: staged) }
-                return nil
-            }
             if entry.size <= maxFeedSize {
                 guard let data = try? Data(contentsOf: url),
                       Int64(data.count) == entry.size else {
@@ -2835,47 +1192,41 @@ final class SharedSpaceStore: ObservableObject {
             )
         }
 
-        // Multi-file bundle, streamed straight into the staged
-        // ZIP on disk. The old path read every file into a
-        // `[Data]` (up to the 64MB bundle cap), assembled a
-        // second whole-archive `Data` of the same size, then
-        // wrote that out -- over 128MB resident at the cap,
-        // before the staged copy. Here the only bytes in memory
-        // are the manifest, the central directory and one 1MB
-        // copy chunk; the archive is read back into memory only
-        // when it fits the 10MB in-page feed cap. The bundle
-        // cap itself is unchanged: larger selections should be
-        // fed one file at a time.
+        // Multi-file bundle. The zip is assembled in memory, so cap
+        // the bundle well below the per-file storage limit; larger
+        // selections should be fed one file at a time.
         let bundleCap: Int64 = 64 * 1024 * 1024
         guard selected.allSatisfy({ $0.size >= 0 }) else { return nil }
         let declaredTotal = selected.reduce(Int64(0)) { $0 + $1.size }
         guard declaredTotal <= bundleCap else { return nil }
-        var fileEntries: [(path: String, url: URL, size: Int64)] = []
-        fileEntries.reserveCapacity(job.files.count)
+        var zipEntries: [(path: String, data: Data)] = []
+        zipEntries.reserveCapacity(job.files.count + 2)
         var manifestEntries: [[String: Any]] = []
         manifestEntries.reserveCapacity(job.files.count)
         var usedNames: Set<String> = []
         usedNames.reserveCapacity(job.files.count)
         var total: Int64 = 0
         for file in job.files {
-            if Task.isCancelled { return nil }
             // All-or-nothing: a missing/unreadable/changed source
             // fails the whole bundle instead of silently shipping
             // a partial one under a complete-looking manifest.
-            // Pre-check the on-disk size against the recorded
-            // size and the remaining bundle cap before streaming;
-            // the writer re-counts the bytes it actually copies
-            // and aborts if a file changes size mid-stream.
+            // Pre-check the on-disk size against the recorded size
+            // and the remaining bundle cap *before* reading, so a
+            // replaced/oversized file never lands in memory first
+            // and only then fails the size check.
             guard file.entry.size >= 0,
                   file.entry.size <= bundleCap - total,
                   let attributes = try? fm.attributesOfItem(
                       atPath: file.url.path
                   ),
                   let actualSize = attributes[.size] as? NSNumber,
-                  actualSize.int64Value == file.entry.size else {
+                  actualSize.int64Value == file.entry.size,
+                  let data = try? Data(contentsOf: file.url),
+                  Int64(data.count) == file.entry.size else {
                 return nil
             }
-            total += file.entry.size
+            total += Int64(data.count)
+            guard total <= bundleCap else { return nil }
             // Same display names get distinct archive paths so no
             // entry's bytes can stand in for another's; the
             // manifest records the actual path and size shipped.
@@ -2883,21 +1234,18 @@ final class SharedSpaceStore: ObservableObject {
                 fileName: file.entry.fileName,
                 usedNames: &usedNames
             )
-            fileEntries.append(
-                (path: path, url: file.url, size: file.entry.size)
-            )
+            zipEntries.append((path: path, data: data))
             manifestEntries.append([
                 "id": file.entry.id.uuidString,
                 "name": file.entry.fileName,
                 "kind": file.entry.kind.rawValue,
-                "size": NSNumber(value: file.entry.size),
+                "size": NSNumber(value: data.count),
                 "summary": file.entry.summary,
                 "sourceAccountName": sanitizedSourceAccountName(file.entry.sourceAccountName),
                 "file": path
             ])
         }
-        guard fileEntries.count == job.files.count,
-              !fileEntries.isEmpty else {
+        guard zipEntries.count == job.files.count, !zipEntries.isEmpty else {
             return nil
         }
         let manifest: [String: Any] = [
@@ -2906,122 +1254,52 @@ final class SharedSpaceStore: ObservableObject {
             "exportedAt": ISO8601DateFormatter().string(from: Date()),
             "entries": manifestEntries
         ]
-        let handoffData = Data(job.handoffPrompt.utf8)
         guard let manifestData = try? JSONSerialization.data(
             withJSONObject: manifest,
             options: [.prettyPrinted, .sortedKeys]
-        ), manifestData.count <= 8 * 1024 * 1024,
-           handoffData.count <= 1024 * 1024 else {
-            return nil
-        }
-        var zipEntries: [(path: String, source: StoredZipSource)] = []
-        zipEntries.reserveCapacity(fileEntries.count + 2)
-        zipEntries.append(
-            (path: "manifest.json", source: .data(manifestData))
-        )
-        for file in fileEntries {
-            zipEntries.append((
-                path: file.path,
-                source: .file(file.url, expectedSize: file.size)
-            ))
-        }
-        zipEntries.append((
-            path: "README_HANDOFF.txt",
-            source: .data(handoffData)
-        ))
-        // Prune before writing so reclaimed staged copies make
-        // room for a cap-size bundle, and refuse up front when
-        // the staged archive cannot fit.
-        ensureManualPickDirectory(job.manualPickDirectory)
-        pruneStagedCopies(in: job.manualPickDirectory)
-        let headerOverhead = Int64(zipEntries.count) * 1024
-        guard hasAvailableSpace(
-            forBytes: total + Int64(manifestData.count)
-                + Int64(handoffData.count) + headerOverhead,
-            at: job.manualPickDirectory
         ) else {
             return nil
         }
-        // Written under a temp name and renamed to its staged
-        // name only once complete, so a failed build never
-        // leaves a partial bundle where the user could pick it.
-        let tmp = job.manualPickDirectory
-            .appendingPathComponent(".feed-\(UUID().uuidString).tmp")
-        guard streamStoredZip(entries: zipEntries, to: tmp) else {
-            try? fm.removeItem(at: tmp)
-            return nil
-        }
-        excludeFromBackup(tmp)
-        let bundleSize = (try? fm.attributesOfItem(
-            atPath: tmp.path
-        )[.size] as? NSNumber)?.int64Value
-        guard let bundleSize, bundleSize > 0 else {
-            try? fm.removeItem(at: tmp)
+        zipEntries.insert((path: "manifest.json", data: manifestData), at: 0)
+        zipEntries.append((
+            path: "README_HANDOFF.txt",
+            data: Data(job.handoffPrompt.utf8)
+        ))
+        guard let zipData = ZipArchive.makeStoredZip(entries: zipEntries) else {
             return nil
         }
         let bundleName = "\(sanitizedFileName(space.name))-bundle.zip"
-        var staged: URL?
-        for _ in 0..<8 {
-            let destination = uniqueStageDestination(
-                displayName: bundleName,
-                in: job.manualPickDirectory
-            )
-            do {
-                try fm.moveItem(at: tmp, to: destination)
-                staged = destination
-                break
-            } catch {
-                if !fm.fileExists(atPath: tmp.path) { break }
-            }
+        let staged = stageDataForManualPick(
+            data: zipData,
+            displayName: bundleName,
+            in: job.manualPickDirectory
+        )
+        // Over the in-page cap, the staged bundle is the only
+        // delivery path; a payload with neither data nor a staged
+        // file must not be reported as a (too-large) success.
+        guard staged != nil || Int64(zipData.count) <= maxFeedSize else {
+            return nil
         }
-        // Read back only what the in-page feed can carry. Over
-        // the cap, the staged bundle is the only delivery path;
-        // a payload with neither data nor a staged file must
-        // not be reported as a (too-large) success. If staging
-        // the rename failed but the bundle fits in-page, the
-        // bytes are still deliverable from the temp file.
-        var data: Data?
-        if bundleSize <= maxFeedSize {
-            let source = staged ?? tmp
-            if let bytes = try? Data(contentsOf: source),
-               Int64(bytes.count) == bundleSize {
-                data = bytes
-            }
-        }
-        if staged == nil {
-            try? fm.removeItem(at: tmp)
-        }
-        guard staged != nil || data != nil else { return nil }
         return FeedPayload(
             fileName: bundleName,
             mimeType: "application/zip",
-            data: data,
+            data: Int64(zipData.count) <= maxFeedSize ? zipData : nil,
             stagedURL: staged,
-            totalSize: bundleSize
+            totalSize: Int64(zipData.count)
         )
     }
 
-    /// Pure path computation, no IO: this runs on the main
-    /// actor when a feed/export job is snapshotted. The
-    /// directory is created (and excluded from backup) by
-    /// `ensureManualPickDirectory` inside the detached build.
     private var manualPickDirectory: URL {
         let documents = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
-        return documents.appendingPathComponent(
-            "SharedSpaceFeed", isDirectory: true
-        )
-    }
-
-    private nonisolated static func ensureManualPickDirectory(
-        _ directory: URL
-    ) {
-        try? FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true
-        )
+        var dir = documents.appendingPathComponent("SharedSpaceFeed", isDirectory: true)
+        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         // Staged copies are transient manual-pick aids, not user
         // documents: keep them out of iCloud/device backups.
-        excludeFromBackup(directory)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
+        return dir
     }
 
     /// Deletes staged copies older than a day and keeps at most
@@ -3034,18 +1312,8 @@ final class SharedSpaceStore: ObservableObject {
         guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else {
             return
         }
-        let now = Date()
-        let dayCutoff = now.addingTimeInterval(-24 * 60 * 60)
-        // Count-based pruning must not delete a copy staged
-        // moments ago that the user may still be about to pick
-        // (the old code deleted everything past the newest 20
-        // regardless of age, racing the manual-pick flow and
-        // any in-flight feed holding that staged URL). Excess
-        // copies become deletable after an hour; the 24h rule
-        // is unchanged. Temp build files are never pickable,
-        // so an hour-old one is crash debris.
-        let excessCutoff = now.addingTimeInterval(-10 * 60)
-        var staged: [(url: URL, modified: Date, identity: String?)] = []
+        let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
+        var staged: [(url: URL, modified: Date)] = []
         for name in names {
             let url = directory.appendingPathComponent(name)
             let attributes = try? fm.attributesOfItem(atPath: url.path)
@@ -3053,52 +1321,13 @@ final class SharedSpaceStore: ObservableObject {
                 continue
             }
             let modified = (attributes?[.modificationDate] as? Date) ?? .distantPast
-            if name.hasPrefix(".feed-") || name.hasPrefix(".export-")
-                || name.hasPrefix(".salvage-") {
-                if modified < excessCutoff {
-                    removeIfUnchanged(url, modified: modified)
-                }
-                continue
-            }
-            staged.append((url, modified, fileIdentity(of: url)))
+            staged.append((url, modified))
         }
         staged.sort { $0.modified > $1.modified }
-        // Count and total-bytes caps: 20 staged copies at the
-        // 512MB export cap was up to 10GB of accumulation.
-        // Newest copies stay pickable; older excess (past a
-        // 10-minute grace for an in-flight manual pick) goes.
-        var keptBytes: Int64 = 0
-        for (index, item) in staged.enumerated() {
-            let itemSize = ((try? fm.attributesOfItem(
-                atPath: item.url.path
-            ))?[.size] as? NSNumber)?.int64Value ?? 0
-            let expired = item.modified < dayCutoff
-            let excess = (index >= 10
-                || keptBytes > 2 * 1024 * 1024 * 1024)
-                && item.modified < excessCutoff
-            if !expired, !excess {
-                keptBytes += itemSize
-                continue
-            }
-            // Re-validate identity + mtime immediately before
-            // removal: a same-named copy re-staged since the
-            // listing is a different file and must survive.
-            guard fileIdentity(of: item.url) == item.identity,
-                  item.identity != nil else { continue }
-            removeIfUnchanged(item.url, modified: item.modified)
+        for (index, item) in staged.enumerated()
+        where index >= 20 || item.modified < cutoff {
+            try? fm.removeItem(at: item.url)
         }
-    }
-
-    /// Removes `url` only if its mtime still matches the one
-    /// observed at listing time (prune age-gate race guard).
-    private nonisolated static func removeIfUnchanged(
-        _ url: URL, modified: Date
-    ) {
-        let fm = FileManager.default
-        let current = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate]
-            as? Date
-        guard current == modified else { return }
-        try? fm.removeItem(at: url)
     }
 
     private nonisolated static func excludeFromBackup(_ url: URL) {
@@ -3159,151 +1388,83 @@ final class SharedSpaceStore: ObservableObject {
         in directory: URL
     ) -> URL? {
         let fm = FileManager.default
-        ensureManualPickDirectory(directory)
         pruneStagedCopies(in: directory)
-        if Task.isCancelled { return nil }
-        // A staged copy duplicates the file (up to 256MB); refuse
-        // when it cannot fit instead of failing mid-copy.
-        if let size = (try? sourceURL.resourceValues(
-            forKeys: [.fileSizeKey]
-        ))?.fileSize,
-           !hasAvailableSpace(forBytes: Int64(size), at: directory) {
-            return nil
-        }
         let destination = uniqueStageDestination(
             displayName: displayName,
             in: directory
         )
-        // Chunked copy with cancellation polling: copyItem of
-        // a 256MB file could not be cancelled at all, so a
-        // dismissed page still paid the whole staging copy.
-        // Partial copies are removed on cancel/failure.
-        guard fm.createFile(atPath: destination.path, contents: nil),
-              let reader = try? FileHandle(forReadingFrom: sourceURL),
-              let writer = try? FileHandle(forWritingTo: destination)
-        else {
-            try? fm.removeItem(at: destination)
-            return nil
-        }
-        var copied: Int64 = 0
-        var ok = true
         do {
-            while true {
-                if Task.isCancelled { ok = false; break }
-                let chunk = try reader.read(upToCount: 1 << 20) ?? Data()
-                if chunk.isEmpty { break }
-                copied += Int64(chunk.count)
-                guard copied <= maxFileSize else { ok = false; break }
-                try writer.write(contentsOf: chunk)
-            }
-            if ok, Task.isCancelled { ok = false }
+            try fm.copyItem(at: sourceURL, to: destination)
+            excludeFromBackup(destination)
+            return destination
         } catch {
-            ok = false
-        }
-        try? reader.close()
-        try? writer.close()
-        guard ok else {
-            try? fm.removeItem(at: destination)
             return nil
         }
-        excludeFromBackup(destination)
-        syncDirectoryBestEffort(directory)
-        return destination
+    }
+
+    private nonisolated static func stageDataForManualPick(
+        data: Data,
+        displayName: String,
+        in directory: URL
+    ) -> URL? {
+        pruneStagedCopies(in: directory)
+        let destination = uniqueStageDestination(
+            displayName: displayName,
+            in: directory
+        )
+        do {
+            try data.write(to: destination, options: [.atomic])
+            excludeFromBackup(destination)
+            return destination
+        } catch {
+            return nil
+        }
     }
 
     // MARK: .musespace.zip export / import
 
     /// Exports the whole space as `<name>.musespace.zip`
     /// (manifest.json + files/…), staged for the share sheet.
+    /// Synchronous compatibility wrapper: the read/zip/stage work
+    /// runs on the caller's actor. Prefer `exportSpaceZipAsync`,
+    /// which moves it off the main thread.
     ///
     /// Export is gated here, not just in the UI: the acting account
     /// must be bound (`canUse`), except for an orphaned space whose
     /// bound accounts are all deleted, where export is the recovery
     /// path. A locked space exports nothing, whoever asks.
-    /// Why an export produced nothing. Export used to collapse
-    /// every refusal (locked, degraded, oversized, missing file,
-    /// disk full) into a silent nil the UI reported as a generic
-    /// save failure; the cases are distinct user actions.
-    enum ExportError: Error, Equatable, Sendable {
-        case cancelled
-        case notAllowed
-        case degraded
-        case tooLarge
-        case insufficientDisk
-        case missingFile
-        case saveFailed
+    func exportSpaceZip(
+        spaceID: UUID,
+        actingAccountID: UUID?,
+        liveAccountIDs: Set<UUID>
+    ) -> URL? {
+        guard let job = exportJob(
+            spaceID: spaceID,
+            actingAccountID: actingAccountID,
+            liveAccountIDs: liveAccountIDs
+        ) else { return nil }
+        return Self.buildExportZip(job)
     }
 
-    /// Streaming up to 512MB of files into the staged ZIP runs
-    /// in a detached task instead of blocking the main thread
-    /// (the old synchronous wrapper had no callers and is
-    /// gone). Only the cheap snapshot of space/entries/paths
+    /// Same export as `exportSpaceZip` (including the acting-account
+    /// gate), but streaming up to 512MB of files into the staged
+    /// ZIP runs in a detached task instead of blocking the main
+    /// thread. Only the cheap snapshot of space/entries/paths
     /// happens on the main actor; everything handed over is a
     /// Sendable value.
     func exportSpaceZipAsync(
         spaceID: UUID,
         actingAccountID: UUID?,
-        liveAccountIDs: @escaping @MainActor () -> Set<UUID>
-    ) async -> Result<URL, ExportError> {
-        guard let token = await acquireMutationLock() else {
-            return .failure(.cancelled)
-        }
-        let result = await exportSpaceZipImpl(
+        liveAccountIDs: Set<UUID>
+    ) async -> URL? {
+        guard let job = exportJob(
             spaceID: spaceID,
             actingAccountID: actingAccountID,
             liveAccountIDs: liveAccountIDs
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func exportSpaceZipImpl(
-        spaceID: UUID,
-        actingAccountID: UUID?,
-        liveAccountIDs: @escaping @MainActor () -> Set<UUID>
-    ) async -> Result<URL, ExportError> {
-        let job: ExportJob
-        switch exportJob(
-            spaceID: spaceID,
-            actingAccountID: actingAccountID,
-            liveAccountIDs: liveAccountIDs
-        ) {
-        case .success(let value):
-            job = value
-        case .failure(let error):
-            return .failure(error)
-        }
-        if Task.isCancelled { return .failure(.cancelled) }
-        let result = await Self.runCancellableDetached {
+        ) else { return nil }
+        return await Task.detached(priority: .userInitiated) {
             Self.buildExportZip(job)
-        }
-        if Task.isCancelled {
-            if case .success(let url) = result {
-                Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
-            return .failure(.cancelled)
-        }
-        // Deleted while the archive was streaming: do not hand
-        // back a staged copy of a space the user just deleted
-        // as a successful export.
-        if case .success(let url) = result {
-            // Binding rechecked after the build, not only at
-            // snapshot time.
-            let access = accessLevel(
-                spaceID: spaceID,
-                actingAccountID: actingAccountID,
-                liveAccountIDs: liveAccountIDs()
-            )
-            if access == .locked || access == .missing {
-                Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: url)
-                }
-                return .failure(.notAllowed)
-            }
-        }
-        return result
+        }.value
     }
 
     private struct ExportJob: Sendable {
@@ -3315,47 +1476,41 @@ final class SharedSpaceStore: ObservableObject {
     private func exportJob(
         spaceID: UUID,
         actingAccountID: UUID?,
-        liveAccountIDs: @escaping @MainActor () -> Set<UUID>
-    ) -> Result<ExportJob, ExportError> {
+        liveAccountIDs: Set<UUID>
+    ) -> ExportJob? {
         // Locked (a bound account exists but is not acting) and
         // missing spaces export nothing; usable and orphaned
         // (recovery) spaces may export.
         switch accessLevel(
             spaceID: spaceID,
             actingAccountID: actingAccountID,
-            liveAccountIDs: liveAccountIDs()
+            liveAccountIDs: liveAccountIDs
         ) {
         case .usable, .orphaned:
             break
         case .locked, .missing:
-            return .failure(.notAllowed)
+            return nil
         }
-        guard let space = space(id: spaceID) else {
-            return .failure(.notAllowed)
-        }
+        guard let space = space(id: spaceID) else { return nil }
         // A degraded space's entry list is unknown, not empty:
         // exporting it would stage a complete-looking archive
-        // with none of the files. Refuse while degraded; the
-        // manifest is preserved untouched for recovery and
-        // ordinary mutations are blocked (see `persistManifest`).
-        guard !degradedSpaceIDs.contains(spaceID) else {
-            return .failure(.degraded)
-        }
+        // with none of the files. Refuse until the manifest is
+        // rebuilt by adding a file (corrupt copy archived aside).
+        guard !degradedSpaceIDs.contains(spaceID) else { return nil }
         let spaceEntries = entries(for: spaceID)
         // Export cap (matches the import cap, so an export always
         // re-imports); oversized spaces export via per-file
         // sharing instead.
-        guard spaceEntries.allSatisfy({ $0.size >= 0 }),
-              spaceEntries.reduce(Int64(0), { $0 + $1.size }) <= 512 * 1024 * 1024 else {
-            return .failure(.tooLarge)
+        guard spaceEntries.reduce(Int64(0), { $0 + $1.size }) <= 512 * 1024 * 1024 else {
+            return nil
         }
-        return .success(ExportJob(
+        return ExportJob(
             space: space,
             files: spaceEntries.map {
                 EntryFile(entry: $0, url: fileURL(spaceID: spaceID, entry: $0))
             },
             manualPickDirectory: manualPickDirectory
-        ))
+        )
     }
 
     /// Builds the export by streaming each file straight into the
@@ -3368,10 +1523,7 @@ final class SharedSpaceStore: ObservableObject {
     /// and renamed to its staged name only once complete, so a
     /// failed export never leaves a partial archive where the
     /// user could pick it up.
-    private nonisolated static func buildExportZip(
-        _ job: ExportJob
-    ) -> Result<URL, ExportError> {
-        if Task.isCancelled { return .failure(.cancelled) }
+    private nonisolated static func buildExportZip(_ job: ExportJob) -> URL? {
         let space = job.space
         // All-or-nothing: every entry in the space must land in the
         // archive at its recorded size, under a path no sibling
@@ -3386,7 +1538,6 @@ final class SharedSpaceStore: ObservableObject {
         usedNames.reserveCapacity(job.files.count)
         var total: Int64 = 0
         for file in job.files {
-            if Task.isCancelled { return .failure(.cancelled) }
             // Pre-check the on-disk size against the recorded size
             // and the remaining export cap before streaming, so a
             // replaced/oversized file fails the export up front;
@@ -3398,7 +1549,7 @@ final class SharedSpaceStore: ObservableObject {
                       .attributesOfItem(atPath: file.url.path),
                   let actualSize = attributes[.size] as? NSNumber,
                   actualSize.int64Value == file.entry.size else {
-                return .failure(.missingFile)
+                return nil
             }
             total += file.entry.size
             let path = uniqueZipPath(
@@ -3418,9 +1569,7 @@ final class SharedSpaceStore: ObservableObject {
                 "file": path
             ])
         }
-        guard fileEntries.count == job.files.count else {
-            return .failure(.missingFile)
-        }
+        guard fileEntries.count == job.files.count else { return nil }
         let manifest: [String: Any] = [
             "version": 1,
             "kind": "musespace",
@@ -3439,7 +1588,7 @@ final class SharedSpaceStore: ObservableObject {
         // 512MB file total; never stage an export whose manifest
         // would exceed that cap and fail to re-import.
         manifestData.count <= 8 * 1024 * 1024 else {
-            return .failure(.tooLarge)
+            return nil
         }
         var zipEntries: [(path: String, source: StoredZipSource)] = []
         zipEntries.reserveCapacity(fileEntries.count + 1)
@@ -3452,30 +1601,13 @@ final class SharedSpaceStore: ObservableObject {
         }
         // Prune before writing so reclaimed staged copies make
         // room for a cap-size archive.
-        ensureManualPickDirectory(job.manualPickDirectory)
         pruneStagedCopies(in: job.manualPickDirectory)
-        // The staged archive duplicates the whole space (up to
-        // 512MB + manifest + headers); check it fits before
-        // streaming, not after filling the disk.
-        let headerOverhead = Int64(zipEntries.count) * 1024
-        guard hasAvailableSpace(
-            forBytes: total + Int64(manifestData.count) + headerOverhead,
-            at: job.manualPickDirectory
-        ) else {
-            return .failure(.insufficientDisk)
-        }
         let fm = FileManager.default
         let tmp = job.manualPickDirectory
             .appendingPathComponent(".export-\(UUID().uuidString).tmp")
         guard streamStoredZip(entries: zipEntries, to: tmp) else {
             try? fm.removeItem(at: tmp)
-            return .failure(
-                Task.isCancelled ? .cancelled : .saveFailed
-            )
-        }
-        if Task.isCancelled {
-            try? fm.removeItem(at: tmp)
-            return .failure(.cancelled)
+            return nil
         }
         excludeFromBackup(tmp)
         // Rename onto a name no earlier staged file holds. The
@@ -3488,424 +1620,13 @@ final class SharedSpaceStore: ObservableObject {
             )
             do {
                 try fm.moveItem(at: tmp, to: destination)
-                return .success(destination)
+                return destination
             } catch {
-                if !fm.fileExists(atPath: tmp.path) {
-                    return .failure(.saveFailed)
-                }
+                if !fm.fileExists(atPath: tmp.path) { return nil }
             }
         }
         try? fm.removeItem(at: tmp)
-        return .failure(.saveFailed)
-    }
-
-    // MARK: Degraded-space repair / salvage
-
-    enum RepairError: Error, Equatable, Sendable {
-        case cancelled
-        case notAllowed
-        case notDegraded
-        case saveFailed
-    }
-
-    /// Repairs a degraded space so it becomes usable again
-    /// instead of only offering whole-space deletion. The
-    /// replacement entry list is salvaged, in order of trust:
-    /// the main manifest's still-valid entries whose files
-    /// exist, else the backup manifest's, else a rebuild from
-    /// scanning `files/` itself. The damaged manifest is not
-    /// rotated over the backup during the repair write (the
-    /// persist writer archives a strictly-invalid main aside
-    /// and preserves `.bak`), and on failure the in-memory
-    /// degraded state is restored untouched. Locked spaces
-    /// cannot be repaired (files stay hidden); orphaned
-    /// spaces can, as recovery. Returns the salvaged count.
-    func repairDegradedSpace(
-        spaceID: UUID,
-        actingAccountID: UUID?,
-        liveAccountIDs: @escaping @MainActor () -> Set<UUID>
-    ) async -> Result<Int, RepairError> {
-        guard let token = await acquireMutationLock() else {
-            return .failure(.cancelled)
-        }
-        let result = await repairDegradedSpaceImpl(
-            spaceID: spaceID,
-            actingAccountID: actingAccountID,
-            liveAccountIDs: liveAccountIDs
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func repairDegradedSpaceImpl(
-        spaceID: UUID,
-        actingAccountID: UUID?,
-        liveAccountIDs: @escaping @MainActor () -> Set<UUID>
-    ) async -> Result<Int, RepairError> {
-        switch accessLevel(
-            spaceID: spaceID,
-            actingAccountID: actingAccountID,
-            liveAccountIDs: liveAccountIDs()
-        ) {
-        case .usable, .orphaned:
-            break
-        case .locked, .missing:
-            return .failure(.notAllowed)
-        }
-        guard degradedSpaceIDs.contains(spaceID) else {
-            return .failure(.notDegraded)
-        }
-        saveError = nil
-        let filesDir = filesDirectory(spaceID)
-        let manifestURL = manifestFileURL(spaceID)
-        let salvage = await Self.runCancellableDetached {
-            Self.salvageEntries(
-                spaceID: spaceID,
-                filesDirectory: filesDir,
-                manifestURL: manifestURL
-            )
-        }
-        if Task.isCancelled { return .failure(.cancelled) }
-        // An empty salvage is not a repair: writing it would
-        // replace the damaged manifest with an empty index
-        // and rotate away the backup that still names the
-        // files. Stay degraded, both copies preserved; the
-        // user can export salvage / delete the space instead.
-        guard !salvage.entries.isEmpty else {
-            saveError = "未能恢复任何文件，空间保持损坏状态，备份索引已保留。 / No files could be recovered; the space stays degraded and the backup index is preserved."
-            return .failure(.saveFailed)
-        }
-        let salvaged = salvage.entries
-        // Re-validate after the scan: deleted or re-locked
-        // meanwhile means no repair write may land.
-        guard space(id: spaceID) != nil,
-              degradedSpaceIDs.contains(spaceID) else {
-            return .failure(.saveFailed)
-        }
-        switch accessLevel(
-            spaceID: spaceID,
-            actingAccountID: actingAccountID,
-            liveAccountIDs: liveAccountIDs()
-        ) {
-        case .usable, .orphaned:
-            break
-        case .locked, .missing:
-            return .failure(.notAllowed)
-        }
-        let oldEntries = entriesBySpace[spaceID]
-        entriesBySpace[spaceID] = salvaged
-        sortedEntriesCache.removeValue(forKey: spaceID)
-        guard await persistManifest(
-            spaceID: spaceID, allowDegradedRepair: true
-        ) else {
-            entriesBySpace[spaceID] = oldEntries
-            sortedEntriesCache.removeValue(forKey: spaceID)
-            return .failure(
-                Task.isCancelled ? .cancelled : .saveFailed
-            )
-        }
-        degradedSpaceIDs.remove(spaceID)
-        if salvage.droppedCount > 0 {
-            // Partial salvage is never silent.
-            saveError = "已恢复 \(salvaged.count) 个文件，\(salvage.droppedCount) 个未能恢复。 / Recovered \(salvaged.count) files; \(salvage.droppedCount) could not be recovered."
-        }
-        return .success(salvaged.count)
-    }
-
-    /// Exports a salvage `.musespace.zip` for a degraded space
-    /// without mutating it: entries are salvaged exactly as
-    /// repair would (manifest, backup, or `files/` scan), so
-    /// the user can rescue the bytes even if they do not want
-    /// the index rebuilt in place. Re-importing the archive
-    /// creates a fresh space with a new binding.
-    func exportDegradedSalvageZipAsync(
-        spaceID: UUID,
-        actingAccountID: UUID?,
-        liveAccountIDs: @escaping @MainActor () -> Set<UUID>
-    ) async -> Result<URL, ExportError> {
-        guard let token = await acquireMutationLock() else {
-            return .failure(.cancelled)
-        }
-        let result = await exportDegradedSalvageImpl(
-            spaceID: spaceID,
-            actingAccountID: actingAccountID,
-            liveAccountIDs: liveAccountIDs
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func exportDegradedSalvageImpl(
-        spaceID: UUID,
-        actingAccountID: UUID?,
-        liveAccountIDs: @escaping @MainActor () -> Set<UUID>
-    ) async -> Result<URL, ExportError> {
-        switch accessLevel(
-            spaceID: spaceID,
-            actingAccountID: actingAccountID,
-            liveAccountIDs: liveAccountIDs()
-        ) {
-        case .usable, .orphaned:
-            break
-        case .locked, .missing:
-            return .failure(.notAllowed)
-        }
-        guard let space = space(id: spaceID) else {
-            return .failure(.notAllowed)
-        }
-        // Salvage export is only for degraded spaces: on a
-        // healthy space it bypassed the degraded/export
-        // guards and could ship a filtered subset as if it
-        // were the whole space.
-        guard degradedSpaceIDs.contains(spaceID) else {
-            return .failure(.degraded)
-        }
-        saveError = nil
-        let filesDir = filesDirectory(spaceID)
-        let manifestURL = manifestFileURL(spaceID)
-        let salvage = await Self.runCancellableDetached {
-            Self.salvageEntries(
-                spaceID: spaceID,
-                filesDirectory: filesDir,
-                manifestURL: manifestURL
-            )
-        }
-        if Task.isCancelled { return .failure(.cancelled) }
-        guard !salvage.entries.isEmpty else {
-            saveError = "未能恢复任何文件，未导出空包，备份索引已保留。 / No files could be recovered; no empty bundle was exported and the backup index is preserved."
-            return .failure(.degraded)
-        }
-        let salvaged = salvage.entries
-        // Fresh authorization after the scan, not only at
-        // snapshot time (account deleted / space re-locked /
-        // repaired meanwhile).
-        guard self.space(id: spaceID) != nil,
-              degradedSpaceIDs.contains(spaceID) else {
-            return .failure(.notAllowed)
-        }
-        switch accessLevel(
-            spaceID: spaceID,
-            actingAccountID: actingAccountID,
-            liveAccountIDs: liveAccountIDs()
-        ) {
-        case .usable, .orphaned:
-            break
-        case .locked, .missing:
-            return .failure(.notAllowed)
-        }
-        let job = ExportJob(
-            space: space,
-            files: salvaged.map {
-                EntryFile(
-                    entry: $0,
-                    url: filesDir.appendingPathComponent(
-                        ($0.storedFileName as NSString)
-                            .lastPathComponent
-                    )
-                )
-            },
-            manualPickDirectory: manualPickDirectory
-        )
-        let result = await Self.runCancellableDetached {
-            Self.buildExportZip(job)
-        }
-        if Task.isCancelled {
-            if case .success(let url) = result {
-                Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
-            return .failure(.cancelled)
-        }
-        if case .success(let url) = result {
-            let access = accessLevel(
-                spaceID: spaceID,
-                actingAccountID: actingAccountID,
-                liveAccountIDs: liveAccountIDs()
-            )
-            if access == .locked || access == .missing {
-                Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: url)
-                }
-                return .failure(.notAllowed)
-            }
-            if salvage.droppedCount > 0 {
-                saveError = "已导出 \(salvaged.count) 个恢复文件，\(salvage.droppedCount) 个未能恢复。 / Exported \(salvaged.count) recovered files; \(salvage.droppedCount) could not be recovered."
-            }
-        }
-        return result
-    }
-
-    /// Salvage outcome: recovered entries plus how many
-    /// candidate entries/files were dropped (invalid,
-    /// missing, over the count/total caps, unreadable), so
-    /// a partial recovery is reported, never silent.
-    private struct SalvageResult: Sendable {
-        var entries: [SharedFileEntry] = []
-        var droppedCount = 0
-    }
-
-    /// Salvages an entry list for a degraded space. Runs off
-    /// the main actor; polls cancellation while scanning.
-    /// Trust order: main manifest, backup manifest, then a
-    /// raw `files/` scan -- but a manifest that decodes yet
-    /// yields nothing usable no longer wins over the backup
-    /// or the scan (that empty result used to be written
-    /// back as a successful repair, discarding the backup
-    /// index). Count (500) and total-bytes (512MB) caps
-    /// apply to every source; excess is counted as dropped.
-    private nonisolated static func salvageEntries(
-        spaceID: UUID,
-        filesDirectory: URL,
-        manifestURL: URL
-    ) -> SalvageResult {
-        let fm = FileManager.default
-        var scanDropped = 0
-        var onDisk: [String: (url: URL, size: Int64, modified: Date)] = [:]
-        if let names = try? fm.contentsOfDirectory(
-            atPath: filesDirectory.path
-        ) {
-            // Bounded scan: a directory with unbounded debris
-            // must not make salvage itself unbounded.
-            let sorted = names.sorted()
-            if sorted.count > 5_000 {
-                scanDropped += sorted.count - 5_000
-            }
-            for name in sorted.prefix(5_000) {
-                if Task.isCancelled { return SalvageResult() }
-                if name.hasPrefix(".") { continue }
-                let url = filesDirectory.appendingPathComponent(name)
-                let attributes = try? fm.attributesOfItem(
-                    atPath: url.path
-                )
-                guard (attributes?[.type] as? FileAttributeType)
-                        == .typeRegular,
-                      let size = (attributes?[.size] as? NSNumber)?
-                        .int64Value,
-                      size >= 0, size <= maxFileSize else {
-                    scanDropped += 1
-                    continue
-                }
-                let modified = (attributes?[.modificationDate]
-                    as? Date) ?? .distantPast
-                let key = name.lowercased()
-                if onDisk[key] != nil {
-                    scanDropped += 1
-                }
-                onDisk[key] = (url, size, modified)
-            }
-        }
-        func manifestEntries(
-            _ url: URL
-        ) -> SalvageResult? {
-            let size = (try? fm.attributesOfItem(atPath: url.path))?[.size]
-                as? NSNumber
-            guard let size, size.intValue <= 16 * 1024 * 1024,
-                  let data = try? Data(contentsOf: url),
-                  data.count <= 16 * 1024 * 1024 else {
-                return nil
-            }
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            guard let manifest = try? decoder.decode(
-                SharedSpaceManifestFile.self, from: data
-            ), manifest.version == 1,
-               manifest.spaceID == spaceID else {
-                return nil
-            }
-            var result = SalvageResult()
-            var seenIDs: Set<UUID> = []
-            var seenStored: Set<String> = []
-            var total: Int64 = 0
-            for (index, entry) in manifest.entries.enumerated() {
-                if Task.isCancelled { return SalvageResult() }
-                if index >= 5_000 {
-                    result.droppedCount += manifest.entries.count - index
-                    break
-                }
-                guard !entry.fileName.isEmpty,
-                      entry.fileName.count <= 255,
-                      entry.storedFileName
-                        == (entry.storedFileName as NSString)
-                            .lastPathComponent,
-                      !entry.storedFileName.contains("/"),
-                      !entry.storedFileName.contains("\\"),
-                      entry.summary.count <= 500,
-                      entry.mimeType.count <= 128,
-                      seenIDs.insert(entry.id).inserted,
-                      seenStored.insert(
-                          entry.storedFileName.lowercased()
-                      ).inserted,
-                      let file = onDisk[
-                          entry.storedFileName.lowercased()
-                      ] else {
-                    result.droppedCount += 1
-                    continue
-                }
-                guard result.entries.count < maxEntriesPerSpace,
-                      file.size <= maxTotalBytesPerSpace - total else {
-                    result.droppedCount += 1
-                    continue
-                }
-                var entry = entry
-                // Trust the bytes on disk for size, not the
-                // damaged manifest's claim.
-                entry.size = file.size
-                total += file.size
-                result.entries.append(entry)
-            }
-            return result
-        }
-        if let main = manifestEntries(manifestURL),
-           !main.entries.isEmpty {
-            return main
-        }
-        if Task.isCancelled { return SalvageResult() }
-        if let backup = manifestEntries(
-            manifestURL.appendingPathExtension("bak")
-        ), !backup.entries.isEmpty {
-            return backup
-        }
-        // Neither manifest yields a usable entry: rebuild
-        // from files/ itself. Stored names are UUID-based,
-        // so display names are unlovely but the bytes are
-        // rescued and renameable.
-        let scanned = onDisk.values.sorted {
-            $0.modified < $1.modified
-        }
-        var result = SalvageResult(droppedCount: scanDropped)
-        result.entries.reserveCapacity(
-            min(scanned.count, maxEntriesPerSpace)
-        )
-        var total: Int64 = 0
-        for file in scanned {
-            if Task.isCancelled { return SalvageResult() }
-            guard result.entries.count < maxEntriesPerSpace,
-                  file.size <= maxTotalBytesPerSpace - total else {
-                result.droppedCount += 1
-                continue
-            }
-            total += file.size
-            let storedName = file.url.lastPathComponent
-            let stem = (storedName as NSString).deletingPathExtension
-            let mime = mimeType(forFileName: storedName)
-            let kind = SharedFileKind.detect(
-                fileName: storedName, mimeType: mime
-            )
-            result.entries.append(SharedFileEntry(
-                id: UUID(uuidString: stem) ?? UUID(),
-                fileName: storedName,
-                storedFileName: storedName,
-                size: file.size,
-                kind: kind,
-                mimeType: mime,
-                summary: textSummary(fileURL: file.url, kind: kind),
-                sourceAccountID: nil,
-                sourceAccountName: nil,
-                createdAt: file.modified
-            ))
-        }
-        return result
+        return nil
     }
 
     /// One entry of a streamed stored ZIP: small in-memory bytes
@@ -3939,9 +1660,7 @@ final class SharedSpaceStore: ObservableObject {
             // Same duplicate-path refusal as ZipArchive's writer:
             // readers must never silently pick one entry's bytes
             // for another's name.
-            guard seenPaths.insert(
-                entry.path.lowercased().precomposedStringWithCanonicalMapping
-            ).inserted else {
+            guard seenPaths.insert(entry.path.lowercased()).inserted else {
                 return false
             }
         }
@@ -3959,7 +1678,6 @@ final class SharedSpaceStore: ObservableObject {
         var offset: Int64 = 0
         do {
             for entry in entries {
-                if Task.isCancelled { return false }
                 let nameBytes = [UInt8](entry.path.utf8)
                 let size: Int64
                 switch entry.source {
@@ -4007,10 +1725,6 @@ final class SharedSpaceStore: ObservableObject {
                     var copied: Int64 = 0
                     do {
                         while true {
-                            if Task.isCancelled {
-                                try? reader.close()
-                                return false
-                            }
                             let chunk = try reader.read(upToCount: 1 << 20) ?? Data()
                             if chunk.isEmpty { break }
                             copied += Int64(chunk.count)
@@ -4081,14 +1795,27 @@ final class SharedSpaceStore: ObservableObject {
     }
 
     // CRC-32 (IEEE), incremental so streamed entries never need
-    // their bytes held whole. Delegates to ZipArchive's
-    // slicing-by-8 implementation (the local copy was a per-byte
-    // loop over up to 512MB of export data).
+    // their bytes held whole. Same polynomial/table as ZipArchive.
+    private nonisolated static let crc32Table: [UInt32] = (0..<256).map { value in
+        var crc = UInt32(value)
+        for _ in 0..<8 {
+            crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1)
+        }
+        return crc
+    }
+
     private nonisolated static func crc32Update(
         _ crc: UInt32,
         _ data: Data
     ) -> UInt32 {
-        ZipArchive.crc32Update(crc, data)
+        var crc = crc
+        let table = crc32Table
+        data.withUnsafeBytes { buffer in
+            for byte in buffer {
+                crc = table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+            }
+        }
+        return crc
     }
 
     private nonisolated static func appendUInt16(
@@ -4125,24 +1852,15 @@ final class SharedSpaceStore: ObservableObject {
         var stagingDirectory: URL
 
         func discardStaging() {
-            // Up to 512MB of spilled files: deleting them on the
-            // caller's (main) actor froze the sheet dismissal.
-            // Staging directories are UUID-unique, so finishing
-            // in the background cannot touch a newer import.
-            let directory = stagingDirectory
-            Task.detached(priority: .utility) {
-                try? FileManager.default.removeItem(at: directory)
-            }
+            try? FileManager.default.removeItem(at: stagingDirectory)
         }
     }
 
-    enum SpaceImportError: Error, Equatable, Sendable {
-        case cancelled
+    enum SpaceImportError: Error, Equatable {
         case invalidArchive
         case tooLarge
         case missingFiles
         case saveFailed
-        case insufficientDisk
     }
 
     /// Root for per-import staging directories (archive copy plus
@@ -4154,7 +1872,7 @@ final class SharedSpaceStore: ObservableObject {
             .appendingPathComponent("SharedSpaceImportStaging", isDirectory: true)
     }
 
-    /// Deletes import staging directories older than an hour. A
+    /// Deletes import staging directories older than a day. A
     /// pending import cannot outlive the process (its sheet is
     /// gone after relaunch), so anything that old is orphaned.
     private nonisolated static func pruneImportStaging() {
@@ -4163,32 +1881,14 @@ final class SharedSpaceStore: ObservableObject {
         guard let names = try? fm.contentsOfDirectory(atPath: root.path) else {
             return
         }
-        // A pending import cannot outlive its process, and
-        // this prune only runs at launch: an hour-old staging
-        // tree is crash debris, while a fresh one may belong
-        // to an import started since launch.
-        let cutoff = Date().addingTimeInterval(-60 * 60)
+        let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
         for name in names {
-            // Only our UUID staging directories; anything else
-            // in the shared temp root is not ours to delete.
-            guard UUID(uuidString: name) != nil else { continue }
             let url = root.appendingPathComponent(name)
-            // Subtree activity, not just the staging root's
-            // mtime: extraction writes into files/, which does
-            // not touch the root, so the old check could prune
-            // a staging tree whose contents were still fresh.
-            // Identity + staleness are re-validated immediately
-            // before removal (age-gate race).
-            guard directoryIsStale(url, cutoff: cutoff) else {
-                continue
+            let attributes = try? fm.attributesOfItem(atPath: url.path)
+            let modified = (attributes?[.modificationDate] as? Date) ?? .distantPast
+            if modified < cutoff {
+                try? fm.removeItem(at: url)
             }
-            let identity = fileIdentity(of: url)
-            guard identity != nil,
-                  fileIdentity(of: url) == identity,
-                  directoryIsStale(url, cutoff: cutoff) else {
-                continue
-            }
-            try? fm.removeItem(at: url)
         }
     }
 
@@ -4220,7 +1920,6 @@ final class SharedSpaceStore: ObservableObject {
         defer { try? writer.close() }
         var total: Int64 = 0
         while true {
-            if Task.isCancelled { return .failure(.cancelled) }
             let chunk: Data?
             do {
                 chunk = try reader.read(
@@ -4245,32 +1944,33 @@ final class SharedSpaceStore: ObservableObject {
 
     /// Parses and validates an archive without committing anything.
     /// Safety limits: entries ≤500, single ≤256MB, file total
-    /// ≤512MB plus a manifest ≤8MB counted separately. The manifest
-    /// cap is enforced *during* extraction (declared size checked
-    /// from the header, produced bytes aborted past 8MB while
-    /// inflating), and every entry streams chunk-by-chunk to a
-    /// staging file, so peak memory is one chunk at any archive
-    /// size. Zip-slip rejected, referenced files must all be
-    /// present, no two manifest entries may resolve to the same
-    /// archive file, unreferenced payload files are rejected
-    /// instead of silently dropped, and a declared manifest size
-    /// must match the actual bytes.
+    /// ≤512MB plus a manifest ≤8MB counted separately (both
+    /// enforced inside `ZipArchive.read` before/during extraction
+    /// via a 512MB+8MB extracted cap, so a zip bomb never
+    /// materializes; the split below then rejects file bytes
+    /// over 512MB). Counting the manifest inside the 512MB made
+    /// a full-size own export un-re-importable. Zip-slip
+    /// rejected, referenced files must all be present, no two
+    /// manifest entries may resolve to the same archive file,
+    /// and a declared manifest size must match the actual bytes.
     ///
-    /// Disk: the picked file is stream-copied to staging (bounded,
-    /// chunked), extracted beside it, and only then is the archive
-    /// copy deleted -- peak is archive + extracted (over 1GB at
-    /// the caps), so each stage prechecks available space and
-    /// fails with `.insufficientDisk` before writing.
+    /// Memory: the picked file is stream-copied to a staging file
+    /// (bounded, chunked) and parsed through a memory mapping of
+    /// that own copy -- file-backed pages, not heap, and no other
+    /// app can truncate it under the mapping. `ZipArchive.read`
+    /// still materializes the extracted entries (bounded by the
+    /// caps above) for the duration of the parse; referenced
+    /// files are then spilled to staging files and the extracted
+    /// bytes released, so the returned pending import and the
+    /// later commit hold no file bytes at all. Any failure removes
+    /// the whole staging directory.
     nonisolated static func parseSpaceArchive(url: URL) -> Result<PendingSpaceImport, SpaceImportError> {
-        if Task.isCancelled { return .failure(.cancelled) }
         let fm = FileManager.default
         let staging = importStagingRoot
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let filesDirectory = staging
-            .appendingPathComponent("files", isDirectory: true)
         do {
             try fm.createDirectory(
-                at: filesDirectory,
+                at: staging.appendingPathComponent("files", isDirectory: true),
                 withIntermediateDirectories: true
             )
         } catch {
@@ -4279,32 +1979,8 @@ final class SharedSpaceStore: ObservableObject {
         var keepStaging = false
         defer {
             if !keepStaging {
-                // Up to ~1GB of staging: deleting it inline
-                // delayed the failure/cancel result by the
-                // whole unlink. UUID-unique directory, so
-                // finishing in the background is safe; launch
-                // pruning is the backstop.
-                let directory = staging
-                Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: directory)
-                }
+                try? fm.removeItem(at: staging)
             }
-        }
-        // Stage 1: copy the picked archive into staging (the
-        // mapping below must be of our own copy: no other app can
-        // truncate it under the mapping). Precheck its size --
-        // or the input cap when the size is unknown -- first.
-        let pickedSize = (try? url.resourceValues(
-            forKeys: [.fileSizeKey]
-        ))?.fileSize
-        if let pickedSize, pickedSize > ZipArchive.maxInputSize {
-            return .failure(.tooLarge)
-        }
-        guard hasAvailableSpace(
-            forBytes: Int64(pickedSize ?? ZipArchive.maxInputSize),
-            at: staging
-        ) else {
-            return .failure(.insufficientDisk)
         }
         let archiveURL = staging.appendingPathComponent("archive.zip")
         switch copyBoundedFile(
@@ -4315,216 +1991,79 @@ final class SharedSpaceStore: ObservableObject {
         case .failure(let error):
             return .failure(error)
         }
-        // Stage 2: header-only inspection of the mapped copy.
-        // Chooses the manifest and totals the declared extracted
-        // size before a single byte is inflated, so the manifest
-        // cap and the extraction disk precheck use real numbers.
-        let manifestCap = 8 * 1024 * 1024
-        let fileTotalCap: Int64 = 512 * 1024 * 1024
+        guard let data = try? Data(
+            contentsOf: archiveURL, options: [.mappedIfSafe]
+        ) else {
+            return .failure(.invalidArchive)
+        }
+        let archive: [ZipArchive.Entry]
         var limits = ZipArchive.ReadLimits()
-        limits.maxTotalSize = Int(fileTotalCap) + manifestCap
-        let extracted: [ZipArchive.ExtractedEntry]
-        let manifestPath: String
-        do {
-            guard let data = try? Data(
-                contentsOf: archiveURL, options: [.mappedIfSafe]
-            ) else {
-                return .failure(.invalidArchive)
-            }
-            let infos: [ZipArchive.EntryInfo]
-            switch ZipArchive.inspect(data: data, limits: limits) {
-            case .success(let value):
-                infos = value
-            case .failure(.cancelled):
-                return .failure(.cancelled)
-            case .failure(.tooLarge):
-                return .failure(.tooLarge)
-            case .failure(.invalid), .failure(.ioFailed):
-                return .failure(.invalidArchive)
-            }
-            // Exactly one manifest: the root `manifest.json` when
-            // present, otherwise a single nested one (legacy
-            // bundles wrap everything in a folder). A payload file
-            // that merely shares the name (`files/manifest.json`)
-            // stays a payload when the root manifest exists; two
-            // nested candidates with no root one are ambiguous.
-            if infos.contains(where: { $0.path == "manifest.json" }) {
-                manifestPath = "manifest.json"
-            } else {
-                let candidates = infos.filter {
-                    ($0.path as NSString).lastPathComponent == "manifest.json"
-                }
-                guard candidates.count == 1, let only = candidates.first else {
-                    return .failure(.invalidArchive)
-                }
-                manifestPath = only.path
-            }
-            var declaredFileTotal: Int64 = 0
-            for info in infos {
-                if info.path == manifestPath {
-                    guard info.uncompressedSize <= manifestCap else {
-                        return .failure(.tooLarge)
-                    }
-                } else {
-                    // Single-file cap reported from the header,
-                    // before extraction: previously a >256MB
-                    // entry was only refused at commit time,
-                    // after copying it through staging and into
-                    // the new space.
-                    guard Int64(info.uncompressedSize)
-                            <= maxFileSize else {
-                        return .failure(.tooLarge)
-                    }
-                    declaredFileTotal += Int64(info.uncompressedSize)
-                }
-            }
-            guard declaredFileTotal <= fileTotalCap else {
-                return .failure(.tooLarge)
-            }
-            guard hasAvailableSpace(
-                forBytes: declaredFileTotal + Int64(manifestCap),
-                at: staging
-            ) else {
-                return .failure(.insufficientDisk)
-            }
-            // Stage 3: stream every entry to its staging file. The
-            // manifest's 8MB cap is enforced on produced bytes
-            // while inflating, not after materializing it.
-            switch ZipArchive.extract(
-                data: data,
-                limits: limits,
-                to: filesDirectory,
-                entrySizeLimit: { path in
-                    // Produced-bytes cap per entry too, so a
-                    // header that understates its size aborts
-                    // during extraction, not at commit.
-                    path == manifestPath
-                        ? manifestCap : Int(maxFileSize)
-                }
-            ) {
-            case .success(let value):
-                extracted = value
-            case .failure(.cancelled):
-                return .failure(.cancelled)
-            case .failure(.tooLarge):
-                return .failure(.tooLarge)
-            case .failure(.ioFailed):
-                return .failure(.saveFailed)
-            case .failure(.invalid):
-                return .failure(.invalidArchive)
-            }
+        limits.maxTotalSize = 512 * 1024 * 1024 + 8 * 1024 * 1024
+        switch ZipArchive.read(data: data, limits: limits) {
+        case .success(let entries):
+            archive = entries
+        case .failure(.tooLarge):
+            return .failure(.tooLarge)
+        case .failure(.invalid):
+            return .failure(.invalidArchive)
         }
-        if Task.isCancelled { return .failure(.cancelled) }
-        // The archive copy has served its purpose (mapping released
-        // with `data` above); only the spilled files stay until
-        // commit or discard. Deleting it now halves the staging
-        // footprint while the binding sheet is up; backgrounded
-        // so a 560MB unlink does not delay the sheet.
-        Task.detached(priority: .utility) {
-            try? FileManager.default.removeItem(at: archiveURL)
-        }
-
-        var spilled: [String: (url: URL, size: Int64)] = [:]
-        var manifestURL: URL?
-        for entry in extracted {
-            if entry.path == manifestPath {
-                manifestURL = entry.url
-            } else {
-                spilled[entry.path] = (entry.url, Int64(entry.size))
-            }
-        }
-        guard let manifestURL,
-              let manifestData = ZipArchive.readBounded(
-                  url: manifestURL, limit: manifestCap
-              ),
-              let root = try? JSONSerialization.jsonObject(
-                  with: manifestData
-              ) as? [String: Any]
+        guard archive.count <= 501 else { return .failure(.tooLarge) }
+        guard let manifestEntry = archive.first(where: {
+            ($0.path as NSString).lastPathComponent == "manifest.json"
+        }), manifestEntry.data.count <= 8 * 1024 * 1024,
+              let root = try? JSONSerialization.jsonObject(with: manifestEntry.data) as? [String: Any]
         else {
             return .failure(.invalidArchive)
         }
-        // Manifest semantic validation: fields that are present
-        // must mean what our exporter writes. A version/kind from
-        // a newer format, a non-array entry list, or wrongly-typed
-        // fields are rejected instead of being silently defaulted
-        // into an empty or mis-bound space.
-        if let version = root["version"] {
-            guard let number = version as? NSNumber,
-                  CFGetTypeID(number as CFTypeRef) != CFBooleanGetTypeID(),
-                  number.intValue == 1,
-                  number.doubleValue == 1 else {
+        var total: Int64 = 0
+        for entry in archive {
+            if entry.path.contains("..") || entry.path.hasPrefix("/") {
                 return .failure(.invalidArchive)
             }
-        }
-        if let kind = root["kind"], (kind as? String) != "musespace" {
-            return .failure(.invalidArchive)
-        }
-        let rawEntries: [[String: Any]]
-        if let raw = root["entries"] ?? root["items"] ?? root["files"] {
-            guard let list = raw as? [Any] else {
-                return .failure(.invalidArchive)
+            if Int64(entry.data.count) > maxFileSize {
+                return .failure(.tooLarge)
             }
-            var parsed: [[String: Any]] = []
-            parsed.reserveCapacity(list.count)
-            for element in list {
-                guard let entry = element as? [String: Any] else {
-                    return .failure(.invalidArchive)
+            // Only the manifest itself is exempt from the file
+            // total (capped at 8MB above); every other entry,
+            // referenced or not, counts against 512MB.
+            if entry.path != manifestEntry.path {
+                total += Int64(entry.data.count)
+                if total > 512 * 1024 * 1024 {
+                    return .failure(.tooLarge)
                 }
-                parsed.append(entry)
             }
-            rawEntries = parsed
-        } else {
-            return .failure(.invalidArchive)
         }
-        guard rawEntries.count <= maxEntriesPerSpace else {
-            return .failure(.tooLarge)
-        }
-        let spaceObject: [String: Any]?
-        if let rawSpace = root["space"] {
-            guard let object = rawSpace as? [String: Any] else {
-                return .failure(.invalidArchive)
-            }
-            spaceObject = object
-        } else {
-            spaceObject = nil
-        }
-        if let rawName = spaceObject?["name"] ?? root["name"],
-           !(rawName is String) {
-            return .failure(.invalidArchive)
-        }
-        let rawSuggestedName = (spaceObject?["name"] as? String)
+        let spaceObject = root["space"] as? [String: Any]
+        let suggestedName = (spaceObject?["name"] as? String)
             ?? (root["name"] as? String)
             ?? "Shared Space"
-        let suggestedName = rawSuggestedName
-            .unicodeScalars
-            .filter { !CharacterSet.controlCharacters.contains($0) }
-            .map { Character($0) }
-            .reduce(into: "") { $0.append($1) }
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let colorHex = sanitizedColorHex(spaceObject?["colorHex"] as? String)
+        let colorHex = (spaceObject?["colorHex"] as? String) ?? AccountPalette.colors[4]
+        let rawEntries = (root["entries"] as? [[String: Any]])
+            ?? (root["items"] as? [[String: Any]])
+            ?? (root["files"] as? [[String: Any]])
+            ?? []
+        guard rawEntries.count <= maxEntriesPerSpace else { return .failure(.tooLarge) }
 
+        // Archive paths are already unique (ZipArchive rejects
+        // duplicates), so this map cannot silently pick a winner.
+        // Values are the extracted bytes themselves (no copies);
+        // they are released once the spill below completes.
+        var byPath: [String: Data] = [:]
+        byPath.reserveCapacity(archive.count)
+        for entry in archive where byPath[entry.path] == nil {
+            byPath[entry.path] = entry.data
+        }
         // Validate and resolve every manifest entry before
-        // committing to any of them, so an invalid archive
-        // imports nothing.
+        // spilling any bytes, so an invalid archive writes nothing.
         var resolved: [(displayName: String, path: String, summary: String, sourceAccountName: String?)] = []
         resolved.reserveCapacity(rawEntries.count)
         var resolvedPaths: Set<String> = []
         resolvedPaths.reserveCapacity(rawEntries.count)
         for raw in rawEntries {
-            if Task.isCancelled { return .failure(.cancelled) }
-            guard let name = raw["name"] as? String
-                    ?? raw["title"] as? String,
-                  let filePath = raw["file"] as? String
-                    ?? raw["path"] as? String,
-                  !name.isEmpty, !filePath.isEmpty,
-                  !filePath.contains(".."), !filePath.hasPrefix("/"),
-                  !filePath.contains("\\") else {
-                return .failure(.invalidArchive)
-            }
-            if let summary = raw["summary"], !(summary is String) {
-                return .failure(.invalidArchive)
-            }
-            if let source = raw["sourceAccountName"], !(source is String) {
+            let name = (raw["name"] as? String) ?? (raw["title"] as? String) ?? ""
+            let filePath = (raw["file"] as? String) ?? (raw["path"] as? String) ?? ""
+            guard !name.isEmpty, !filePath.isEmpty,
+                  !filePath.contains(".."), !filePath.hasPrefix("/") else {
                 return .failure(.invalidArchive)
             }
             // Exact path first. The bare-name fallback (legacy
@@ -4532,10 +2071,10 @@ final class SharedSpaceStore: ObservableObject {
             // only to bare names — never substitute a same-named
             // file from another directory for a missing path.
             let resolvedPath: String
-            if spilled[filePath] != nil {
+            if byPath[filePath] != nil {
                 resolvedPath = filePath
             } else if (filePath as NSString).lastPathComponent == filePath,
-                      spilled["files/\(filePath)"] != nil {
+                      byPath["files/\(filePath)"] != nil {
                 resolvedPath = "files/\(filePath)"
             } else {
                 return .failure(.missingFiles)
@@ -4543,26 +2082,13 @@ final class SharedSpaceStore: ObservableObject {
             // Two manifest entries resolving to one archive file
             // means one entry's real bytes are missing and the
             // other's would be duplicated under both names.
-            guard resolvedPaths.insert(
-                resolvedPath.lowercased()
-                    .precomposedStringWithCanonicalMapping
-            ).inserted,
-                  let spilledFile = spilled[resolvedPath] else {
+            guard resolvedPaths.insert(resolvedPath.lowercased()).inserted,
+                  let fileData = byPath[resolvedPath] else {
                 return .failure(.invalidArchive)
             }
-            guard spilledFile.size <= maxFileSize else {
-                return .failure(.tooLarge)
-            }
-            if let declared = raw["size"] {
-                guard let declaredSize = declared as? NSNumber,
-                      CFGetTypeID(declaredSize as CFTypeRef)
-                        != CFBooleanGetTypeID(),
-                      declaredSize.doubleValue
-                        == declaredSize.doubleValue.rounded(),
-                      declaredSize.int64Value >= 0,
-                      declaredSize.int64Value == spilledFile.size else {
-                    return .failure(.invalidArchive)
-                }
+            if let declaredSize = raw["size"] as? NSNumber,
+               declaredSize.int64Value != Int64(fileData.count) {
+                return .failure(.invalidArchive)
             }
             resolved.append((
                 displayName: sanitizedFileName(name),
@@ -4576,70 +2102,43 @@ final class SharedSpaceStore: ObservableObject {
                 }()
             ))
         }
-        // Payload files the manifest never references would be
-        // silently dropped by the import; reject instead, except
-        // known bundle metadata. (Our own export contains exactly
-        // the manifest plus the referenced files.)
-        let metadataNames: Set<String> = [
-            "readme_handoff.txt", "readme.txt", ".ds_store"
-        ]
-        for path in spilled.keys where !resolvedPaths.contains(
-            path.lowercased().precomposedStringWithCanonicalMapping
-        ) {
-            let base = (path as NSString).lastPathComponent.lowercased()
-            guard metadataNames.contains(base) else {
-                return .failure(.invalidArchive)
-            }
-        }
+        // Spill the referenced files to staging under index names
+        // (display names never become paths). Unreferenced archive
+        // entries are dropped with the extracted bytes. No fsync:
+        // staging is transient, and commit fsyncs the copies it
+        // lands in the space.
         var files: [(displayName: String, url: URL, size: Int64, summary: String, sourceAccountName: String?)] = []
         files.reserveCapacity(resolved.count)
         for (index, item) in resolved.enumerated() {
-            guard let spilledFile = spilled[item.path] else {
+            guard let fileData = byPath[item.path] else {
                 return .failure(.invalidArchive)
             }
-            let destination = filesDirectory
+            let destination = staging
+                .appendingPathComponent("files", isDirectory: true)
                 .appendingPathComponent("\(index)")
             do {
-                try fm.moveItem(at: spilledFile.url, to: destination)
+                try fileData.write(to: destination, options: [])
             } catch {
                 return .failure(.saveFailed)
             }
             files.append((
                 displayName: item.displayName,
                 url: destination,
-                size: spilledFile.size,
+                size: Int64(fileData.count),
                 summary: item.summary,
                 sourceAccountName: item.sourceAccountName
             ))
         }
+        // The archive copy has served its purpose; only the
+        // spilled files stay until commit or discard.
+        try? fm.removeItem(at: archiveURL)
         keepStaging = true
         return .success(PendingSpaceImport(
-            suggestedName: String(
-                (suggestedName.isEmpty ? "Shared Space" : suggestedName)
-                    .prefix(32)
-            ),
+            suggestedName: String(suggestedName.prefix(32)),
             colorHex: colorHex,
             files: files,
             stagingDirectory: staging
         ))
-    }
-
-    /// A manifest color is only trusted as exactly six hex digits
-    /// (the palette format); anything else falls back to the
-    /// default instead of being persisted verbatim.
-    private nonisolated static func sanitizedColorHex(
-        _ raw: String?
-    ) -> String {
-        guard let raw else { return AccountPalette.colors[4] }
-        let cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "#", with: "")
-            .uppercased()
-        guard cleaned.count == 6,
-              cleaned.allSatisfy({ $0.isHexDigit }) else {
-            return AccountPalette.colors[4]
-        }
-        return cleaned
     }
 
     /// Commits a parsed import as a brand-new space with the binding
@@ -4650,79 +2149,13 @@ final class SharedSpaceStore: ObservableObject {
     func commitSpaceImport(
         _ pending: PendingSpaceImport,
         name: String,
-        boundAccounts: [SharedSpace.BoundAccount],
-        liveAccountIDs: @escaping @MainActor () -> Set<UUID>
+        boundAccounts: [SharedSpace.BoundAccount]
     ) async -> Result<SharedSpace, SpaceImportError> {
-        guard let token = await acquireMutationLock() else {
-            return .failure(.cancelled)
-        }
-        let result = await commitSpaceImportImpl(
-            pending, name: name,
-            boundAccounts: boundAccounts,
-            liveAccountIDs: liveAccountIDs
-        )
-        releaseMutationLock(token)
-        return result
-    }
-
-    private func commitSpaceImportImpl(
-        _ pending: PendingSpaceImport,
-        name: String,
-        boundAccounts: [SharedSpace.BoundAccount],
-        liveAccountIDs: @escaping @MainActor () -> Set<UUID>
-    ) async -> Result<SharedSpace, SpaceImportError> {
-        if Task.isCancelled { return .failure(.cancelled) }
-        // Authorization freshness: the binding selection was
-        // made when the sheet opened; every bound account
-        // must still exist at commit time (and again before
-        // success below), or the import would lock the new
-        // space to dead accounts.
-        let liveAtStart = liveAccountIDs()
-        guard !boundAccounts.isEmpty,
-              boundAccounts.count <= 50,
-              boundAccounts.allSatisfy({
-                  liveAtStart.contains($0.id)
-              }) else {
-            return .failure(.saveFailed)
-        }
-        // Single-file / count / total caps before creating
-        // anything, so an oversized staged file is reported
-        // as tooLarge up front instead of after copying it
-        // into a half-built space that then rolls back.
-        guard pending.files.count <= Self.maxEntriesPerSpace,
-              pending.files.allSatisfy({
-                  $0.size >= 0 && $0.size <= Self.maxFileSize
-              }),
-              pending.files.reduce(Int64(0), { $0 + $1.size })
-                <= 512 * 1024 * 1024 else {
-            return .failure(.tooLarge)
-        }
-        // Commit copies every staged file into the space while
-        // staging is retained for retry: another up-to-512MB.
-        // Check it fits before creating anything (volume query
-        // off the main actor).
-        let commitTotal = pending.files.reduce(Int64(0)) { $0 + $1.size }
-        let root = rootDirectory
-        let fits = await Task.detached(priority: .userInitiated) {
-            SharedSpaceStore.hasAvailableSpace(
-                forBytes: commitTotal, at: root
-            )
-        }.value
-        if Task.isCancelled { return .failure(.cancelled) }
-        guard fits else {
-            return .failure(.insufficientDisk)
-        }
-        let space: SharedSpace
-        switch await createSpaceImpl(
+        guard let space = createSpace(
             name: name,
             colorHex: pending.colorHex,
             boundAccounts: boundAccounts
-        ) {
-        case .created(let created):
-            space = created
-        case .cancelled:
-            return .failure(.cancelled)
-        case .failed:
+        ) else {
             return .failure(.saveFailed)
         }
         // Each staged file is stream-copied (1MB chunks, fsynced)
@@ -4733,16 +2166,16 @@ final class SharedSpaceStore: ObservableObject {
         // failure still rolls the whole space back via
         // `deleteSpace`. Entry summaries are recomputed from the
         // bytes, as the old temp-file path did, rather than
-        // trusting the archive's summary field. The staged size
-        // is proven by the copy itself (`entry.size` must equal
-        // the validated size below), so no per-file stat runs on
-        // the main actor here.
-        var imported: [SharedFileEntry] = []
-        imported.reserveCapacity(pending.files.count)
+        // trusting the archive's summary field.
         for file in pending.files {
-            if Task.isCancelled {
-                _ = await deleteSpaceImpl(id: space.id, force: true)
-                return .failure(.cancelled)
+            // The staged bytes must still be exactly what parsing
+            // validated; a truncated staging file fails the whole
+            // import instead of landing as a short entry.
+            let attributes = try? fileManager.attributesOfItem(atPath: file.url.path)
+            guard let actualSize = attributes?[.size] as? NSNumber,
+                  actualSize.int64Value == file.size else {
+                deleteSpace(id: space.id)
+                return .failure(.saveFailed)
             }
             let result = await importEntry(
                 spaceID: space.id,
@@ -4754,68 +2187,18 @@ final class SharedSpaceStore: ObservableObject {
             )
             switch result {
             case .success(let entry) where entry.size == file.size:
-                imported.append(entry)
-            case .failure(let error):
-                // Rollback deletion is forced: it must land
-                // even when the commit task was cancelled.
-                // Staging is kept so the user can retry from
-                // the same sheet (unless the sheet is gone).
-                _ = await deleteSpaceImpl(id: space.id, force: true)
-                switch error {
-                case .cancelled:
-                    return .failure(.cancelled)
-                case .tooLarge:
-                    return .failure(.tooLarge)
-                case .insufficientDisk:
-                    return .failure(.insufficientDisk)
-                case .notBound, .spaceFull, .unreadable, .saveFailed:
-                    return .failure(.saveFailed)
-                }
-            case .success:
-                // A short copy (staging changed under the
-                // commit) is a failed import, not a smaller
-                // entry. Staging is kept for retry.
-                _ = await deleteSpaceImpl(id: space.id, force: true)
+                continue
+            case .success, .failure:
+                // A short copy (staging changed under the commit)
+                // is a failed import, not a smaller entry.
+                deleteSpace(id: space.id)
                 return .failure(.saveFailed)
             }
         }
-        // Deleted after the last file landed but before the
-        // manifest persist: persisting would recreate the
-        // directory and report success for a deleted space.
-        // `persistImportedEntries` re-validates before and
-        // after the queued write and rolls the batch back.
-        if !imported.isEmpty {
-            guard await persistImportedEntries(
-                imported, spaceID: space.id
-            ) else {
-                _ = await deleteSpaceImpl(id: space.id, force: true)
-                return .failure(
-                    Task.isCancelled ? .cancelled : .saveFailed
-                )
-            }
-        } else if Task.isCancelled {
-            _ = await deleteSpaceImpl(id: space.id, force: true)
-            return .failure(.cancelled)
-        }
-        guard self.space(id: space.id) != nil,
-              (entriesBySpace[space.id]?.count ?? -1)
-                == pending.files.count else {
-            _ = await deleteSpaceImpl(id: space.id, force: true)
-            return .failure(
-                Task.isCancelled ? .cancelled : .saveFailed
-            )
-        }
-        // Bound accounts deleted during the (possibly long)
-        // copy: roll back instead of committing a space
-        // locked to dead accounts.
-        let liveAtEnd = liveAccountIDs()
-        guard boundAccounts.allSatisfy({
-            liveAtEnd.contains($0.id)
-        }) else {
-            _ = await deleteSpaceImpl(id: space.id, force: true)
+        if !pending.files.isEmpty, !persistManifest(spaceID: space.id) {
+            deleteSpace(id: space.id)
             return .failure(.saveFailed)
         }
-        // Only a verified commit discards the staging files.
         pending.discardStaging()
         return .success(space)
     }
@@ -4835,14 +2218,7 @@ final class SharedSpaceStore: ObservableObject {
         let clean = sanitizedFileName(fileName)
         var candidate = clean
         var index = 2
-        // Duplicate key matches the reader's: case-folded and
-        // canonically composed, so two names differing only
-        // by normalization cannot produce an archive our own
-        // importer rejects as duplicate paths.
-        func key(_ name: String) -> String {
-            name.lowercased().precomposedStringWithCanonicalMapping
-        }
-        while usedNames.contains(key(candidate)) {
+        while usedNames.contains(candidate.lowercased()) {
             let ext = (clean as NSString).pathExtension
             let stem = (clean as NSString).deletingPathExtension
             candidate = ext.isEmpty
@@ -4850,7 +2226,7 @@ final class SharedSpaceStore: ObservableObject {
                 : "\(stem) (\(index)).\(ext)"
             index += 1
         }
-        usedNames.insert(key(candidate))
+        usedNames.insert(candidate.lowercased())
         return "files/\(candidate)"
     }
 
@@ -4868,25 +2244,10 @@ final class SharedSpaceStore: ObservableObject {
         while name.hasPrefix(".") {
             name.removeFirst()
         }
-        // Trailing dots/spaces are folded by some filesystems
-        // and rejected by our own ZIP reader: an export named
-        // "report. " must still re-import.
-        while name.hasSuffix(".") || name.hasSuffix(" ") {
-            name.removeLast()
-        }
         if name.isEmpty { name = "file" }
-        // Cap by UTF-8 bytes, not characters: a 120-character
-        // CJK/emoji name is up to 480 bytes, over the ZIP
-        // reader's 255-byte component limit, so our own
-        // export could not re-import.
-        if name.utf8.count > 200 {
+        if name.count > 120 {
             let ext = (name as NSString).pathExtension
-            var stem = (name as NSString).deletingPathExtension
-            let extBytes = ext.isEmpty ? 0 : ext.utf8.count + 1
-            while stem.utf8.count > 200 - extBytes, !stem.isEmpty {
-                stem.removeLast()
-            }
-            if stem.isEmpty { stem = "file" }
+            let stem = String((name as NSString).deletingPathExtension.prefix(100))
             name = ext.isEmpty ? stem : "\(stem).\(ext)"
         }
         return name
@@ -4951,506 +2312,5 @@ final class SharedSpaceStore: ObservableObject {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         return formatter.string(from: Date())
-    }
-}
-
-// MARK: - Background persist writer
-
-fileprivate struct SharedSpaceIndexFile: Codable, Sendable {
-    var version: Int
-    var enabled: Bool
-    var spaces: [SharedSpace]
-}
-
-fileprivate struct SharedSpaceManifestFile: Codable, Sendable {
-    var version: Int
-    var spaceID: UUID
-    var entries: [SharedFileEntry]
-}
-
-fileprivate enum SharedSpacePersistPayload: Sendable {
-    case index(SharedSpaceIndexFile)
-    case manifest(SharedSpaceManifestFile)
-
-    func encoded() -> Data? {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        // Compact: pretty-printing only inflates the
-        // serialize/fsync/re-parse cycle. Parsers read either
-        // form.
-        encoder.outputFormatting = [.sortedKeys]
-        switch self {
-        case .index(let value):
-            return try? encoder.encode(value)
-        case .manifest(let value):
-            return try? encoder.encode(value)
-        }
-    }
-
-    /// Whether `data` is a strictly valid current file of
-    /// this payload's type: right format version, right space
-    /// (manifests), within caps, no duplicate ids/names, and
-    /// every entry individually valid -- the same bar `load()`
-    /// applies. Mere decodability is not enough: a manifest
-    /// from a newer version, for another space, or with
-    /// entries `load()` would filter out (the degraded case)
-    /// used to count as "valid" here and was rotated over
-    /// `.bak`, destroying the only good backup. Anything
-    /// failing this bar is archived aside as corrupt and
-    /// `.bak` is preserved instead.
-    func isValidCurrentFile(_ data: Data) -> Bool {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        switch self {
-        case .index:
-            guard let index = try? decoder.decode(
-                SharedSpaceIndexFile.self, from: data
-            ), index.version == 1,
-               index.spaces.count <= SharedSpaceStore.maxSpaces,
-               Set(index.spaces.map(\.id)).count
-                == index.spaces.count else {
-                return false
-            }
-            return index.spaces.allSatisfy { space in
-                !space.name.isEmpty && space.name.count <= 32
-                    && Set(space.boundAccounts.map(\.id)).count
-                        == space.boundAccounts.count
-            }
-        case .manifest(let expected):
-            guard let manifest = try? decoder.decode(
-                SharedSpaceManifestFile.self, from: data
-            ), manifest.version == 1,
-               manifest.spaceID == expected.spaceID,
-               manifest.entries.count
-                <= SharedSpaceStore.maxEntriesPerSpace else {
-                return false
-            }
-            var seenIDs: Set<UUID> = []
-            var seenStored: Set<String> = []
-            return manifest.entries.allSatisfy { entry in
-                entry.size >= 0
-                    && entry.size <= SharedSpaceStore.maxFileSize
-                    && !entry.fileName.isEmpty
-                    && entry.fileName.count <= 255
-                    && entry.storedFileName
-                        == (entry.storedFileName as NSString)
-                            .lastPathComponent
-                    && !entry.storedFileName.contains("/")
-                    && !entry.storedFileName.contains("\\")
-                    && entry.summary.count <= 500
-                    && entry.mimeType.count <= 128
-                    && (entry.sourceAccountName?.count ?? 0) <= 64
-                    && seenIDs.insert(entry.id).inserted
-                    && seenStored.insert(
-                        entry.storedFileName.lowercased()
-                    ).inserted
-            }
-        }
-    }
-}
-
-/// Serial background writer for the index and manifests:
-/// encodes the snapshot, validates and rotates the previous
-/// committed file into `.bak`, fsyncs and renames, all off the
-/// main actor. Jobs run strictly FIFO in submission order with
-/// no coalescing, so checked callers can rely on an earlier
-/// manifest write landing before a later index write (space
-/// creation/deletion ordering).
-private final class SharedSpacePersistWriter: @unchecked Sendable {
-    private let queue = DispatchQueue(
-        label: "muselauncher.sharedspace-persist",
-        qos: .userInitiated
-    )
-    /// Queue-confined rotation state: last bytes committed per
-    /// file (keyed by size+mtime) and bytes last rotated into
-    /// each `.bak`.
-    private var committedCache: [URL: (size: Int, modified: Date, identity: String?, data: Data)] = [:]
-    /// Bytes last rotated into each `.bak`, with the backup
-    /// file's stat at that moment so a later skip can prove
-    /// the backup on disk is still that exact file.
-    private var lastBackup: [URL: (data: Data, size: Int, modified: Date, identity: String?)] = [:]
-
-    func submit(
-        payload: SharedSpacePersistPayload,
-        to url: URL,
-        completion: @escaping @Sendable (Bool) -> Void
-    ) {
-        queue.async {
-            completion(self.write(payload, to: url))
-        }
-    }
-
-    /// Drops cached rotation state for a deleted space's
-    /// manifest, in queue order after any of its queued writes.
-    func forget(_ url: URL) {
-        queue.async {
-            self.committedCache.removeValue(forKey: url)
-            self.lastBackup.removeValue(forKey: url)
-        }
-    }
-
-    private func write(
-        _ payload: SharedSpacePersistPayload,
-        to url: URL
-    ) -> Bool {
-        guard let data = payload.encoded() else { return false }
-        // Write dedupe: identical bytes already committed (stat
-        // proves the disk file is still that write) skip the
-        // .bak rotation and both fsyncs.
-        if let stat = Self.stat(of: url),
-           let cached = committedCache[url],
-           cached.size == stat.size, cached.modified == stat.modified,
-           cached.identity == stat.identity, stat.identity != nil,
-           cached.data == data {
-            return true
-        }
-        let fm = FileManager.default
-        do {
-            try fm.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            // Directory entries for a just-created containing
-            // directory must be durable too, not only the file
-            // entry atomicWrite syncs after its rename.
-            try Self.syncDirectoryThrowing(
-                url.deletingLastPathComponent()
-            )
-            try Self.syncDirectoryThrowing(
-                url.deletingLastPathComponent()
-                    .deletingLastPathComponent()
-            )
-            Self.pruneStaleTempFiles(for: url)
-            if fm.fileExists(atPath: url.path) {
-                // The bytes currently committed at `url`, when
-                // they still decode: the stat-verified cache, or
-                // a bounded read-back validated by decoding.
-                let committed: Data?
-                if let stat = Self.stat(of: url),
-                   let cached = committedCache[url],
-                   cached.size == stat.size,
-                   cached.modified == stat.modified,
-                   cached.identity == stat.identity,
-                   stat.identity != nil {
-                    committed = cached.data
-                } else if let onDisk = Self.readBounded(url),
-                          payload.isValidCurrentFile(onDisk) {
-                    committed = onDisk
-                } else {
-                    committed = nil
-                }
-                if let committed {
-                    // Skip re-writing a .bak only when it is
-                    // proven to still hold exactly these bytes:
-                    // recorded stat (size+mtime+identity) still
-                    // matches, or a bounded read-back compares
-                    // equal. Existence alone used to suffice, so
-                    // an externally truncated/replaced .bak was
-                    // trusted and the main write then destroyed
-                    // the last good copy.
-                    let backupURL = url.appendingPathExtension("bak")
-                    let backupAlreadyGood: Bool
-                    if let recorded = lastBackup[url],
-                       recorded.data == committed,
-                       let stat = Self.stat(of: backupURL),
-                       stat.size == recorded.size,
-                       stat.modified == recorded.modified,
-                       stat.identity == recorded.identity,
-                       stat.identity != nil {
-                        backupAlreadyGood = true
-                    } else if lastBackup[url] == nil,
-                              Self.readBounded(backupURL) == committed {
-                        backupAlreadyGood = true
-                    } else {
-                        backupAlreadyGood = false
-                    }
-                    if !backupAlreadyGood {
-                        // Independent copy, never a hard link:
-                        // a linked `.bak` shares the main file's
-                        // inode, so any in-place damage to main
-                        // (truncation, partial overwrite) would
-                        // corrupt the backup in the same instant
-                        // and leave nothing to fall back to.
-                        // `atomicWrite` writes the committed
-                        // bytes to a fresh temp inode, fsyncs
-                        // the data, renames it over `.bak` and
-                        // fsyncs the directory -- and all of
-                        // that lands before the main write
-                        // below, so a crash at any point leaves
-                        // either the old main or a durable,
-                        // independent backup of it.
-                        try Self.atomicWrite(
-                            committed,
-                            to: backupURL
-                        )
-                        // Record only after the backup write
-                        // (including its directory fsync) has
-                        // fully landed. A partial rotation
-                        // failure throws before the main write,
-                        // leaves main untouched, and the next
-                        // write re-rotates instead of trusting
-                        // a half-landed backup.
-                        if let stat = Self.stat(of: backupURL) {
-                            lastBackup[url] = (
-                                data: committed,
-                                size: stat.size,
-                                modified: stat.modified,
-                                identity: stat.identity
-                            )
-                        } else {
-                            lastBackup.removeValue(forKey: url)
-                        }
-                    }
-                } else {
-                    // Damaged main: archive it aside untouched
-                    // and preserve `.bak`, instead of rotating
-                    // the damage over the last good backup. If
-                    // the archive copy fails, the write is
-                    // refused rather than destroying the only
-                    // copy.
-                    let stamp = Int(Date().timeIntervalSince1970)
-                    let archive = url.appendingPathExtension(
-                        "corrupt-\(stamp)-\(UUID().uuidString.prefix(8))"
-                    )
-                    try Self.archiveCorruptCopy(
-                        from: url, to: archive
-                    )
-                    // Cap corrupt archives per file (newest 5):
-                    // every write against a damaged main added
-                    // another copy forever.
-                    let directory = url.deletingLastPathComponent()
-                    let prefix = url.lastPathComponent + ".corrupt-"
-                    if let names = try? fm.contentsOfDirectory(
-                        atPath: directory.path
-                    ) {
-                        let archives = names
-                            .filter { $0.hasPrefix(prefix) }
-                            .sorted {
-                                let a = (try? fm.attributesOfItem(
-                                    atPath: directory
-                                        .appendingPathComponent($0).path
-                                ))?[.modificationDate] as? Date
-                                    ?? .distantPast
-                                let b = (try? fm.attributesOfItem(
-                                    atPath: directory
-                                        .appendingPathComponent($1).path
-                                ))?[.modificationDate] as? Date
-                                    ?? .distantPast
-                                return a > b
-                            }
-                        for name in archives.dropFirst(5) {
-                            try? fm.removeItem(
-                                at: directory.appendingPathComponent(name)
-                            )
-                        }
-                    }
-                }
-            }
-            try Self.atomicWrite(data, to: url)
-            if let stat = Self.stat(of: url), stat.size == data.count {
-                committedCache[url] = (
-                    size: stat.size,
-                    modified: stat.modified,
-                    identity: stat.identity,
-                    data: data
-                )
-            } else {
-                committedCache.removeValue(forKey: url)
-            }
-            // Aged corrupt archives clear eventually (newest
-            // one kept): they used to accumulate forever once
-            // the cap-5 rotation stopped adding new ones.
-            Self.pruneAgedCorruptArchives(for: url)
-            return true
-        } catch {
-            // Unknown on-disk state (e.g. rename landed but the
-            // directory fsync failed): drop cached rotation
-            // state so the next write re-reads and re-validates
-            // from disk instead of trusting stale cache.
-            committedCache.removeValue(forKey: url)
-            lastBackup.removeValue(forKey: url)
-            return false
-        }
-    }
-
-    private static func stat(
-        of url: URL
-    ) -> (size: Int, modified: Date, identity: String?)? {
-        let attributes = try? FileManager.default
-            .attributesOfItem(atPath: url.path)
-        guard let size = (attributes?[.size] as? NSNumber)?.intValue,
-              let modified = attributes?[.modificationDate] as? Date else {
-            return nil
-        }
-        var identity: String?
-        if let device = (attributes?[.systemNumber] as? NSNumber)?
-                .uint64Value,
-           let inode = (attributes?[.systemFileNumber] as? NSNumber)?
-                .uint64Value {
-            identity = "\(device):\(inode)"
-        }
-        return (size: size, modified: modified, identity: identity)
-    }
-
-    /// Streams a damaged main file aside (temp + fsync +
-    /// rename + directory fsync), so a crash mid-archive
-    /// cannot leave a partial corrupt copy as the only record
-    /// before the main write replaces the original. Throws on
-    /// failure; the caller then refuses the write and `.bak`
-    /// stays preserved.
-    private static func archiveCorruptCopy(
-        from source: URL, to archive: URL
-    ) throws {
-        let fm = FileManager.default
-        let tmp = archive.appendingPathExtension(
-            "tmp-\(UUID().uuidString.prefix(8))"
-        )
-        do {
-            guard fm.createFile(atPath: tmp.path, contents: nil),
-                  let reader = try? FileHandle(forReadingFrom: source),
-                  let writer = try? FileHandle(forWritingTo: tmp)
-            else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            do {
-                while true {
-                    let chunk = try reader.read(upToCount: 1 << 20)
-                        ?? Data()
-                    if chunk.isEmpty { break }
-                    try writer.write(contentsOf: chunk)
-                }
-                try writer.synchronize()
-                try writer.close()
-                try reader.close()
-            } catch {
-                try? writer.close()
-                try? reader.close()
-                throw error
-            }
-            try fm.moveItem(at: tmp, to: archive)
-        } catch {
-            try? fm.removeItem(at: tmp)
-            throw error
-        }
-        try syncDirectoryThrowing(archive.deletingLastPathComponent())
-    }
-
-    /// Deletes `*.tmp-*` debris for this file older than a
-    /// minute. The writer is serial, so a temp that old
-    /// cannot belong to an in-flight write of this file.
-    private static func pruneStaleTempFiles(for url: URL) {
-        let fm = FileManager.default
-        let directory = url.deletingLastPathComponent()
-        let prefix = url.lastPathComponent + ".tmp-"
-        let cutoff = Date().addingTimeInterval(-60)
-        guard let names = try? fm.contentsOfDirectory(
-            atPath: directory.path
-        ) else { return }
-        for name in names where name.hasPrefix(prefix) {
-            let candidate = directory.appendingPathComponent(name)
-            let modified = (try? fm.attributesOfItem(
-                atPath: candidate.path
-            ))?[.modificationDate] as? Date
-            if let modified, modified < cutoff {
-                try? fm.removeItem(at: candidate)
-            }
-        }
-    }
-
-    /// Deletes corrupt archives for this file older than
-    /// 30 days, keeping the newest one for manual recovery.
-    private static func pruneAgedCorruptArchives(for url: URL) {
-        let fm = FileManager.default
-        let directory = url.deletingLastPathComponent()
-        let prefix = url.lastPathComponent + ".corrupt-"
-        let cutoff = Date().addingTimeInterval(-30 * 24 * 60 * 60)
-        guard let names = try? fm.contentsOfDirectory(
-            atPath: directory.path
-        ) else { return }
-        var archives: [(url: URL, modified: Date)] = []
-        for name in names where name.hasPrefix(prefix) {
-            let candidate = directory.appendingPathComponent(name)
-            let modified = (try? fm.attributesOfItem(
-                atPath: candidate.path
-            ))?[.modificationDate] as? Date ?? .distantPast
-            archives.append((candidate, modified))
-        }
-        archives.sort { $0.modified > $1.modified }
-        for archive in archives.dropFirst()
-        where archive.modified < cutoff {
-            try? fm.removeItem(at: archive.url)
-        }
-    }
-
-    /// Bounded read of the current file for rotation
-    /// validation: oversized files are rejected by stat
-    /// without being loaded whole.
-    private static func readBounded(_ url: URL) -> Data? {
-        let limit = 16 * 1024 * 1024
-        guard let stat = stat(of: url), stat.size <= limit,
-              let data = try? Data(contentsOf: url),
-              data.count <= limit else {
-            return nil
-        }
-        return data
-    }
-
-    /// Write-temp-fsync-rename, then fsync the containing
-    /// directory so the new directory entry itself survives a
-    /// crash. Directory fsync failure is thrown, not
-    /// swallowed: durability is exactly what this write
-    /// promises its caller. The temp entry is also synced
-    /// before the rename. Callers treat a throw as a failed
-    /// persist and roll back; the writer drops its cached
-    /// rotation state so the next write re-validates from
-    /// disk (the rename may already have landed).
-    private static func atomicWrite(_ data: Data, to url: URL) throws {
-        let fm = FileManager.default
-        let tmp = url.appendingPathExtension(
-            "tmp-\(UUID().uuidString.prefix(8))"
-        )
-        do {
-            guard fm.createFile(atPath: tmp.path, contents: nil) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            let handle = try FileHandle(forWritingTo: tmp)
-            do {
-                if !data.isEmpty {
-                    try handle.write(contentsOf: data)
-                }
-                try handle.synchronize()
-                try handle.close()
-            } catch {
-                try? handle.close()
-                throw error
-            }
-            try syncDirectoryThrowing(url.deletingLastPathComponent())
-            if fm.fileExists(atPath: url.path) {
-                _ = try fm.replaceItemAt(url, withItemAt: tmp)
-            } else {
-                try fm.moveItem(at: tmp, to: url)
-            }
-        } catch {
-            try? fm.removeItem(at: tmp)
-            throw error
-        }
-        try syncDirectoryThrowing(url.deletingLastPathComponent())
-    }
-
-    /// Directory fsync with a couple of immediate retries for
-    /// transient errors; the final failure propagates.
-    private static func syncDirectoryThrowing(
-        _ directory: URL
-    ) throws {
-        var lastError: Error = CocoaError(.fileWriteUnknown)
-        for _ in 0..<3 {
-            do {
-                try SharedSpaceStore.syncDirectoryThrowing(directory)
-                return
-            } catch {
-                lastError = error
-            }
-        }
-        throw lastError
     }
 }

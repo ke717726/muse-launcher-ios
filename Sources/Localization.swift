@@ -20,14 +20,8 @@ enum L10n {
         case .zh, .en:
             return mode
         case .system:
-            // First supported language in the user's list wins
-            // (e.g. [fr, zh-Hans] should still get Chinese).
-            for preferred in Locale.preferredLanguages {
-                let lower = preferred.lowercased()
-                if lower.hasPrefix("zh") { return .zh }
-                if lower.hasPrefix("en") { return .en }
-            }
-            return .en
+            let preferred = Locale.preferredLanguages.first ?? "en"
+            return preferred.lowercased().hasPrefix("zh") ? .zh : .en
         }
     }
 
@@ -54,12 +48,6 @@ enum L10n {
         "page_recycled": Entry(zh: "页面已回收，点按恢复", en: "Page was recycled; tap to restore"),
         "reload_now": Entry(zh: "重新加载", en: "Reload now"),
         "retry": Entry(zh: "重试", en: "Retry"),
-        "page_load_failed": Entry(zh: "页面加载失败", en: "Page failed to load"),
-        "page_load_failed_hint": Entry(
-            zh: "检查网络或代理后重试",
-            en: "Check your network or proxy, then retry"
-        ),
-        "dismiss": Entry(zh: "关闭提示", en: "Dismiss"),
         "load_blocked_proxy": Entry(
             zh: "代理不可用，已阻止加载（不会改走直连）",
             en: "Proxy unavailable; loading blocked (no direct fallback)"
@@ -67,22 +55,6 @@ enum L10n {
         "load_blocked_cookie": Entry(
             zh: "Cookie 未就绪，已阻止加载",
             en: "Cookies are not ready; loading blocked"
-        ),
-        "cookie_bypass_button": Entry(
-            zh: "忽略待恢复登录并继续",
-            en: "Ignore pending sign-in and continue"
-        ),
-        "cookie_bypass_title": Entry(
-            zh: "忽略待恢复登录？",
-            en: "Ignore pending sign-in?"
-        ),
-        "cookie_bypass_confirm": Entry(
-            zh: "删除并继续",
-            en: "Delete and continue"
-        ),
-        "cookie_bypass_message": Entry(
-            zh: "将删除这条无法恢复的待恢复登录记录并加载页面，之后可能需要重新登录。",
-            en: "The unrecoverable pending sign-in record will be deleted and the page will load. You may need to sign in again."
         ),
         // Downloads
         "download_failed": Entry(zh: "下载失败", en: "Download failed"),
@@ -111,14 +83,6 @@ enum L10n {
         "delete_account_message": Entry(
             zh: "该账号的登录状态、Cookie 和网页数据都会被删除，此操作不可恢复。",
             en: "This account's sign-in state, cookies and web data will be deleted. This cannot be undone."
-        ),
-        "delete_accounts_title": Entry(
-            zh: "删除这 %@ 个账号？",
-            en: "Delete these %@ accounts?"
-        ),
-        "delete_accounts_message": Entry(
-            zh: "以下账号的登录状态、Cookie 和网页数据都会被删除，此操作不可恢复：",
-            en: "The sign-in state, cookies and web data of these accounts will be deleted. This cannot be undone:"
         ),
         "search_accounts": Entry(zh: "搜索名称或标签", en: "Search name or tag"),
         "no_matching_accounts": Entry(zh: "没有匹配的账号", en: "No matching accounts"),
@@ -275,34 +239,6 @@ enum L10n {
         "export_saved": Entry(zh: "已保存到文件。", en: "Saved to Files."),
         "export_save_failed": Entry(zh: "保存失败，文件未保存。请重试或用下方分享按钮。", en: "Save failed; the file was not saved. Retry or use the share button below."),
         "password_too_long": Entry(zh: "密码过长，最多 1024 个字符", en: "Password is too long (max 1024 characters)"),
-        "import_empty": Entry(
-            zh: "导入文件中没有账号，未导入任何内容。",
-            en: "The import file contains no accounts; nothing was imported."
-        ),
-        "import_failed": Entry(
-            zh: "导入失败，未导入任何账号。请确认设备存储空间充足后重试。",
-            en: "Import failed; no accounts were imported. Check free storage and retry."
-        ),
-        "import_avatar_dropped": Entry(
-            zh: "以下账号的头像未能导入（过大、格式不支持或写入失败），账号资料已保留：",
-            en: "These accounts' avatars could not be imported (too large, unsupported format, or write failure); the profiles were kept:"
-        ),
-        "export_avatar_dropped": Entry(
-            zh: "以下账号的头像未包含在导出文件中（文件缺失、过大、格式不支持或超过总上限）：",
-            en: "These accounts' avatars are not in the export file (missing, too large, unsupported format, or over the total limit):"
-        ),
-        "export_cookies_trimmed": Entry(
-            zh: "以下账号的部分 Cookie 因数量/大小上限未包含在导出文件中（登录 Cookie 已保留）：",
-            en: "Some cookies of these accounts were left out of the export due to count/size limits (the sign-in cookie was kept):"
-        ),
-        "export_proxy_invalid": Entry(
-            zh: "以下账号的代理配置无效，导出文件中未包含其代理（强制代理标记已保留，导入后仍会阻止加载）：",
-            en: "These accounts have an invalid proxy; no proxy was exported for them (the force-proxy flag was kept, so loading stays blocked after import):"
-        ),
-        "export_name_clipped": Entry(
-            zh: "以下账号的名称超过 16 字，导出时已截断：",
-            en: "These account names exceed 16 characters and were truncated in the export:"
-        ),
         // Proxy (phase 2)
         "proxy_enabled": Entry(zh: "启用代理", en: "Use proxy"),
         "proxy_scheme": Entry(zh: "协议", en: "Protocol"),
@@ -319,26 +255,7 @@ enum L10n {
             en: "The proxy applies to this account only; saving rebuilds its page. The password is kept in the Keychain, not the account file, and is included in encrypted credential exports. If the proxy is unreachable the app will not silently go direct. HTTPS means TLS to the proxy server. Force proxy is kept for other platforms; iOS has no loopback bypass control."
         ),
         "proxy_password_save_failed": Entry(zh: "代理密码保存到钥匙串失败，请重试", en: "Failed to save the proxy password to the Keychain; please retry"),
-        "proxy_invalid_imported": Entry(
-            zh: "以下账号的代理配置无效，已保留配置并阻止其加载（不会改走直连），请编辑修复：",
-            en: "These accounts have an invalid proxy configuration; it was kept and their loading is blocked (no direct fallback). Please edit and fix:"
-        ),
-        "proxy_invalid_blocked": Entry(
-            zh: "代理无效，已阻止加载（不会直连）",
-            en: "Invalid proxy; loading blocked (no direct fallback)"
-        ),
-        "proxy_invalid_blocked_names": Entry(
-            zh: "以下账号的代理配置无效或强制代理但未配置，已保留配置并阻止其加载（不会改走直连），请编辑修复：",
-            en: "These accounts have an invalid proxy, or force proxy without one configured; the configuration was kept and loading is blocked (no direct fallback). Please edit and fix:"
-        ),
-        "proxy_password_cleared_names": Entry(
-            zh: "以下账号的代理密码与主机配置不一致（可能因保存中断），已清除密码以防错配，请重新填写：",
-            en: "These accounts had a proxy password inconsistent with the host configuration (possibly an interrupted save); the password was cleared to avoid mispairing. Please re-enter it:"
-        ),
-        "proxy_password_cleared_host_change": Entry(
-            zh: "代理端点（协议/主机/端口/用户名）已变更，原端点的密码未沿用到新端点，已清除。如需使用请重新填写密码。",
-            en: "The proxy endpoint (scheme/host/port/username) changed; the old endpoint's password was not carried over to the new endpoint and has been cleared. Re-enter it if needed."
-        ),
+        "proxy_invalid_imported": Entry(zh: "导入文件中有无效的代理配置，已忽略该代理", en: "The import contained an invalid proxy configuration, which was ignored"),
         "proxy_on": Entry(zh: "代理开", en: "Proxy on"),
         "proxy_off": Entry(zh: "代理关", en: "Proxy off"),
         "edit_proxy": Entry(zh: "编辑代理", en: "Edit proxy"),
@@ -385,115 +302,6 @@ enum L10n {
         "proxy_stage_exit_ip_failed": Entry(zh: "② 出口 IP 失败（%@）✗", en: "② Exit IP failed (%@) ✗"),
         "proxy_stage_muse_ok": Entry(zh: "③ muse.ai 可达 ✓", en: "③ muse.ai reachable ✓"),
         "proxy_stage_muse_failed": Entry(zh: "③ muse.ai 不可达 ✗", en: "③ muse.ai unreachable ✗"),
-        "proxy_scheme_note": Entry(
-            zh: "HTTPS 指先与代理服务器建立 TLS，再在其中发 CONNECT；多数服务商说的「HTTPS 代理」其实是供 HTTPS 网站用的普通 HTTP CONNECT 代理，应选 HTTP。只有服务商明确说明代理本身走 TLS 时才选 HTTPS。",
-            en: "HTTPS means TLS to the proxy server first, with CONNECT inside it. Most providers' \"HTTPS proxy\" is actually a plain HTTP CONNECT proxy for HTTPS sites — choose HTTP for that. Choose HTTPS only when the provider explicitly says the proxy itself uses TLS."
-        ),
-        "proxy_password_host_changed": Entry(
-            zh: "代理端点（协议/主机/端口/用户名）已变更，密码框里仍是旧端点的密码，不会发给新端点。请重新填写新端点的密码，或清除旧密码后再保存/测试。",
-            en: "The proxy endpoint (scheme/host/port/username) changed and the password field still holds the old endpoint's password; it will not be sent to the new endpoint. Enter the new endpoint's password, or clear the old one, before saving or testing."
-        ),
-        "proxy_password_clear_old": Entry(zh: "清除旧密码", en: "Clear old password"),
-        "proxy_password_unavailable": Entry(
-            zh: "无法从钥匙串读取已保存的代理密码（读取失败不等于没有密码）。已阻止保存和测试，不会当作无密码使用；请重试读取，或明确重新输入密码。",
-            en: "The saved proxy password could not be read from the Keychain (a failed read is not the same as no password). Saving and testing are blocked and it will not be treated as empty; retry the read, or explicitly re-enter the password."
-        ),
-        "proxy_password_retry": Entry(zh: "重试读取密码", en: "Retry reading password"),
-        "proxy_password_reenter": Entry(zh: "重新输入密码", en: "Re-enter password"),
-        "proxy_error_idn_host": Entry(
-            zh: "主机含非 ASCII 字符（国际化域名），请改填 punycode 形式（xn-- 开头）。",
-            en: "The host contains non-ASCII characters (an internationalized domain); enter its punycode form (starting with xn--) instead."
-        ),
-        "proxy_error_username_too_long": Entry(
-            zh: "代理用户名过长，最多 256 个字符",
-            en: "Proxy username is too long (max 256 characters)"
-        ),
-        "proxy_error_unsupported_scheme": Entry(
-            zh: "不支持该代理协议，只支持 http / https / socks5",
-            en: "Unsupported proxy protocol; use http, https, or socks5"
-        ),
-        "proxy_error_stored_invalid": Entry(
-            zh: "已保存的代理配置无效，已阻止加载（不会改走直连），请编辑修复。",
-            en: "The saved proxy configuration is invalid; loading is blocked (no direct fallback). Please edit and fix it."
-        ),
-        "proxy_health_label": Entry(zh: "代理状态", en: "Proxy status"),
-        "proxy_health_not_configured": Entry(zh: "未配置代理", en: "No proxy configured"),
-        "proxy_health_untested": Entry(zh: "已配置，尚未测试", en: "Configured, not tested yet"),
-        "proxy_health_usable": Entry(zh: "可用", en: "Usable"),
-        "proxy_health_direct_match": Entry(
-            zh: "出口与直连相同，代理可能未生效",
-            en: "Exit matches direct; the proxy may not be taking effect"
-        ),
-        "proxy_health_unusable": Entry(zh: "不可用", en: "Unusable"),
-        "proxy_health_blocked": Entry(
-            zh: "已被拦截，加载已阻止",
-            en: "Blocked; loading is withheld"
-        ),
-        "proxy_stage_tcp_failed_continue": Entry(
-            zh: "① 代理端口不通，继续检查出口 IP 与 muse.ai…",
-            en: "① Proxy port unreachable; still checking exit IP and muse.ai…"
-        ),
-        "proxy_stage_exit_ip_unknown": Entry(
-            zh: "② 出口 IP 未知（回显服务无响应，继续检查 muse.ai）",
-            en: "② Exit IP unknown (echo services did not answer; still checking muse.ai)"
-        ),
-        "proxy_stage_direct_ip": Entry(
-            zh: "② 直连出口 IP %@",
-            en: "② Direct exit IP %@"
-        ),
-        "proxy_stage_direct_match": Entry(
-            zh: "⚠ 代理出口与直连相同（%@），代理可能未生效",
-            en: "⚠ Proxy exit matches direct (%@); the proxy may not be taking effect"
-        ),
-        "proxy_stage_muse_blocked": Entry(
-            zh: "③ muse.ai 返回 %@，已被拦截（403/407）✗",
-            en: "③ muse.ai returned %@; blocked (403/407) ✗"
-        ),
-        "proxy_stage_cancelled": Entry(zh: "测试已取消", en: "Test cancelled"),
-        "proxy_test_cancel": Entry(zh: "取消测试", en: "Cancel test"),
-        "proxy_disable_confirm_title": Entry(zh: "关闭代理？", en: "Turn off the proxy?"),
-        "proxy_disable_confirm_message": Entry(
-            zh: "关闭并保存后，钥匙串中保存的代理密码会被删除，该账号将不再经代理连接；之后重新启用需要重新填写密码。",
-            en: "After turning it off and saving, the proxy password saved in the Keychain will be deleted and this account will no longer connect through the proxy; re-enabling it later means entering the password again."
-        ),
-        "proxy_disable_confirm_action": Entry(
-            zh: "关闭代理并删除密码",
-            en: "Turn off and delete password"
-        ),
-        "avatar_pick_failed": Entry(
-            zh: "头像图片读取失败，请换一张再试。",
-            en: "Could not read that avatar image; please pick another."
-        ),
-        "dataP1_avatar_too_large": Entry(
-            zh: "头像图片超过 128MB 上限，未设置，请换一张再试。",
-            en: "That avatar image exceeds the 128 MB limit and was not set; please pick another."
-        ),
-        "page_recovering": Entry(zh: "页面正在恢复…", en: "Page is recovering…"),
-        "proxy_blocked": Entry(
-            zh: "代理被拦截，加载已阻止",
-            en: "Proxy blocked; loading withheld"
-        ),
-        "safari_proxy_warning_title": Entry(
-            zh: "在 Safari 打开将绕过代理",
-            en: "Opening in Safari bypasses the proxy"
-        ),
-        "safari_proxy_warning_message": Entry(
-            zh: "Safari 不使用该账号的代理和登录隔离：会暴露你的真实出口 IP，并且是未登录状态。确定要继续吗？",
-            en: "Safari does not use this account's proxy or sign-in isolation: it will expose your real exit IP and open signed out. Continue anyway?"
-        ),
-        "safari_open_anyway": Entry(zh: "仍在 Safari 打开", en: "Open in Safari anyway"),
-        "space_insufficient_disk": Entry(
-            zh: "设备存储空间不足，操作未执行。请清理空间后重试。",
-            en: "Not enough free storage on this device; nothing was done. Free up space and retry."
-        ),
-        "space_export_too_large": Entry(
-            zh: "导出内容超过安全上限，未导出。请减少空间内文件后重试。",
-            en: "The export exceeds the safety limit; nothing was exported. Remove some files from the space and retry."
-        ),
-        "space_export_missing_file": Entry(
-            zh: "空间内有文件缺失或无法读取，未导出。",
-            en: "A file in this space is missing or unreadable; nothing was exported."
-        ),
         // Task board
         "task_board": Entry(zh: "任务面板", en: "Task board"),
         "task_board_enabled": Entry(zh: "启用任务面板", en: "Enable task board"),
@@ -580,10 +388,6 @@ enum L10n {
         ),
         "backup_keep_frozen": Entry(zh: "保持暂停", en: "Keep paused"),
         "save_failed": Entry(zh: "保存失败，修改未生效", en: "Save failed; changes were not applied"),
-        "groups_threads_corrupt_notice": Entry(
-            zh: "工作组或对话记录数据损坏，已保留原始数据留底（未清零覆盖），当前列表可能不完整。",
-            en: "Work-group or thread-record data was corrupted; the original data was preserved aside instead of being overwritten, and the current list may be incomplete."
-        ),
         // Shared spaces
         "shared_spaces": Entry(zh: "共享空间", en: "Shared Spaces"),
         "space_enabled": Entry(zh: "启用共享空间", en: "Enable shared spaces"),
@@ -636,7 +440,6 @@ enum L10n {
         "space_import_done": Entry(zh: "导入完成", en: "Import complete"),
         "space_import_partial": Entry(zh: "部分导入成功：", en: "Partially imported: "),
         "space_import_failed": Entry(zh: "导入失败，文件无法读取", en: "Import failed; the file could not be read"),
-        "space_operation_cancelled": Entry(zh: "操作已取消", en: "Operation cancelled"),
         "space_file_too_large": Entry(zh: "文件超过 256MB 上限，未导入", en: "File exceeds the 256 MB limit and was not imported"),
         "space_full": Entry(zh: "空间文件数已达上限", en: "This space has reached its file limit"),
         "space_not_bound": Entry(zh: "当前账号不在该空间的绑定名单内，操作未执行", en: "The current account is not bound to this space; nothing was done"),
@@ -652,17 +455,9 @@ enum L10n {
         ),
         "space_degraded": Entry(zh: "空间数据损坏", en: "Space data damaged"),
         "space_degraded_note": Entry(
-            zh: "该空间的清单文件损坏，文件保留在磁盘上；为避免覆盖旧条目索引，导入、重命名、删除文件和普通导出已暂停，损坏的清单与备份原样保留。可修复/重建索引、导出挽救包，或删除整个空间。",
-            en: "This space's manifest is damaged and its files remain on disk. To avoid overwriting the old entry index, importing, renaming, deleting files and normal exporting are paused, and the damaged manifest and its backup are preserved untouched. Repair/rebuild the index, export a salvage bundle, or delete the whole space."
+            zh: "该空间的清单文件损坏，文件保留在磁盘上但暂不显示，导出已暂停；新增文件会重建清单，损坏的清单会另存保留、不会覆盖备份。",
+            en: "This space's manifest is damaged. Files remain on disk but are hidden and export is paused; adding a file rebuilds the manifest, archiving the damaged copy aside without overwriting the backup."
         ),
-        "space_repair": Entry(zh: "修复/重建索引", en: "Repair / rebuild index"),
-        "space_repair_confirm_title": Entry(zh: "修复这个空间？", en: "Repair this space?"),
-        "space_repair_confirm_message": Entry(
-            zh: "将从清单、清单备份或磁盘上的文件重建条目索引；损坏的清单会被另存保留，备份不会被覆盖。无法确认归属的文件可能不会出现在列表中，可先导出挽救包再修复。",
-            en: "The entry index will be rebuilt from the manifest, its backup, or the files on disk. The damaged manifest is archived aside and the backup is not overwritten. Files that cannot be identified may not reappear; export a salvage bundle first if unsure."
-        ),
-        "space_repair_done": Entry(zh: "修复完成，恢复文件数：", en: "Repair complete; files recovered: "),
-        "space_salvage_export": Entry(zh: "导出挽救包", en: "Export salvage bundle"),
         "space_preview": Entry(zh: "预览", en: "Preview"),
         "space_share": Entry(zh: "分享", en: "Share"),
         "space_share_file": Entry(zh: "分享文件", en: "Share file"),
@@ -795,7 +590,6 @@ enum L10n {
         "workflow_parse_empty_node": Entry(zh: "有子任务标题或说明为空", en: "A subtask has an empty title or instructions"),
         "workflow_parse_bad_dependency": Entry(zh: "依赖引用不存在或指向自己", en: "Dependency references a missing node or itself"),
         "workflow_parse_cycle": Entry(zh: "子任务图存在环", en: "The subtask graph contains a cycle"),
-        "workflow_parse_field_too_long": Entry(zh: "有子任务字段过长", en: "A subtask field is too long"),
         "workflow_poison_empty": Entry(zh: "产出为空，已隔离，未向下游传播", en: "Empty output isolated; not propagated downstream"),
         "workflow_poison_oversized": Entry(zh: "产出过长，已隔离，未向下游传播", en: "Oversized output isolated; not propagated downstream"),
         "workflow_poison_error_marker": Entry(zh: "产出疑似错误信息，已隔离，未向下游传播", en: "Output looks like an error message; isolated, not propagated"),

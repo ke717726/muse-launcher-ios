@@ -4,15 +4,6 @@ import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// First-wins de-duplication by identity for list rendering:
-/// duplicate ids from a corrupt store must not reach ForEach
-/// (SwiftUI identity collisions drop/mix rows).
-private func dedupedByID<T: Identifiable>(_ items: [T]) -> [T]
-where T.ID: Hashable {
-    var seen: Set<T.ID> = []
-    return items.filter { seen.insert($0.id).inserted }
-}
-
 /// Shared-space list: every space with its locked binding, plus
 /// create and .musespace.zip import entry points.
 struct SharedSpaceListView: View {
@@ -28,10 +19,6 @@ struct SharedSpaceListView: View {
     @State private var showingZipImporter = false
     @State private var notice: String?
     @State private var isWorking = false
-    /// Saved handle for the zip-parse task: previously the
-    /// task was fire-and-forget, so leaving the page could
-    /// not cancel a multi-hundred-MB parse.
-    @State private var workTask: Task<Void, Never>?
 
     var body: some View {
         let accountsByID = Dictionary(
@@ -40,33 +27,12 @@ struct SharedSpaceListView: View {
         )
         return NavigationStack {
             Group {
-                if !spaceStore.isLoaded {
-                    // Background launch load still running:
-                    // never flash a false empty list (or let a
-                    // create race the not-yet-loaded index).
-                    VStack(spacing: 12) {
-                        ProgressView()
-                        Text(store.t("working"))
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if spaceStore.spaces.isEmpty {
+                if spaceStore.spaces.isEmpty {
                     emptyView
                 } else {
                     List {
-                        if spaceStore.indexRecoveredFromBackup
-                            || !spaceStore.recoveredSpaceIDs.isEmpty {
-                            Section {
-                                Label(
-                                    "共享空间数据已从备份恢复，请核对文件列表。 / Shared-space data was recovered from backup; please check the file list.",
-                                    systemImage: "exclamationmark.triangle.fill"
-                                )
-                                .font(.footnote)
-                                .foregroundColor(.orange)
-                            }
-                        }
                         Section {
-                            ForEach(dedupedByID(spaceStore.spaces)) { space in
+                            ForEach(spaceStore.spaces) { space in
                                 NavigationLink {
                                     SharedSpaceDetailView(
                                         store: store,
@@ -111,18 +77,10 @@ struct SharedSpaceListView: View {
             }
             .overlay {
                 if isWorking {
-                    VStack(spacing: 10) {
-                        ProgressView(store.t("working"))
-                        Button(store.t("cancel"), role: .cancel) {
-                            workTask?.cancel()
-                        }
-                    }
-                    .padding()
-                    .glassSurface(cornerRadius: 16)
+                    ProgressView(store.t("working"))
+                        .padding()
+                        .glassSurface(cornerRadius: 16)
                 }
-            }
-            .onDisappear {
-                workTask?.cancel()
             }
             .sheet(isPresented: $showingCreate) {
                 SharedSpaceCreateView(store: store, spaceStore: spaceStore)
@@ -209,8 +167,7 @@ struct SharedSpaceListView: View {
                     .foregroundColor(.secondary)
             }
             Spacer()
-            if spaceStore.degradedSpaceIDs.contains(space.id)
-                || spaceStore.recoveredSpaceIDs.contains(space.id) {
+            if spaceStore.degradedSpaceIDs.contains(space.id) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundColor(.orange)
                     .accessibilityLabel(store.t("space_degraded"))
@@ -223,11 +180,10 @@ struct SharedSpaceListView: View {
         _ space: SharedSpace,
         accountsByID: [UUID: Account]
     ) -> String {
-        let names = space.boundAccounts.prefix(50).map { bound in
+        let names = space.boundAccounts.map { bound in
             accountsByID[bound.id]?.displayName ?? bound.name
         }
-        return store.t("space_bound_to")
-            + String(names.joined(separator: ", ").prefix(512))
+        return store.t("space_bound_to") + names.joined(separator: ", ")
     }
 
     /// Shared formatter: the class-method convenience builds a
@@ -240,7 +196,7 @@ struct SharedSpaceListView: View {
     }()
 
     static func byteText(_ bytes: Int64) -> String {
-        byteFormatter.string(fromByteCount: max(bytes, 0))
+        byteFormatter.string(fromByteCount: bytes)
     }
 
     // MARK: Zip import
@@ -260,28 +216,9 @@ struct SharedSpaceListView: View {
     }
 
     private func handlePickedZip(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            if (error as NSError).code != NSUserCancelledError {
-                notice = store.t("space_import_invalid")
-            }
-            return
-        case .success(let urls):
-            guard let url = urls.first else {
-                notice = store.t("space_import_invalid")
-                return
-            }
-            handlePickedZip(url)
-        }
-    }
-
-    private func handlePickedZip(_ url: URL) {
-        guard !isWorking else {
-            notice = store.t("working")
-            return
-        }
+        guard case .success(let urls) = result, let url = urls.first else { return }
         isWorking = true
-        workTask = Task { @MainActor in
+        Task { @MainActor in
             defer { isWorking = false }
             // Security-scoped access is balanced on the main actor
             // around the detached work below; the scope stays held
@@ -298,18 +235,9 @@ struct SharedSpaceListView: View {
             // below runs on it. The archive bytes are never loaded
             // whole into memory, and the pending import holds
             // staging file URLs, not data.
-            // Cancellable detached parse: cancelling the page
-            // task reaches the copy/extraction loops instead
-            // of the parse running to completion unseen.
-            let parsed = await SharedSpaceStore.runCancellableDetached {
+            let parsed = await Task.detached(priority: .userInitiated) {
                 SharedSpaceStore.parseSpaceArchive(url: url)
-            }
-            if Task.isCancelled {
-                if case .success(let pending) = parsed {
-                    pending.discardStaging()
-                }
-                return
-            }
+            }.value
             switch parsed {
             case .success(let pending):
                 pendingBox = PendingBox(value: pending)
@@ -319,12 +247,8 @@ struct SharedSpaceListView: View {
                 notice = store.t("space_import_missing")
             case .failure(.saveFailed):
                 notice = store.t("save_failed")
-            case .failure(.insufficientDisk):
-                notice = store.t("space_insufficient_disk")
             case .failure(.invalidArchive):
                 notice = store.t("space_import_invalid")
-            case .failure(.cancelled):
-                notice = store.t("space_operation_cancelled")
             }
         }
     }
@@ -350,25 +274,16 @@ struct SharedSpaceCreateView: View {
     /// for a cancelled import.
     @State private var committedImport = false
     @State private var notice: String?
-    /// Saved handle for the create/commit task so the cancel
-    /// button (and page disappearance) can actually stop it;
-    /// it used to be fire-and-forget.
-    @State private var workTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
             Form {
                 Section(store.t("name")) {
                     TextField(store.t("space_name_placeholder"), text: $name)
-                        .onChange(of: name) { _, newValue in
-                            if newValue.count > 64 {
-                                name = String(newValue.prefix(64))
-                            }
-                        }
                     colorPicker
                 }
                 Section {
-                    ForEach(dedupedByID(store.accounts)) { account in
+                    ForEach(store.accounts) { account in
                         Button {
                             toggle(account.id)
                         } label: {
@@ -416,14 +331,9 @@ struct SharedSpaceCreateView: View {
             }
             .overlay {
                 if isWorking {
-                    VStack(spacing: 10) {
-                        ProgressView(store.t("working"))
-                        Button(store.t("cancel"), role: .cancel) {
-                            workTask?.cancel()
-                        }
-                    }
-                    .padding()
-                    .glassSurface(cornerRadius: 16)
+                    ProgressView(store.t("working"))
+                        .padding()
+                        .glassSurface(cornerRadius: 16)
                 }
             }
             // A commit streams from the staging files; dismissing
@@ -433,12 +343,11 @@ struct SharedSpaceCreateView: View {
             .interactiveDismissDisabled(isWorking)
             .onAppear {
                 if let pendingImport, name.isEmpty {
-                    name = String(pendingImport.suggestedName.prefix(32))
+                    name = pendingImport.suggestedName
                     colorHex = pendingImport.colorHex
                 }
             }
             .onDisappear {
-                workTask?.cancel()
                 // Cancelled import: its spilled staging files are
                 // nobody else's to clean up. A committed import
                 // already discarded them; a failed commit keeps
@@ -505,51 +414,29 @@ struct SharedSpaceCreateView: View {
         guard !bound.isEmpty else { return }
         if let pendingImport {
             isWorking = true
-            workTask = Task { @MainActor in
+            Task { @MainActor in
                 defer { isWorking = false }
                 let result = await spaceStore.commitSpaceImport(
                     pendingImport,
                     name: name,
-                    boundAccounts: bound,
-                    liveAccountIDs: { Set(store.accounts.map(\.id)) }
+                    boundAccounts: bound
                 )
                 switch result {
                 case .success:
                     committedImport = true
                     dismiss()
-                case .failure(.insufficientDisk):
-                    notice = store.t("space_insufficient_disk")
-                case .failure(.tooLarge):
-                    notice = store.t("space_import_too_large")
-                case .failure(.missingFiles):
-                    notice = store.t("space_import_missing")
-                case .failure(.invalidArchive):
-                    notice = store.t("space_import_invalid")
-                case .failure(.saveFailed):
+                case .failure:
                     notice = store.t("save_failed")
-                case .failure(.cancelled):
-                    notice = store.t("space_operation_cancelled")
                 }
             }
+        } else if spaceStore.createSpace(
+            name: name,
+            colorHex: colorHex,
+            boundAccounts: bound
+        ) != nil {
+            dismiss()
         } else {
-            isWorking = true
-            let spaceName = name
-            let spaceColor = colorHex
-            workTask = Task { @MainActor in
-                defer { isWorking = false }
-                switch await spaceStore.createSpaceOutcome(
-                    name: spaceName,
-                    colorHex: spaceColor,
-                    boundAccounts: bound
-                ) {
-                case .created:
-                    dismiss()
-                case .cancelled:
-                    notice = store.t("space_operation_cancelled")
-                case .failed:
-                    notice = store.t("save_failed")
-                }
-            }
+            notice = store.t("save_failed")
         }
     }
 }
@@ -585,30 +472,6 @@ struct SharedSpaceDetailView: View {
     @State private var feedEntryIDs: [UUID]?
     @State private var notice: String?
     @State private var isWorking = false
-    @State private var showingRepairConfirm = false
-    /// Handles for every async operation this page starts
-    /// (imports, export, rename, delete, repair). They used
-    /// to be fire-and-forget `Task`s, so leaving the page
-    /// cancelled nothing and heavy work ran to completion
-    /// unseen. All are cancelled on disappear and from the
-    /// working overlay's cancel button.
-    @State private var workTasks: [UUID: Task<Void, Never>] = [:]
-
-    private func runTracked(
-        _ operation: @escaping @MainActor () async -> Void
-    ) {
-        let id = UUID()
-        let task = Task { @MainActor in
-            await operation()
-            workTasks.removeValue(forKey: id)
-        }
-        workTasks[id] = task
-    }
-
-    private func cancelWorkTasks() {
-        for task in workTasks.values { task.cancel() }
-        workTasks.removeAll()
-    }
 
     private var space: SharedSpace? {
         spaceStore.space(id: spaceID)
@@ -699,16 +562,10 @@ struct SharedSpaceDetailView: View {
                     } else {
                         ProgressView(store.t("working"))
                     }
-                    Button(store.t("cancel"), role: .cancel) {
-                        cancelWorkTasks()
-                    }
                 }
                 .padding()
                 .glassSurface(cornerRadius: 16)
             }
-        }
-        .onDisappear {
-            cancelWorkTasks()
         }
         .fileImporter(
             isPresented: $showingFileImporter,
@@ -753,71 +610,26 @@ struct SharedSpaceDetailView: View {
             set: { if !$0 { renamingEntry = nil } }
         )) {
             TextField(store.t("name"), text: $renameText)
-                .onChange(of: renameText) { _, newValue in
-                    if newValue.count > 512 {
-                        renameText = String(newValue.prefix(512))
-                    }
-                }
             Button(store.t("cancel"), role: .cancel) { renamingEntry = nil }
             Button(store.t("save")) {
-                let trimmedRename = renameText
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmedRename.isEmpty || trimmedRename.count > 255 {
-                    // Explicit failure, not a silent no-op.
-                    notice = store.t("save_failed")
-                } else if let renamingEntry {
-                    let entryID = renamingEntry.id
-                    let newName = trimmedRename
-                    runTracked {
-                        switch await spaceStore.renameEntryOutcome(
-                            spaceID: spaceID,
-                            entryID: entryID,
-                            name: newName
-                        ) {
-                        case .success:
-                            break
-                        case .cancelled:
-                            notice = store.t(
-                                "space_operation_cancelled"
-                            )
-                        case .failed:
-                            notice = store.t("save_failed")
-                        }
-                    }
+                if let renamingEntry {
+                    _ = spaceStore.renameEntry(
+                        spaceID: spaceID,
+                        entryID: renamingEntry.id,
+                        name: renameText
+                    )
                 }
                 renamingEntry = nil
             }
         }
         .alert(store.t("space_rename"), isPresented: $showingRenameSpace) {
             TextField(store.t("name"), text: $spaceNameText)
-                .onChange(of: spaceNameText) { _, newValue in
-                    if newValue.count > 64 {
-                        spaceNameText = String(newValue.prefix(64))
-                    }
-                }
             Button(store.t("cancel"), role: .cancel) {}
             Button(store.t("save")) {
                 // Re-check at action time: the acting account may
                 // have changed while the alert was up.
                 guard !isLocked else { return }
-                let newName = spaceNameText
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !newName.isEmpty, newName.count <= 32 else {
-                    notice = store.t("save_failed")
-                    return
-                }
-                runTracked {
-                    switch await spaceStore.renameSpaceOutcome(
-                        id: spaceID, name: newName
-                    ) {
-                    case .success:
-                        break
-                    case .cancelled:
-                        notice = store.t("space_operation_cancelled")
-                    case .failed:
-                        notice = store.t("save_failed")
-                    }
-                }
+                _ = spaceStore.renameSpace(id: spaceID, name: spaceNameText)
             }
         }
         .confirmationDialog(
@@ -830,22 +642,8 @@ struct SharedSpaceDetailView: View {
         ) {
             Button(store.t("delete"), role: .destructive) {
                 if let deletingEntry {
-                    let entryID = deletingEntry.id
-                    selection.remove(entryID)
-                    runTracked {
-                        switch await spaceStore.deleteEntryOutcome(
-                            spaceID: spaceID, entryID: entryID
-                        ) {
-                        case .success:
-                            break
-                        case .cancelled:
-                            notice = store.t(
-                                "space_operation_cancelled"
-                            )
-                        case .failed:
-                            notice = store.t("save_failed")
-                        }
-                    }
+                    spaceStore.deleteEntry(spaceID: spaceID, entryID: deletingEntry.id)
+                    selection.remove(deletingEntry.id)
                 }
                 deletingEntry = nil
             }
@@ -858,39 +656,12 @@ struct SharedSpaceDetailView: View {
         ) {
             Button(store.t("delete"), role: .destructive) {
                 guard !isLocked else { return }
-                runTracked {
-                    // Only leave the space once the deletion is
-                    // durable; a failed persist keeps the space
-                    // and says so instead of dismissing as if
-                    // it were deleted. A cancelled deletion is
-                    // reported as cancelled, not save failure.
-                    switch await spaceStore.deleteSpaceOutcome(
-                        id: spaceID
-                    ) {
-                    case .success:
-                        dismiss()
-                    case .cancelled:
-                        notice = store.t("space_operation_cancelled")
-                    case .failed:
-                        notice = store.t("save_failed")
-                    }
-                }
+                spaceStore.deleteSpace(id: spaceID)
+                dismiss()
             }
             Button(store.t("cancel"), role: .cancel) {}
         } message: {
             Text(store.t("space_delete_message"))
-        }
-        .confirmationDialog(
-            store.t("space_repair_confirm_title"),
-            isPresented: $showingRepairConfirm,
-            titleVisibility: .visible
-        ) {
-            Button(store.t("space_repair")) {
-                repairDegradedSpace()
-            }
-            Button(store.t("cancel"), role: .cancel) {}
-        } message: {
-            Text(store.t("space_repair_confirm_message"))
         }
         .alert(store.t("shared_spaces"), isPresented: Binding(
             get: { notice != nil },
@@ -980,47 +751,10 @@ struct SharedSpaceDetailView: View {
         List(selection: $selection) {
             Section {
                 boundHeader(space, accountsByID: accountsByID)
-                if spaceStore.recoveredSpaceIDs.contains(spaceID) {
-                    Label(
-                        "此空间的文件索引已从备份恢复，请核对文件列表。 / This space's file index was recovered from backup; please check the file list.",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .font(.footnote)
-                    .foregroundColor(.orange)
-                }
-                if let saveError = spaceStore.saveError {
-                    Label(store.t(saveError), systemImage: "exclamationmark.triangle")
-                        .font(.footnote)
-                        .foregroundColor(.orange)
-                }
                 if spaceStore.degradedSpaceIDs.contains(spaceID) {
                     Label(store.t("space_degraded_note"), systemImage: "exclamationmark.triangle")
                         .font(.footnote)
                         .foregroundColor(.orange)
-                    // Repair / salvage exit: a degraded space
-                    // used to offer only whole-space deletion.
-                    // Locked spaces keep files hidden, so the
-                    // actions appear only when usable/orphaned.
-                    if !locked {
-                        Button {
-                            showingRepairConfirm = true
-                        } label: {
-                            Label(
-                                store.t("space_repair"),
-                                systemImage: "wrench.and.screwdriver"
-                            )
-                        }
-                        .disabled(isWorking)
-                        Button {
-                            exportSalvageZip()
-                        } label: {
-                            Label(
-                                store.t("space_salvage_export"),
-                                systemImage: "square.and.arrow.up"
-                            )
-                        }
-                        .disabled(isWorking)
-                    }
                 }
             }
             if locked {
@@ -1031,7 +765,7 @@ struct SharedSpaceDetailView: View {
                         Text(store.t("space_locked_message"))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
-                        ForEach(dedupedByID(live)) { account in
+                        ForEach(live) { account in
                             Button {
                                 onSelectAccount(account)
                             } label: {
@@ -1060,7 +794,7 @@ struct SharedSpaceDetailView: View {
                         Text(store.t("space_no_files"))
                             .foregroundColor(.secondary)
                     } else {
-                        ForEach(dedupedByID(entries)) { entry in
+                        ForEach(entries) { entry in
                             entryRow(entry, locked: locked, orphaned: orphaned)
                                 .tag(entry.id)
                         }
@@ -1075,11 +809,7 @@ struct SharedSpaceDetailView: View {
         _ space: SharedSpace,
         accountsByID: [UUID: Account]
     ) -> some View {
-        var seenBoundIDs: Set<UUID> = []
-        let uniqueBound = space.boundAccounts.filter {
-            seenBoundIDs.insert($0.id).inserted
-        }
-        return VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "lock.fill")
                     .font(.caption)
@@ -1090,7 +820,7 @@ struct SharedSpaceDetailView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 8) {
-                    ForEach(uniqueBound, id: \.id) { bound in
+                    ForEach(space.boundAccounts, id: \.id) { bound in
                         let live = accountsByID[bound.id]
                         HStack(spacing: 6) {
                             if let live {
@@ -1164,7 +894,7 @@ struct SharedSpaceDetailView: View {
                 .foregroundColor(.accentColor)
                 .frame(width: 30)
             VStack(alignment: .leading, spacing: 3) {
-                Text(String(entry.fileName.prefix(512)))
+                Text(entry.fileName)
                     .font(.body)
                     .lineLimit(2)
                 Text(entrySubtitle(entry))
@@ -1172,7 +902,7 @@ struct SharedSpaceDetailView: View {
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                 if !entry.summary.isEmpty {
-                    Text(String(entry.summary.prefix(1_000)))
+                    Text(entry.summary)
                         .font(.caption2)
                         .foregroundColor(.secondary)
                         .lineLimit(2)
@@ -1249,7 +979,7 @@ struct SharedSpaceDetailView: View {
             Self.entryDateFormatter.string(from: entry.createdAt)
         ]
         if let source = entry.sourceAccountName, !source.isEmpty {
-            parts.append(String(source.prefix(128)))
+            parts.append(source)
         }
         return parts.joined(separator: " · ")
     }
@@ -1293,11 +1023,6 @@ struct SharedSpaceDetailView: View {
             VStack(spacing: 12) {
                 TextEditor(text: $draftText)
                     .frame(minHeight: 200)
-                    .onChange(of: draftText) { _, newValue in
-                        if newValue.count > 1_000_000 {
-                            draftText = String(newValue.prefix(1_000_000))
-                        }
-                    }
                     .overlay {
                         RoundedRectangle(cornerRadius: 8)
                             .stroke(Color.secondary.opacity(0.3))
@@ -1341,7 +1066,7 @@ struct SharedSpaceDetailView: View {
         NavigationStack {
             List {
                 Section {
-                    ForEach(dedupedByID(live)) { account in
+                    ForEach(live) { account in
                         Button {
                             let ids = feedEntryIDs ?? []
                             feedEntryIDs = nil
@@ -1389,124 +1114,34 @@ struct SharedSpaceDetailView: View {
     }
 
     private func exportZip() {
-        guard !isLocked, !isWorking else { return }
+        guard !isLocked else { return }
         // Snapshot the acting/live accounts at tap time; the store
         // re-checks them against the binding before exporting.
         let actingAccountID = actingAccount?.id
-        let liveAccountIDs: @MainActor () -> Set<UUID> = { Set(store.accounts.map(\.id)) }
+        let liveAccountIDs = Set(store.accounts.map(\.id))
         isWorking = true
-        runTracked {
+        Task { @MainActor in
             defer { isWorking = false }
-            switch await spaceStore.exportSpaceZipAsync(
+            if let url = await spaceStore.exportSpaceZipAsync(
                 spaceID: spaceID,
                 actingAccountID: actingAccountID,
                 liveAccountIDs: liveAccountIDs
             ) {
-            case .success(let url):
                 shareBox = ShareBox(url: url)
-            case .failure(.insufficientDisk):
-                notice = store.t("space_insufficient_disk")
-            case .failure(.tooLarge):
-                notice = store.t("space_export_too_large")
-            case .failure(.missingFile):
-                notice = store.t("space_export_missing_file")
-            case .failure(.degraded):
-                notice = store.t("space_degraded_note")
-            case .failure(.notAllowed):
-                notice = store.t("space_not_bound")
-            case .failure(.cancelled):
-                notice = store.t("space_operation_cancelled")
-            case .failure(.saveFailed):
-                notice = store.t("save_failed")
-            }
-        }
-    }
-
-    private func repairDegradedSpace() {
-        guard !isLocked, !isWorking else { return }
-        let actingAccountID = actingAccount?.id
-        let liveAccountIDs: @MainActor () -> Set<UUID> = { Set(store.accounts.map(\.id)) }
-        isWorking = true
-        runTracked {
-            defer { isWorking = false }
-            switch await spaceStore.repairDegradedSpace(
-                spaceID: spaceID,
-                actingAccountID: actingAccountID,
-                liveAccountIDs: liveAccountIDs
-            ) {
-            case .success(let count):
-                notice = "\(store.t("space_repair_done")) \(count)"
-                if let saveError = spaceStore.saveError {
-                    notice = (notice ?? "") + "\n" + store.t(saveError)
-                }
-            case .failure(.cancelled):
-                notice = store.t("space_operation_cancelled")
-            case .failure(.notAllowed):
-                notice = store.t("space_not_bound")
-            case .failure(.notDegraded):
-                notice = store.t("space_degraded_note")
-            case .failure(.saveFailed):
-                notice = store.t("save_failed")
-            }
-        }
-    }
-
-    private func exportSalvageZip() {
-        guard !isLocked, !isWorking else { return }
-        let actingAccountID = actingAccount?.id
-        let liveAccountIDs: @MainActor () -> Set<UUID> = { Set(store.accounts.map(\.id)) }
-        isWorking = true
-        runTracked {
-            defer { isWorking = false }
-            switch await spaceStore.exportDegradedSalvageZipAsync(
-                spaceID: spaceID,
-                actingAccountID: actingAccountID,
-                liveAccountIDs: liveAccountIDs
-            ) {
-            case .success(let url):
-                shareBox = ShareBox(url: url)
-            case .failure(.insufficientDisk):
-                notice = store.t("space_insufficient_disk")
-            case .failure(.tooLarge):
-                notice = store.t("space_export_too_large")
-            case .failure(.missingFile):
-                notice = store.t("space_export_missing_file")
-            case .failure(.degraded):
-                notice = store.t("space_degraded_note")
-            case .failure(.notAllowed):
-                notice = store.t("space_not_bound")
-            case .failure(.cancelled):
-                notice = store.t("space_operation_cancelled")
-            case .failure(.saveFailed):
+            } else {
                 notice = store.t("save_failed")
             }
         }
     }
 
     private func handlePickedFiles(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            if (error as NSError).code != NSUserCancelledError {
-                notice = store.t("space_import_failed")
-            }
-            return
-        case .success(let urls):
-            guard !urls.isEmpty else { return }
-            handlePickedFiles(urls)
-        }
-    }
-
-    private func handlePickedFiles(_ urls: [URL]) {
-        guard !isWorking else {
-            notice = store.t("working")
-            return
-        }
+        guard case .success(let urls) = result, !urls.isEmpty else { return }
         guard let actingAccount, actingIsBound else {
             notice = store.t("space_not_bound")
             return
         }
         isWorking = true
-        runTracked {
+        Task { @MainActor in
             defer { isWorking = false }
             let outcome = await spaceStore.importFiles(
                 spaceID: spaceID,
@@ -1518,144 +1153,49 @@ struct SharedSpaceDetailView: View {
     }
 
     private func importPhotos(_ items: [PhotosPickerItem]) {
-        guard !isWorking else {
-            notice = store.t("working")
-            return
-        }
         guard let actingAccount, actingIsBound else {
             notice = store.t("space_not_bound")
             return
         }
         isWorking = true
-        runTracked {
+        Task { @MainActor in
             defer { isWorking = false }
             var imported = 0
-            var firstError: SharedSpaceStore.ImportError?
-            var wasCancelled = false
             for (index, item) in items.enumerated() {
-                // Batch cancellation stops the loop: previously
-                // a cancelled batch kept loading and importing
-                // every remaining photo.
-                if Task.isCancelled {
-                    wasCancelled = true
-                    break
-                }
-                // File-backed transferable, like video: bytes
-                // stream file-to-file, and the transferable's
-                // bounded copy refuses anything over the 256MB
-                // import cap (or that cannot fit on disk)
-                // before copying it whole into temp storage.
-                let photo: PickedPhoto
-                do {
-                    guard let loaded = try await item.loadTransferable(
-                        type: PickedPhoto.self
-                    ) else {
-                        if firstError == nil { firstError = .unreadable }
-                        continue
-                    }
-                    photo = loaded
-                } catch is CancellationError {
-                    wasCancelled = true
-                    break
-                } catch let error as PickedMediaError {
-                    if firstError == nil {
-                        firstError = error.importError
-                    }
-                    continue
-                } catch {
-                    if Task.isCancelled {
-                        wasCancelled = true
-                        break
-                    }
-                    if firstError == nil { firstError = .unreadable }
+                guard let data = try? await item.loadTransferable(type: Data.self),
+                      !data.isEmpty else {
                     continue
                 }
-                // Header sniff off the main actor.
-                let photoURL = photo.url
-                let ext = await Task.detached(priority: .userInitiated) {
-                    Self.imageExtension(forFileAt: photoURL)
-                }.value
-                if Task.isCancelled {
-                    Task.detached(priority: .utility) {
-                        try? FileManager.default.removeItem(at: photoURL)
-                    }
-                    wasCancelled = true
-                    break
-                }
+                let ext = Self.imageExtension(for: data)
                 let name = "photo-\(Self.stamp())-\(index + 1).\(ext)"
-                let result = await spaceStore.importOneFile(
+                let result = await spaceStore.importData(
                     spaceID: spaceID,
-                    sourceURL: photo.url,
+                    data: data,
                     displayName: name,
-                    sourceAccount: actingAccount
+                    actingAccount: actingAccount
                 )
-                // Unlinking up to 256MB off the main actor.
-                Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: photoURL)
-                }
-                switch result {
-                case .success:
-                    imported += 1
-                case .failure(.cancelled):
-                    wasCancelled = true
-                case .failure(let error):
-                    if firstError == nil { firstError = error }
-                }
-                if wasCancelled || Task.isCancelled {
-                    wasCancelled = true
-                    break
-                }
+                if case .success = result { imported += 1 }
             }
-            if wasCancelled {
-                notice = store.t("space_operation_cancelled")
-            } else if imported > 0 {
-                reportImport(.success(imported), requested: items.count)
-            } else {
-                notice = importErrorText(firstError ?? .unreadable)
-            }
+            reportImport(
+                imported > 0 ? .success(imported) : .failure(.unreadable),
+                requested: items.count
+            )
         }
     }
 
     private func importVideo(_ item: PhotosPickerItem) {
-        guard !isWorking else {
-            notice = store.t("working")
-            return
-        }
         guard let actingAccount, actingIsBound else {
             notice = store.t("space_not_bound")
             return
         }
         isWorking = true
-        runTracked {
+        Task { @MainActor in
             defer { isWorking = false }
-            let movie: PickedMovie
-            do {
-                guard let loaded = try await item.loadTransferable(
-                    type: PickedMovie.self
-                ) else {
-                    notice = store.t("space_import_failed")
-                    return
-                }
-                movie = loaded
-            } catch is CancellationError {
-                notice = store.t("space_operation_cancelled")
-                return
-            } catch let error as PickedMediaError {
-                // Explicit cap/disk refusal from the bounded
-                // copy, not a generic import failure.
-                notice = importErrorText(error.importError)
-                return
-            } catch {
+            guard let movie = try? await item.loadTransferable(type: PickedMovie.self) else {
                 notice = store.t("space_import_failed")
                 return
             }
-            let movieURL = movie.url
-            defer {
-                // Unlinking up to 256MB off the main actor.
-                Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: movieURL)
-                }
-            }
+            defer { try? FileManager.default.removeItem(at: movie.url) }
             var name = movie.url.lastPathComponent
             if (name as NSString).pathExtension.isEmpty {
                 name += ".mov"
@@ -1676,60 +1216,21 @@ struct SharedSpaceDetailView: View {
     }
 
     private func pasteFromClipboard() {
-        // Binding first: never read the pasteboard for an
-        // account that cannot use this space anyway.
-        guard let actingAccount, actingIsBound else {
-            notice = store.t("space_not_bound")
-            return
-        }
-        guard !isWorking else {
-            notice = store.t("working")
-            return
-        }
-        // Take the pasteboard's UTF-8 bytes directly: reading
-        // `.string` and re-encoding it made two whole-paste copies
-        // on the main actor before any size check. The store
-        // size-checks the bytes first, then writes chunked off
-        // the main actor.
-        guard let data = UIPasteboard.general.data(
-            forPasteboardType: UTType.utf8PlainText.identifier
-        ), !data.isEmpty,
-           // Bounded main-actor scan only: a huge whitespace
-           // paste must not be scanned whole here; the store
-           // re-checks the full bytes off the main actor.
-           data.count > (1 << 20)
-            || data.contains(where: { $0 > 0x20 }) else {
+        guard let text = UIPasteboard.general.string,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             notice = store.t("space_clipboard_empty")
             return
         }
-        isWorking = true
-        runTracked {
-            defer { isWorking = false }
-            let result = await spaceStore.importPastedData(
-                spaceID: spaceID,
-                data: data,
-                actingAccount: actingAccount
-            )
-            switch result {
-            case .success:
-                notice = store.t("space_import_done")
-            case .failure(let error):
-                notice = importErrorText(error)
-            }
-        }
+        importText(text)
     }
 
     private func importText(_ text: String) {
-        guard !isWorking else {
-            notice = store.t("working")
-            return
-        }
         guard let actingAccount, actingIsBound else {
             notice = store.t("space_not_bound")
             return
         }
         isWorking = true
-        runTracked {
+        Task { @MainActor in
             defer { isWorking = false }
             let result = await spaceStore.importPastedText(
                 spaceID: spaceID,
@@ -1761,13 +1262,11 @@ struct SharedSpaceDetailView: View {
 
     private func importErrorText(_ error: SharedSpaceStore.ImportError) -> String {
         switch error {
-        case .cancelled: return store.t("space_operation_cancelled")
         case .notBound: return store.t("space_not_bound")
         case .tooLarge: return store.t("space_file_too_large")
         case .spaceFull: return store.t("space_full")
         case .unreadable: return store.t("space_import_failed")
         case .saveFailed: return store.t("save_failed")
-        case .insufficientDisk: return store.t("space_insufficient_disk")
         }
     }
 
@@ -1781,18 +1280,8 @@ struct SharedSpaceDetailView: View {
         stampFormatter.string(from: Date())
     }
 
-    /// Extension from the file's own name when it has a known
-    /// image one, else sniffed from the first bytes (read, not
-    /// the whole file).
-    nonisolated private static func imageExtension(forFileAt url: URL) -> String {
-        let ext = url.pathExtension.lowercased()
-        if ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif"].contains(ext) {
-            return ext == "jpeg" ? "jpg" : ext
-        }
-        let handle = try? FileHandle(forReadingFrom: url)
-        let headData = (try? handle?.read(upToCount: 12)) ?? nil
-        try? handle?.close()
-        let head = [UInt8](headData ?? Data())
+    private static func imageExtension(for data: Data) -> String {
+        let head = [UInt8](data.prefix(12))
         if head.count >= 3, head[0] == 0xFF, head[1] == 0xD8, head[2] == 0xFF {
             return "jpg"
         }
@@ -1803,136 +1292,10 @@ struct SharedSpaceDetailView: View {
             return "gif"
         }
         if head.count >= 12,
-           head[0] == 0x52, head[1] == 0x49, head[2] == 0x46,
-           head[3] == 0x46, head[8] == 0x57, head[9] == 0x45,
-           head[10] == 0x42, head[11] == 0x50 {
-            return "webp"
-        }
-        if head.count >= 12,
-           head[4] == 0x66, head[5] == 0x74, head[6] == 0x79,
-           head[7] == 0x70 {
-            // ftyp alone is any ISO-BMFF (mp4 included); only
-            // HEIF brands are heic.
-            let brand = String(
-                bytes: head[8..<12], encoding: .ascii
-            ) ?? ""
-            if ["heic", "heix", "hevc", "mif1", "mif2", "heim",
-                "heis", "hevm", "hevs"].contains(brand) {
-                return "heic"
-            }
+           head[4] == 0x66, head[5] == 0x74, head[6] == 0x79, head[7] == 0x70 {
+            return "heic"
         }
         return "jpg"
-    }
-}
-
-/// Why a picked photo/video was refused before copying: the
-/// transferable copy used to `copyItem` the whole asset into
-/// temp storage with no size limit, so a multi-GB video filled
-/// the disk (and took minutes) before the import's 256MB check
-/// ever ran.
-enum PickedMediaError: Error, Equatable {
-    case tooLarge
-    case insufficientDisk
-
-    var importError: SharedSpaceStore.ImportError {
-        switch self {
-        case .tooLarge: return .tooLarge
-        case .insufficientDisk: return .insufficientDisk
-        }
-    }
-}
-
-/// Bounded stream copy for picked media: size pre-check
-/// against the import cap and available disk space before any
-/// byte moves, then 1MB chunks with a running count (covers a
-/// source whose size cannot be determined up front, or that
-/// grows while copying). Partial copies are removed on any
-/// failure; the refusal is explicit, never a truncated file
-/// handed to the import.
-enum PickedMediaCopy {
-    static func copyBounded(
-        from source: URL,
-        fallbackName: String
-    ) throws -> URL {
-        let limit = SharedSpaceStore.maxFileSize
-        let rawName = source.lastPathComponent.isEmpty
-            ? fallbackName
-            : source.lastPathComponent
-        // Keep the temp name inside the 255-byte component
-        // limit (UUID prefix included), preserving extension.
-        let ext = (rawName as NSString).pathExtension
-        let stem = (rawName as NSString).deletingPathExtension
-        let name = String(stem.prefix(160))
-            + (ext.isEmpty ? "" : "." + String(ext.prefix(16)))
-        let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent(
-                "picked-\(UUID().uuidString)-\(name)"
-            )
-        if let size = (try? source.resourceValues(
-            forKeys: [.fileSizeKey]
-        ))?.fileSize {
-            guard Int64(size) <= limit else {
-                throw PickedMediaError.tooLarge
-            }
-            guard SharedSpaceStore.hasAvailableSpace(
-                forBytes: Int64(size),
-                at: FileManager.default.temporaryDirectory
-            ) else {
-                throw PickedMediaError.insufficientDisk
-            }
-        }
-        let fm = FileManager.default
-        guard let reader = try? FileHandle(forReadingFrom: source) else {
-            throw CocoaError(.fileReadUnknown)
-        }
-        defer { try? reader.close() }
-        guard fm.createFile(atPath: destination.path, contents: nil),
-              let writer = try? FileHandle(
-                  forWritingTo: destination
-              ) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        var total: Int64 = 0
-        do {
-            while true {
-                if Task.isCancelled {
-                    throw CancellationError()
-                }
-                let chunk = try reader.read(
-                    upToCount: 1 << 20
-                ) ?? Data()
-                if chunk.isEmpty { break }
-                total += Int64(chunk.count)
-                guard total <= limit else {
-                    throw PickedMediaError.tooLarge
-                }
-                try writer.write(contentsOf: chunk)
-            }
-            try writer.close()
-        } catch {
-            try? writer.close()
-            try? fm.removeItem(at: destination)
-            throw error
-        }
-        return destination
-    }
-}
-
-/// Photo picked from the photo library, copied to a temp file by
-/// the transferable machinery so large images never load into
-/// memory whole (the import then streams file-to-file).
-struct PickedPhoto: Transferable {
-    let url: URL
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .image) { photo in
-            SentTransferredFile(photo.url)
-        } importing: { received in
-            PickedPhoto(url: try PickedMediaCopy.copyBounded(
-                from: received.file,
-                fallbackName: "photo-\(UUID().uuidString).jpg"
-            ))
-        }
     }
 }
 
@@ -1945,10 +1308,13 @@ struct PickedMovie: Transferable {
         FileRepresentation(contentType: .movie) { movie in
             SentTransferredFile(movie.url)
         } importing: { received in
-            PickedMovie(url: try PickedMediaCopy.copyBounded(
-                from: received.file,
-                fallbackName: "video-\(UUID().uuidString).mov"
-            ))
+            let name = received.file.lastPathComponent.isEmpty
+                ? "video-\(UUID().uuidString).mov"
+                : received.file.lastPathComponent
+            let copy = FileManager.default.temporaryDirectory
+                .appendingPathComponent("picked-\(UUID().uuidString)-\(name)")
+            try FileManager.default.copyItem(at: received.file, to: copy)
+            return PickedMovie(url: copy)
         }
     }
 }

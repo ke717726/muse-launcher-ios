@@ -11,27 +11,17 @@ import Foundation
 ///
 /// Reading is bounded *before and during* extraction, never after:
 /// the central directory is fully validated first (entry count,
-/// per-entry and total declared sizes, duplicate paths, data ranges,
-/// overlapping local headers/data/descriptors), so a few-MB zip bomb
-/// is rejected from its headers without inflating anything. Entries
-/// are then streamed chunk-by-chunk straight to staging files (never
-/// materialized whole in memory: a single entry may be 256MB) with a
-/// hard output cap per entry enforced *while* inflating, so a header
-/// that understates the real size aborts mid-stream. On any failure
-/// every partially extracted file is deleted.
+/// per-entry and total declared sizes, duplicate paths, data ranges),
+/// so a few-MB zip bomb is rejected from its headers without
+/// inflating anything. Deflate entries are then inflated as a stream
+/// in fixed-size chunks with a hard output cap per entry, so a header
+/// that understates the real size aborts mid-stream instead of
+/// allocating the true (unbounded) size. On any failure the partially
+/// extracted result is discarded whole.
 enum ZipArchive {
-    /// One extracted entry: bytes live in the staging file at `url`,
-    /// never in memory.
-    struct ExtractedEntry: Sendable {
+    struct Entry {
         var path: String
-        var url: URL
-        var size: Int
-    }
-
-    /// Header-only view of one entry, from `inspect`.
-    struct EntryInfo: Sendable {
-        var path: String
-        var uncompressedSize: Int
+        var data: Data
     }
 
     /// Hard caps for `read`. Defaults match the .musespace import
@@ -42,7 +32,7 @@ enum ZipArchive {
     /// splits manifest vs file bytes itself, so a full-size own
     /// export (512MB of files plus its manifest) re-imports and
     /// nothing bigger is ever held.
-    struct ReadLimits: Sendable {
+    struct ReadLimits {
         var maxEntries: Int = 501
         var maxEntrySize: Int = 256 * 1024 * 1024
         var maxTotalSize: Int = 512 * 1024 * 1024
@@ -54,13 +44,9 @@ enum ZipArchive {
     /// file size against this before reading it into memory.
     static let maxInputSize: Int = 560 * 1024 * 1024
 
-    enum ReadError: Error, Equatable, Sendable {
-        case cancelled
+    enum ReadError: Error, Equatable {
         case invalid
         case tooLarge
-        /// A staging file could not be created/written (disk full,
-        /// permissions): the archive itself may be fine.
-        case ioFailed
     }
 
     /// Reads a picked import file with a hard size cap, checking the
@@ -69,8 +55,6 @@ enum ZipArchive {
     /// cloud-placeholder) file is rejected without ever being held
     /// whole in memory. Returns nil when unreadable or over the cap.
     static func readBounded(url: URL, limit: Int) -> Data? {
-        // limit + 1 below must never overflow.
-        guard limit >= 0, limit < Int.max else { return nil }
         if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
            size > limit {
             return nil
@@ -80,12 +64,7 @@ enum ZipArchive {
         }
         defer { try? handle.close() }
         var data = Data()
-        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-           size > 0 {
-            data.reserveCapacity(min(size, limit))
-        }
         while data.count <= limit {
-            if Task.isCancelled { return nil }
             let chunk: Data?
             do {
                 chunk = try handle.read(
@@ -100,6 +79,87 @@ enum ZipArchive {
         return data.count <= limit ? data : nil
     }
 
+    // MARK: Writing (stored)
+
+    static func makeStoredZip(entries: [(path: String, data: Data)]) -> Data? {
+        guard entries.count <= 1000 else { return nil }
+        // Duplicate paths (case-insensitively, matching common unzip
+        // filesystems) would make readers silently pick one entry's
+        // bytes for both names; refuse to write such an archive.
+        var seenPaths: Set<String> = []
+        var totalDataSize: Int64 = 0
+        for entry in entries {
+            guard seenPaths.insert(entry.path.lowercased()).inserted else {
+                return nil
+            }
+            totalDataSize += Int64(entry.data.count)
+            // Keep every offset comfortably inside UInt32 so the
+            // header casts below can never trap.
+            guard totalDataSize <= 1024 * 1024 * 1024 else { return nil }
+        }
+        var out = Data()
+        var central = Data()
+        // Fixed DOS date/time (2026-01-01) keeps bundles deterministic.
+        let dosTime: UInt16 = 0
+        let dosDate: UInt16 = UInt16(((2026 - 1980) << 9) | (1 << 5) | 1)
+
+        for entry in entries {
+            let nameBytes = [UInt8](entry.path.utf8)
+            guard !nameBytes.isEmpty, nameBytes.count <= 512,
+                  entry.data.count <= 512 * 1024 * 1024 else {
+                return nil
+            }
+            let crc = crc32(entry.data)
+            let size = UInt32(entry.data.count)
+            let localOffset = UInt32(out.count)
+
+            appendUInt32(&out, 0x0403_4B50) // local file header
+            appendUInt16(&out, 20)          // version needed
+            appendUInt16(&out, 0x0800)      // UTF-8 filename flag
+            appendUInt16(&out, 0)           // stored
+            appendUInt16(&out, dosTime)
+            appendUInt16(&out, dosDate)
+            appendUInt32(&out, crc)
+            appendUInt32(&out, size)
+            appendUInt32(&out, size)
+            appendUInt16(&out, UInt16(nameBytes.count))
+            appendUInt16(&out, 0)           // extra length
+            out.append(contentsOf: nameBytes)
+            out.append(entry.data)
+
+            appendUInt32(&central, 0x0201_4B50) // central directory
+            appendUInt16(&central, 20)          // version made by
+            appendUInt16(&central, 20)          // version needed
+            appendUInt16(&central, 0x0800)
+            appendUInt16(&central, 0)
+            appendUInt16(&central, dosTime)
+            appendUInt16(&central, dosDate)
+            appendUInt32(&central, crc)
+            appendUInt32(&central, size)
+            appendUInt32(&central, size)
+            appendUInt16(&central, UInt16(nameBytes.count))
+            appendUInt16(&central, 0) // extra
+            appendUInt16(&central, 0) // comment
+            appendUInt16(&central, 0) // disk number
+            appendUInt16(&central, 0) // internal attributes
+            appendUInt32(&central, 0) // external attributes
+            appendUInt32(&central, localOffset)
+            central.append(contentsOf: nameBytes)
+        }
+
+        let centralOffset = UInt32(out.count)
+        out.append(central)
+        appendUInt32(&out, 0x0605_4B50) // end of central directory
+        appendUInt16(&out, 0)
+        appendUInt16(&out, 0)
+        appendUInt16(&out, UInt16(entries.count))
+        appendUInt16(&out, UInt16(entries.count))
+        appendUInt32(&out, UInt32(central.count))
+        appendUInt32(&out, centralOffset)
+        appendUInt16(&out, 0) // comment length
+        return out
+    }
+
     // MARK: Reading (stored + deflate)
 
     /// One central-directory record after validation, before any of
@@ -110,184 +170,16 @@ enum ZipArchive {
         var dataRange: Range<Int>
         var uncompressedSize: Int
         var crc: UInt32
-        /// Effective per-entry cap: the stricter of the global entry
-        /// cap and any caller-supplied limit for this path (e.g. the
-        /// 8MB manifest cap), enforced from the declared size in
-        /// pass 1 and again on produced bytes while inflating.
-        var sizeLimit: Int
     }
 
-    /// Header-only validation: parses and validates the whole
-    /// central directory (every limit, path, range and overlap)
-    /// without extracting a byte, so callers can pick out special
-    /// entries (the manifest), check declared sizes against disk
-    /// space, and only then extract. `.tooLarge` when a count/size
-    /// cap is exceeded, `.invalid` on any structural problem.
-    static func inspect(
+    /// Parses the central directory, validates every limit from the
+    /// headers, and only then extracts. Returns `.tooLarge` when a
+    /// count/size cap is exceeded and `.invalid` on any structural
+    /// problem; a partial extraction is never returned.
+    static func read(
         data: Data,
         limits: ReadLimits = ReadLimits()
-    ) -> Result<[EntryInfo], ReadError> {
-        parseRecords(data: data, limits: limits, entrySizeLimit: nil)
-            .map { records in
-                records.map {
-                    EntryInfo(path: $0.path, uncompressedSize: $0.uncompressedSize)
-                }
-            }
-    }
-
-    /// Validates the central directory, then streams every entry to
-    /// a staging file (`spill-<index>`) inside `directory`, in
-    /// fixed-size chunks: peak memory is one chunk regardless of
-    /// entry size, and the per-entry cap (global, or the caller's
-    /// stricter `entrySizeLimit` for a path) aborts inflation the
-    /// moment produced bytes would exceed it. CRC-32 is verified
-    /// incrementally over the streamed bytes. Any failure deletes
-    /// every file this call created; a partial extraction is never
-    /// returned. `directory` must already exist.
-    static func extract(
-        data: Data,
-        limits: ReadLimits = ReadLimits(),
-        to directory: URL,
-        entrySizeLimit: ((String) -> Int)? = nil
-    ) -> Result<[ExtractedEntry], ReadError> {
-        let records: [Record]
-        switch parseRecords(
-            data: data, limits: limits, entrySizeLimit: entrySizeLimit
-        ) {
-        case .success(let parsed): records = parsed
-        case .failure(let error): return .failure(error)
-        }
-        let fm = FileManager.default
-        var extracted: [ExtractedEntry] = []
-        extracted.reserveCapacity(records.count)
-        func discardAll() {
-            for entry in extracted {
-                try? fm.removeItem(at: entry.url)
-            }
-        }
-        var extractedTotal = 0
-        for (index, record) in records.enumerated() {
-            if Task.isCancelled {
-                discardAll()
-                return .failure(.cancelled)
-            }
-            guard record.uncompressedSize <= limits.maxTotalSize - extractedTotal else {
-                discardAll()
-                return .failure(.tooLarge)
-            }
-            let destination = directory
-                .appendingPathComponent("spill-\(index)")
-            // Never write through a pre-planted symlink at the
-            // staging name: remove whatever is there first.
-            if fm.fileExists(atPath: destination.path)
-                || (try? fm.destinationOfSymbolicLink(
-                    atPath: destination.path
-                )) != nil {
-                try? fm.removeItem(at: destination)
-            }
-            // Removal is best-effort above; if anything (in
-            // particular a symlink, dangling or not) is still
-            // at the staging name, createFile would follow it
-            // and truncate its target. Fail instead.
-            guard !fm.fileExists(atPath: destination.path),
-                  (try? fm.destinationOfSymbolicLink(
-                      atPath: destination.path
-                  )) == nil else {
-                discardAll()
-                return .failure(.ioFailed)
-            }
-            guard fm.createFile(atPath: destination.path, contents: nil),
-                  let writer = try? FileHandle(forWritingTo: destination) else {
-                discardAll()
-                return .failure(.ioFailed)
-            }
-            let compressed = data[
-                (data.startIndex + record.dataRange.lowerBound)
-                    ..< (data.startIndex + record.dataRange.upperBound)
-            ]
-            let outcome: (size: Int, crc: UInt32)?
-            var writeFailed = false
-            switch record.method {
-            case 0:
-                outcome = copyStored(
-                    compressed, to: writer, limit: record.sizeLimit,
-                    writeFailed: &writeFailed
-                )
-            case 8:
-                outcome = inflate(
-                    compressed, to: writer,
-                    expectedSize: record.uncompressedSize,
-                    limit: record.sizeLimit,
-                    writeFailed: &writeFailed
-                )
-            default:
-                outcome = nil
-            }
-            try? writer.close()
-            // CRC-32 from the central directory must match the
-            // streamed bytes: a corrupted or substituted entry
-            // (bit rot, tampered archive, inflate fallback picking
-            // the wrong stream) is rejected whole instead of
-            // being imported as if intact.
-            guard let outcome, outcome.size == record.uncompressedSize,
-                  outcome.crc == record.crc else {
-                try? fm.removeItem(at: destination)
-                discardAll()
-                if Task.isCancelled {
-                    return .failure(.cancelled)
-                }
-                return .failure(writeFailed ? .ioFailed : .invalid)
-            }
-            extractedTotal += outcome.size
-            extracted.append(ExtractedEntry(
-                path: record.path, url: destination, size: outcome.size
-            ))
-        }
-        return .success(extracted)
-    }
-
-    /// Streams a stored entry to `writer` in 1MB slices of the
-    /// (typically memory-mapped) archive buffer, CRC-ing as it goes.
-    private static func copyStored(
-        _ data: Data,
-        to writer: FileHandle,
-        limit: Int,
-        writeFailed: inout Bool
-    ) -> (size: Int, crc: UInt32)? {
-        guard data.count <= limit else { return nil }
-        var crc: UInt32 = 0xFFFF_FFFF
-        var offset = 0
-        while offset < data.count {
-            if Task.isCancelled { return nil }
-            let end = min(offset + (1 << 20), data.count)
-            let slice = data[
-                (data.startIndex + offset)..<(data.startIndex + end)
-            ]
-            crc = crc32Update(crc, slice)
-            do {
-                try writer.write(contentsOf: slice)
-            } catch {
-                writeFailed = true
-                return nil
-            }
-            offset = end
-        }
-        return (data.count, crc ^ 0xFFFF_FFFF)
-    }
-
-    /// Pass 1 shared by `inspect`/`extract`: validate the whole
-    /// central directory and every limit before extracting a single
-    /// byte. A zip bomb is rejected here, from its declared sizes
-    /// alone.
-    private static func parseRecords(
-        data: Data,
-        limits: ReadLimits,
-        entrySizeLimit: ((String) -> Int)?
-    ) -> Result<[Record], ReadError> {
-        guard limits.maxEntries >= 0, limits.maxEntrySize >= 0,
-              limits.maxTotalSize >= 0, limits.maxInputSize >= 0 else {
-            return .failure(.invalid)
-        }
+    ) -> Result<[Entry], ReadError> {
         guard data.count >= 22 else { return .failure(.invalid) }
         guard data.count <= limits.maxInputSize else {
             return .failure(.tooLarge)
@@ -302,9 +194,6 @@ enum ZipArchive {
         let tailStart = max(0, data.count - 22 - 65536)
         var cursor = data.count - 22
         while cursor >= tailStart {
-            if cursor % 4096 == 0, Task.isCancelled {
-                return .failure(.cancelled)
-            }
             // A signature inside the archive comment (or entry
             // data) is not the EOCD: only accept a record whose
             // comment length lands exactly on EOF, whose disk
@@ -338,24 +227,18 @@ enum ZipArchive {
         // Absolute sanity bound on central records (extractable files
         // get the stricter limits.maxEntries below; the slack covers
         // directory and __MACOSX records that are skipped).
-        // Overflow-safe form: a caller passing maxEntries near
-        // Int.max must not trap on the +512 slack.
-        guard Int(entryCount) - 512 <= limits.maxEntries else {
+        guard Int(entryCount) <= limits.maxEntries + 512 else {
             return .failure(.tooLarge)
         }
 
+        // Pass 1: validate the whole central directory and every
+        // limit before extracting a single byte. A zip bomb is
+        // rejected here, from its declared sizes alone.
         var records: [Record] = []
         var seenPaths: Set<String> = []
         var declaredTotal = 0
-        // Byte ranges claimed by each entry's local header + data +
-        // optional data descriptor. Two entries claiming the same
-        // bytes (one entry's data doubling as another's header, a
-        // descriptor aliasing the next header, ...) means the bytes
-        // extracted are not the bytes the directory described.
-        var claimedRanges: [Range<Int>] = []
         var offset = Int(centralOffset)
         for _ in 0..<Int(entryCount) {
-            if Task.isCancelled { return .failure(.cancelled) }
             guard offset + 46 <= data.count,
                   readUInt32(data, offset) == 0x0201_4B50,
                   let flags = readUInt16(data, offset + 8),
@@ -371,7 +254,8 @@ enum ZipArchive {
             }
             let nameStart = offset + 46
             let nameEnd = nameStart + Int(nameLength)
-            guard nameEnd + Int(extraLength) + Int(commentLength) <= data.count else {
+            guard nameLength <= 512,
+                  nameEnd + Int(extraLength) + Int(commentLength) <= data.count else {
                 return .failure(.invalid)
             }
             let nameData = data.subdata(
@@ -384,30 +268,7 @@ enum ZipArchive {
 
             // Skip directories and metadata noise; they are never
             // extracted, so they do not count against the caps.
-            // Their names are still path-checked (minus the
-            // trailing slash): a "__MACOSX/../../evil" or absolute
-            // directory record means the archive is not what it
-            // claims, and no later consumer should have to wonder
-            // whether a skipped name was safe.
             if name.isEmpty || name.hasSuffix("/") || name.hasPrefix("__MACOSX/") {
-                let trimmed = name.hasSuffix("/")
-                    ? String(name.dropLast()) : name
-                // Traversal/absolute/backslash/control only --
-                // not the full extracted-entry rules (trailing
-                // dot/space, component length), which legitimate
-                // directory records can trip.
-                let components = trimmed.split(
-                    separator: "/", omittingEmptySubsequences: false
-                )
-                guard !trimmed.hasPrefix("/"), !trimmed.contains("\\"),
-                      !trimmed.unicodeScalars.contains(where: {
-                          CharacterSet.controlCharacters.contains($0)
-                      }),
-                      components.allSatisfy({
-                          !$0.isEmpty && $0 != ".." && $0 != "."
-                      }) || trimmed.isEmpty else {
-                    return .failure(.invalid)
-                }
                 continue
             }
             guard records.count < limits.maxEntries else {
@@ -425,34 +286,26 @@ enum ZipArchive {
             }
             // Path safety for every consumer, not just the space
             // importer: no absolute paths, drive prefixes,
-            // backslash separators, parent/current/empty components
-            // or control characters (zip-slip on any later
-            // unzip/write, and `files/./x` aliasing `files/x` past
-            // the duplicate check).
-            guard isSafeEntryPath(name) else {
+            // backslash separators, parent components or control
+            // characters (zip-slip on any later unzip/write).
+            guard !name.hasPrefix("/"), !name.contains("\\"),
+                  !name.unicodeScalars.contains(where: {
+                      CharacterSet.controlCharacters.contains($0)
+                  }),
+                  !name.split(separator: "/").contains(".."),
+                  !(name.count >= 2
+                      && name[name.index(name.startIndex, offsetBy: 1)] == ":") else {
                 return .failure(.invalid)
             }
-            // Same path twice (case- and normalization-insensitively,
-            // matching the filesystems these archives land on) would
-            // let one entry's bytes silently stand in for another's.
-            guard seenPaths.insert(pathKey(name)).inserted else {
+            // Same path twice (case-insensitively) would let one
+            // entry's bytes silently stand in for another's.
+            guard seenPaths.insert(name.lowercased()).inserted else {
                 return .failure(.invalid)
             }
             guard method == 0 || method == 8 else {
                 return .failure(.invalid)
             }
-            // ZIP64 sentinel sizes/offsets are unsupported: the real
-            // values hide in extra fields this reader does not
-            // parse, so the declared caps below could not be
-            // trusted. (Entry caps reject them as tooLarge anyway;
-            // the local offset needs its own check.)
-            guard localOffset != 0xFFFF_FFFF else {
-                return .failure(.invalid)
-            }
-            let sizeLimit = min(
-                limits.maxEntrySize, entrySizeLimit?(name) ?? Int.max
-            )
-            guard Int(uncompressedSize) <= sizeLimit else {
+            guard Int(uncompressedSize) <= limits.maxEntrySize else {
                 return .failure(.tooLarge)
             }
             guard Int(uncompressedSize) <= limits.maxTotalSize - declaredTotal else {
@@ -468,7 +321,7 @@ enum ZipArchive {
             // Resolve the data range through the local header (its
             // name/extra lengths may differ from the central record).
             let local = Int(localOffset)
-            guard local + 30 <= Int(centralOffset),
+            guard local + 30 <= data.count,
                   readUInt32(data, local) == 0x0403_4B50,
                   let localFlags = readUInt16(data, local + 6),
                   let localMethod = readUInt16(data, local + 8),
@@ -504,35 +357,16 @@ enum ZipArchive {
             let dataEnd = dataStart + Int(compressedSize)
             // Entry data must live before the central directory,
             // never overlap it (or the EOCD).
-            guard dataStart >= local, dataStart <= dataEnd,
+            guard dataStart >= 0, dataStart <= dataEnd,
                   dataEnd <= Int(centralOffset) else {
                 return .failure(.invalid)
             }
-            // With a data descriptor, the CRC/sizes repeat after the
-            // data (optionally behind the descriptor signature).
-            // They must agree with the central record, and the
-            // descriptor bytes belong to this entry's claimed range
-            // so they cannot alias the next entry's header.
-            var claimedEnd = dataEnd
-            if flags & 0x0008 != 0 {
-                let hasSignature = readUInt32(data, dataEnd) == 0x0807_4B50
-                let descriptorStart = dataEnd + (hasSignature ? 4 : 0)
-                guard descriptorStart + 12 <= Int(centralOffset),
-                      readUInt32(data, descriptorStart) == crc,
-                      readUInt32(data, descriptorStart + 4) == compressedSize,
-                      readUInt32(data, descriptorStart + 8) == uncompressedSize else {
-                    return .failure(.invalid)
-                }
-                claimedEnd = descriptorStart + 12
-            }
-            claimedRanges.append(local..<claimedEnd)
             records.append(Record(
                 path: name,
                 method: method,
                 dataRange: dataStart..<dataEnd,
                 uncompressedSize: Int(uncompressedSize),
-                crc: crc,
-                sizeLimit: sizeLimit
+                crc: crc
             ))
         }
 
@@ -542,114 +376,75 @@ enum ZipArchive {
         guard offset == Int(centralOffset) + Int(centralSize) else {
             return .failure(.invalid)
         }
-        // No two entries may claim overlapping bytes. Unclaimed
-        // gaps (alignment padding, prepended stubs) are tolerated;
-        // shared bytes are not.
-        let sortedRanges = claimedRanges.sorted { $0.lowerBound < $1.lowerBound }
-        for (previous, next) in zip(sortedRanges, sortedRanges.dropFirst())
-        where next.lowerBound < previous.upperBound {
-            return .failure(.invalid)
-        }
-        return .success(records)
-    }
 
-    /// Path safety shared by writer and reader: no absolute or
-    /// drive paths, backslashes, control characters, or
-    /// empty/current/parent components.
-    private static func isSafeEntryPath(_ name: String) -> Bool {
-        let components = name.split(
-            separator: "/", omittingEmptySubsequences: false
-        )
-        return !name.isEmpty && name.utf8.count <= 512
-            && !name.hasPrefix("/")
-            && !name.hasSuffix("/") && !name.contains("\\")
-            && !name.unicodeScalars.contains(where: {
-                CharacterSet.controlCharacters.contains($0)
-            })
-            && components.allSatisfy { component in
-                // Per-component filesystem limit, plus the
-                // trailing dot/space spellings some filesystems
-                // fold onto the bare name (aliasing past the
-                // duplicate check).
-                !component.isEmpty && component != ".."
-                    && component != "."
-                    && component.utf8.count <= 255
-                    && !component.hasSuffix(".")
-                    && !component.hasSuffix(" ")
+        // Pass 2: extract, re-checking the running total as bytes
+        // actually materialize. Any failure discards everything
+        // extracted so far.
+        var result: [Entry] = []
+        result.reserveCapacity(records.count)
+        var extractedTotal = 0
+        for record in records {
+            guard record.uncompressedSize <= limits.maxTotalSize - extractedTotal else {
+                return .failure(.tooLarge)
             }
-            && !(name.count >= 2
-                && name[name.index(name.startIndex, offsetBy: 1)] == ":")
+            let compressed = data[
+                (data.startIndex + record.dataRange.lowerBound)
+                    ..< (data.startIndex + record.dataRange.upperBound)
+            ]
+            let extracted: Data?
+            switch record.method {
+            case 0:
+                // Copy out of the archive buffer; the size was
+                // already capped in pass 1.
+                extracted = Data(compressed)
+            case 8:
+                extracted = inflate(
+                    compressed,
+                    expectedSize: record.uncompressedSize
+                )
+            default:
+                return .failure(.invalid)
+            }
+            // CRC-32 from the central directory must match the
+            // extracted bytes: a corrupted or substituted entry
+            // (bit rot, tampered archive, inflate fallback picking
+            // the wrong stream) is rejected whole instead of
+            // being imported as if intact.
+            guard let extracted, extracted.count == record.uncompressedSize,
+                  crc32(extracted) == record.crc else {
+                return .failure(.invalid)
+            }
+            extractedTotal += extracted.count
+            result.append(Entry(path: record.path, data: extracted))
+        }
+        return .success(result)
     }
 
-    /// Duplicate-detection key for archive paths: case-folded and
-    /// canonically composed, matching how APFS treats names.
-    private static func pathKey(_ path: String) -> String {
-        path.lowercased().precomposedStringWithCanonicalMapping
-    }
-
-    /// Raw DEFLATE inflate via the Compression framework, streamed
-    /// chunk-by-chunk into `writer`. Apple's COMPRESSION_ZLIB
-    /// consumes a raw deflate stream; if a producer wrapped it in a
-    /// zlib header instead, retry past the header (truncating the
-    /// partial output first). Returns bytes produced + CRC, or nil
-    /// on any structural failure; `writeFailed` distinguishes a
-    /// staging write error (disk full) from a corrupt stream.
-    private static func inflate(
-        _ data: Data,
-        to writer: FileHandle,
-        expectedSize: Int,
-        limit: Int,
-        writeFailed: inout Bool
-    ) -> (size: Int, crc: UInt32)? {
-        if let raw = inflateRaw(
-            data, to: writer, expectedSize: expectedSize,
-            limit: limit, allowedTrailing: 0,
-            writeFailed: &writeFailed
-        ) {
+    /// Raw DEFLATE inflate via the Compression framework. Apple's
+    /// COMPRESSION_ZLIB consumes a raw deflate stream; if a producer
+    /// wrapped it in a zlib header instead, retry past the header.
+    private static func inflate(_ data: Data, expectedSize: Int) -> Data? {
+        if let raw = inflateRaw(data, expectedSize: expectedSize) {
             return raw
         }
-        if writeFailed || Task.isCancelled { return nil }
         if data.count > 6 {
-            do {
-                try writer.truncate(atOffset: 0)
-                try writer.seek(toOffset: 0)
-            } catch {
-                writeFailed = true
-                return nil
-            }
-            // Zlib wrapper: 2-byte header dropped above, the
-            // 4-byte Adler-32 trailer remains after the raw
-            // deflate stream and is the only trailing data
-            // allowed (content is CRC-verified by the caller).
-            return inflateRaw(
-                data.dropFirst(2), to: writer,
-                expectedSize: expectedSize, limit: limit,
-                allowedTrailing: 4,
-                writeFailed: &writeFailed
-            )
+            return inflateRaw(data.dropFirst(2), expectedSize: expectedSize)
         }
         return nil
     }
 
     /// Streaming inflate with a hard output cap: output is produced
-    /// in fixed-size chunks, written straight to the staging file,
-    /// and the stream is aborted the moment it would exceed
-    /// `limit`/`expectedSize`, so a header that understates the
-    /// real decompressed size can never force a larger write (or
-    /// allocation) than the cap allows.
-    private static func inflateRaw(
-        _ data: Data,
-        to writer: FileHandle,
-        expectedSize: Int,
-        limit: Int,
-        allowedTrailing: Int,
-        writeFailed: inout Bool
-    ) -> (size: Int, crc: UInt32)? {
-        guard !data.isEmpty, expectedSize <= limit else { return nil }
+    /// in fixed-size chunks and the stream is aborted the moment it
+    /// would exceed `expectedSize`, so a header that understates the
+    /// real decompressed size can never force a larger allocation.
+    /// The full expected size is not pre-allocated either; the buffer
+    /// only grows by what the stream actually produced.
+    private static func inflateRaw(_ data: Data, expectedSize: Int) -> Data? {
+        guard !data.isEmpty else { return nil }
         var stream = compression_stream(
-            dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
+            dst_ptr: nil,
             dst_size: 0,
-            src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
+            src_ptr: nil,
             src_size: 0,
             state: nil
         )
@@ -660,8 +455,8 @@ enum ZipArchive {
         }
         defer { compression_stream_destroy(&stream) }
 
-        var producedTotal = 0
-        var crc: UInt32 = 0xFFFF_FFFF
+        var output = Data()
+        output.reserveCapacity(min(expectedSize, 1024 * 1024))
         let chunkSize = 256 * 1024
         var chunk = [UInt8](repeating: 0, count: chunkSize)
         var succeeded = false
@@ -673,14 +468,10 @@ enum ZipArchive {
             stream.src_ptr = srcBase
             stream.src_size = data.count
             while true {
-                // Poll per output chunk: a 256MB inflate must
-                // stop when the importing page goes away, not
-                // run to completion unseen.
-                if Task.isCancelled { return }
                 var produced = 0
                 var status = COMPRESSION_STATUS_ERROR
                 chunk.withUnsafeMutableBufferPointer { dstBuffer in
-                    stream.dst_ptr = dstBuffer.baseAddress!
+                    stream.dst_ptr = dstBuffer.baseAddress
                     stream.dst_size = chunkSize
                     // Flag 1 = COMPRESSION_STREAM_FINALIZE: all input
                     // is already provided, so the stream must end
@@ -689,29 +480,13 @@ enum ZipArchive {
                     produced = chunkSize - stream.dst_size
                 }
                 if produced > 0 {
-                    guard producedTotal + produced <= limit,
-                          producedTotal + produced <= expectedSize else {
+                    guard output.count + produced <= expectedSize else {
                         return
                     }
-                    let slice = chunk[..<produced]
-                    crc = slice.withUnsafeBufferPointer { buffer in
-                        crc32Update(crc, UnsafeRawBufferPointer(buffer))
-                    }
-                    do {
-                        try writer.write(contentsOf: Data(slice))
-                    } catch {
-                        writeFailed = true
-                        return
-                    }
-                    producedTotal += produced
+                    output.append(contentsOf: chunk[..<produced])
                 }
                 if status == COMPRESSION_STATUS_END {
-                    // Trailing bytes past the deflate stream
-                    // mean the compressed range holds more
-                    // than this entry; reject instead of
-                    // ignoring the surplus.
-                    succeeded = producedTotal == expectedSize
-                        && stream.src_size == allowedTrailing
+                    succeeded = output.count == expectedSize
                     return
                 }
                 // Error, or no progress with input exhausted
@@ -721,84 +496,40 @@ enum ZipArchive {
                 }
             }
         }
-        return succeeded ? (producedTotal, crc ^ 0xFFFF_FFFF) : nil
+        return succeeded ? output : nil
     }
 
-    // MARK: CRC-32 (IEEE), slicing-by-8
+    // MARK: CRC-32 (IEEE)
 
-    /// Eight tables for slicing-by-8: table 0 is the classic
-    /// byte table, table k advances the CRC by k extra zero bytes.
-    /// The old per-byte `for byte in data` loop over a 256MB entry
-    /// (Data's byte iterator, one table lookup per byte) was a
-    /// measurable slice of import/export time; this processes
-    /// eight bytes per step over the raw buffer.
-    private static let crcTables: [[UInt32]] = {
-        var tables: [[UInt32]] = [
-            (0..<256).map { value in
-                var crc = UInt32(value)
-                for _ in 0..<8 {
-                    crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1)
-                }
-                return crc
-            }
-        ]
-        for level in 1..<8 {
-            let previous = tables[level - 1]
-            tables.append(previous.map {
-                ($0 >> 8) ^ tables[0][Int($0 & 0xFF)]
-            })
-        }
-        return tables
-    }()
-
-    /// Incremental CRC-32 (pre-final-xor state in and out), shared
-    /// with the streamed export writer in SharedSpace so both use
-    /// the same batched implementation.
-    static func crc32Update(_ crc: UInt32, _ data: Data) -> UInt32 {
-        data.withUnsafeBytes { crc32Update(crc, $0) }
-    }
-
-    static func crc32Update(
-        _ crc: UInt32,
-        _ buffer: UnsafeRawBufferPointer
-    ) -> UInt32 {
-        guard let base = buffer.baseAddress, !buffer.isEmpty else {
-            return crc
-        }
-        let tables = crcTables
-        var crc = crc
-        var index = 0
-        let count = buffer.count
-        while index + 8 <= count {
-            // Little-endian assembly (no alignment assumption).
-            let word = UInt32(base.load(fromByteOffset: index, as: UInt8.self))
-                | (UInt32(base.load(fromByteOffset: index + 1, as: UInt8.self)) << 8)
-                | (UInt32(base.load(fromByteOffset: index + 2, as: UInt8.self)) << 16)
-                | (UInt32(base.load(fromByteOffset: index + 3, as: UInt8.self)) << 24)
-            let mixed = crc ^ word
-            crc = tables[7][Int(mixed & 0xFF)]
-                ^ tables[6][Int((mixed >> 8) & 0xFF)]
-                ^ tables[5][Int((mixed >> 16) & 0xFF)]
-                ^ tables[4][Int(mixed >> 24)]
-                ^ tables[3][Int(base.load(fromByteOffset: index + 4, as: UInt8.self))]
-                ^ tables[2][Int(base.load(fromByteOffset: index + 5, as: UInt8.self))]
-                ^ tables[1][Int(base.load(fromByteOffset: index + 6, as: UInt8.self))]
-                ^ tables[0][Int(base.load(fromByteOffset: index + 7, as: UInt8.self))]
-            index += 8
-        }
-        while index < count {
-            let byte = base.load(fromByteOffset: index, as: UInt8.self)
-            crc = tables[0][Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
-            index += 1
+    private static let crcTable: [UInt32] = (0..<256).map { value in
+        var crc = UInt32(value)
+        for _ in 0..<8 {
+            crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1)
         }
         return crc
     }
 
     static func crc32(_ data: Data) -> UInt32 {
-        crc32Update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc = crcTable[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFF_FFFF
     }
 
     // MARK: Little-endian helpers
+
+    private static func appendUInt16(_ data: inout Data, _ value: UInt16) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+    }
+
+    private static func appendUInt32(_ data: inout Data, _ value: UInt32) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 24) & 0xFF))
+    }
 
     private static func readUInt16(_ data: Data, _ offset: Int) -> UInt16? {
         guard offset >= 0, offset + 2 <= data.count else { return nil }

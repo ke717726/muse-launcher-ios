@@ -4,31 +4,10 @@ import SwiftUI
 /// iOS 17–25 and for users who turn the effect off in Settings.
 ///
 /// Every glass API in the app goes through this file so the
-/// `#available(iOS 26, *)` checks live in exactly one place.
-/// The system Reduce Transparency accessibility setting always
-/// wins over the in-app preference and forces the solid
-/// fallback. The
+/// `#available(iOS 26, *)` checks live in exactly one place. The
 /// deployment target stays iOS 17; building requires the iOS 26 SDK
 /// (CI runs on the macos-26 runner with Xcode 26).
 enum LiquidGlass {
-    /// Clamps a caller-supplied glass metric (corner radius,
-    /// container spacing) to a finite, renderable range: a
-    /// NaN/infinite/huge value from a computed layout must not
-    /// reach `glassEffect` or the fallback shape, where it can
-    /// trap or force pathological offscreen rendering.
-    static func clampedMetric(
-        _ value: CGFloat, fallback: CGFloat = 16
-    ) -> CGFloat {
-        value.isFinite ? min(max(value, 0), 512) : fallback
-    }
-
-    /// Clamps an opacity to 0...1 (non-finite -> fallback).
-    static func clampedOpacity(
-        _ value: Double, fallback: Double = 0.16
-    ) -> Double {
-        value.isFinite ? min(max(value, 0), 1) : fallback
-    }
-
     /// Whether this OS provides the Liquid Glass APIs at all.
     static var isSupported: Bool {
         if #available(iOS 26, *) {
@@ -54,72 +33,55 @@ extension EnvironmentValues {
 // MARK: - Surfaces
 
 /// Shape variants for glass surfaces, mapped to the matching
-/// fallback material shape on older systems. Each case is
-/// rendered with its concrete shape type (see
-/// GlassSurfaceModifier): no `AnyShape` type erasure on
-/// either path, so the iOS 17 fallback never goes through
-/// the erased-shape layout/render path.
+/// fallback material shape on older systems.
 enum GlassSurfaceShape {
     case roundedRect(cornerRadius: CGFloat)
     case capsule
     case circle
+
+    var fallbackShape: AnyShape {
+        switch self {
+        case .roundedRect(let cornerRadius):
+            return AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        case .capsule:
+            return AnyShape(Capsule())
+        case .circle:
+            return AnyShape(Circle())
+        }
+    }
 }
 
 private struct GlassSurfaceModifier: ViewModifier {
     @Environment(\.liquidGlassEnabled) private var glassEnabled
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var shape: GlassSurfaceShape
     var tint: Color?
     var interactive: Bool
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        // Concrete shape per case on both paths: the iOS 17
-        // fallback in particular must not route through
-        // AnyShape, whose erased layout path is one of the
-        // suspected launch/render crash surfaces on 17.x.
-        switch shape {
-        case .roundedRect(let cornerRadius):
-            surface(
-                content,
-                shape: RoundedRectangle(
-                    cornerRadius: LiquidGlass.clampedMetric(cornerRadius),
-                    style: .continuous
-                )
-            )
-        case .capsule:
-            surface(content, shape: Capsule())
-        case .circle:
-            surface(content, shape: Circle())
-        }
-    }
-
-    @ViewBuilder
-    private func surface<S: Shape>(
-        _ content: Content, shape: S
-    ) -> some View {
-        if glassEnabled, !reduceTransparency, #available(iOS 26, *) {
-            content.glassEffect(glass, in: shape)
+        if glassEnabled, #available(iOS 26, *) {
+            content.glassEffect(glass, in: glassShape)
         } else {
             // iOS 17 fallback: solid fill + hairline stroke, no
             // shadow. A radius-8 shadow over the constantly
             // repainting WKWebView forces offscreen rendering for
             // every capsule/banner on every frame (sheet
             // presentation, account-bar scroll); the stroke keeps
-            // the surface legible without it.
+            // the surface legible without it. The AnyShape is
+            // built once, not once per layer.
+            let fallback = shape.fallbackShape
             content
                 .background {
                     ZStack {
-                        shape.fill(LegacySurface.fill)
+                        fallback.fill(LegacySurface.fill)
                         if let tint {
-                            shape.fill(tint.opacity(LiquidGlass.clampedOpacity(0.16)))
+                            fallback.fill(tint.opacity(0.16))
                         }
                     }
                 }
                 .overlay {
-                    shape.stroke(
-                        Color.primary.opacity(LiquidGlass.clampedOpacity(0.08)),
+                    fallback.stroke(
+                        Color.primary.opacity(0.08),
                         lineWidth: 0.5
                     )
                 }
@@ -136,6 +98,13 @@ private struct GlassSurfaceModifier: ViewModifier {
             glass = glass.interactive()
         }
         return glass
+    }
+
+    /// The concrete shape handed to `glassEffect`. The three cases
+    /// have different static types, so erase to `AnyShape` — the
+    /// modifier accepts any `Shape`.
+    private var glassShape: AnyShape {
+        shape.fallbackShape
     }
 }
 
@@ -165,6 +134,17 @@ extension View {
         ))
     }
 
+    /// Glass circle surface (icon buttons, badges).
+    func glassCircle(
+        tint: Color? = nil,
+        interactive: Bool = false
+    ) -> some View {
+        modifier(GlassSurfaceModifier(
+            shape: .circle,
+            tint: tint,
+            interactive: interactive
+        ))
+    }
 }
 
 // MARK: - Container + morph identity
@@ -174,7 +154,6 @@ extension View {
 /// fallback path it is a transparent pass-through.
 struct GlassContainer<Content: View>: View {
     @Environment(\.liquidGlassEnabled) private var glassEnabled
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var spacing: CGFloat?
     @ViewBuilder var content: Content
@@ -185,13 +164,8 @@ struct GlassContainer<Content: View>: View {
     }
 
     var body: some View {
-        if glassEnabled, !reduceTransparency, #available(iOS 26, *) {
-            GlassEffectContainer(
-                spacing: spacing.flatMap {
-                    $0.isFinite
-                        ? LiquidGlass.clampedMetric($0) : nil
-                }
-            ) {
+        if glassEnabled, #available(iOS 26, *) {
+            GlassEffectContainer(spacing: spacing) {
                 content
             }
         } else {
@@ -200,28 +174,49 @@ struct GlassContainer<Content: View>: View {
     }
 }
 
+private struct GlassIDModifier: ViewModifier {
+    @Environment(\.liquidGlassEnabled) private var glassEnabled
+
+    var id: String
+    var namespace: Namespace.ID
+
+    func body(content: Content) -> some View {
+        if glassEnabled, #available(iOS 26, *) {
+            content.glassEffectID(id, in: namespace)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// Morph identity for a glass element inside a `GlassContainer`.
+    /// Moving the same ID to another element animates the glass
+    /// shape between the two positions. No-op on the fallback path
+    /// (pair with `matchedGeometryEffect` there if needed).
+    func glassID(_ id: String, in namespace: Namespace.ID) -> some View {
+        modifier(GlassIDModifier(id: id, namespace: namespace))
+    }
+}
+
 // MARK: - Selection pill
 
 /// Selected-item pill for the account bar: tinted interactive glass
-/// that morphs between items on iOS 26; on the fallback path a
-/// plain tinted capsule with no matched-geometry morphing (that
-/// animation path is a suspected iOS 17 crash/hitch surface in
-/// the scrolling account bar, and the bar's scroll ease already
-/// animates the selection change).
+/// that morphs between items on iOS 26, tinted material capsule
+/// with matched-geometry morphing on the fallback path.
 private struct GlassSelectionPillModifier: ViewModifier {
     @Environment(\.liquidGlassEnabled) private var glassEnabled
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var isSelected: Bool
     var tint: Color
     var namespace: Namespace.ID
 
     func body(content: Content) -> some View {
-        if glassEnabled, !reduceTransparency, #available(iOS 26, *) {
+        if glassEnabled, #available(iOS 26, *) {
             if isSelected {
                 content
                     .glassEffect(
-                        .regular.tint(tint.opacity(LiquidGlass.clampedOpacity(0.38))).interactive(),
+                        .regular.tint(tint.opacity(0.38)).interactive(),
                         in: Capsule()
                     )
                     .glassEffectID("accountSelection", in: namespace)
@@ -232,11 +227,11 @@ private struct GlassSelectionPillModifier: ViewModifier {
             content.background {
                 if isSelected {
                     Capsule()
-                        .fill(tint.opacity(LiquidGlass.clampedOpacity(0.18)))
+                        .fill(tint.opacity(0.18))
                         .overlay {
-                            Capsule().strokeBorder(tint.opacity(LiquidGlass.clampedOpacity(0.45)), lineWidth: 1)
+                            Capsule().strokeBorder(tint.opacity(0.45), lineWidth: 1)
                         }
-                        .transition(.opacity)
+                        .matchedGeometryEffect(id: "accountSelection", in: namespace)
                 }
             }
         }
@@ -261,12 +256,11 @@ extension View {
 
 private struct GlassButtonModifier: ViewModifier {
     @Environment(\.liquidGlassEnabled) private var glassEnabled
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var prominent: Bool
 
     func body(content: Content) -> some View {
-        if glassEnabled, !reduceTransparency, #available(iOS 26, *) {
+        if glassEnabled, #available(iOS 26, *) {
             if prominent {
                 content.buttonStyle(.glassProminent)
             } else {
@@ -282,10 +276,9 @@ private struct GlassButtonModifier: ViewModifier {
 
 private struct GlassIconButtonModifier: ViewModifier {
     @Environment(\.liquidGlassEnabled) private var glassEnabled
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        if glassEnabled, !reduceTransparency, #available(iOS 26, *) {
+        if glassEnabled, #available(iOS 26, *) {
             content.buttonStyle(.glass)
         } else {
             content
@@ -302,6 +295,11 @@ extension View {
         modifier(GlassButtonModifier(prominent: true))
     }
 
+    /// Secondary action button: `.glass` on iOS 26,
+    /// `.bordered` otherwise.
+    func glassButton() -> some View {
+        modifier(GlassButtonModifier(prominent: false))
+    }
 
     /// Circular icon button for toolbars: glass circle on iOS 26,
     /// bordered circle otherwise.

@@ -50,26 +50,6 @@ struct Account: Identifiable, Codable, Equatable {
         proxySettings?.sanitizedURLString ?? ""
     }
 
-    /// A proxy is configured (or forced) but cannot be used.
-    /// Such accounts must fail closed -- loading blocked --
-    /// never silently fall back to a direct connection. The
-    /// invalid configuration is retained (not dropped to nil)
-    /// precisely so every consumer sees "configured but
-    /// unusable" instead of "no proxy".
-    var hasInvalidProxy: Bool {
-        if let proxySettings { return !proxySettings.isValid }
-        return forceProxy
-    }
-
-    /// Retained placeholder for a proxy value that could not be
-    /// parsed at all (legacy/import string). The raw value --
-    /// which may embed a password -- is never stored; this
-    /// invalid endpoint keeps the account fail-closed and
-    /// tells the edit form a proxy was configured.
-    static var invalidProxyPlaceholder: ProxySettings {
-        ProxySettings(scheme: .http, host: "", port: 0, username: "")
-    }
-
     init(
         id: UUID = UUID(),
         seq: Int64 = 0,
@@ -110,183 +90,45 @@ struct Account: Identifiable, Codable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
-        seq = min(max(try container.decodeIfPresent(Int64.self, forKey: .seq) ?? 0, 0), 1_000_000_000)
-        // Clamp every free-text field on decode: a corrupt or
-        // hostile accounts.json must not resurrect megabyte
-        // names/tags into memory, list rows and exports. The
-        // caps sit far above anything the UI/importer writes.
-        name = String(
-            try container.decode(String.self, forKey: .name).prefix(256)
-        )
+        seq = try container.decodeIfPresent(Int64.self, forKey: .seq) ?? 0
+        name = try container.decode(String.self, forKey: .name)
         // Older records have no flag: a default-looking name counts as
         // not custom, anything else as user-chosen.
         nameIsCustom = try container.decodeIfPresent(Bool.self, forKey: .nameCustom)
             ?? !Account.isDefaultName(name)
         identity = try container.decodeIfPresent(String.self, forKey: .identity)
-            .flatMap { $0.isEmpty ? nil : String($0.prefix(320)) }
-        avatarText = String(
-            (try container.decodeIfPresent(String.self, forKey: .avatarText) ?? "")
-                .prefix(16)
-        )
-        // File name only, never a path: a stored value with a
-        // separator or parent component must not escape the
-        // Avatars directory when joined onto it.
-        avatarImageFileName = try container.decodeIfPresent(
-            String.self, forKey: .avatarImageFileName
-        ).flatMap { value in
-            guard !value.isEmpty, value.count <= 255,
-                  !value.contains("/"), !value.contains("\\"),
-                  value != ".", value != "..",
-                  !value.unicodeScalars.contains(where: {
-                      CharacterSet.controlCharacters.contains($0)
-                  }) else { return nil }
-            return value
-        }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        avatarText = try container.decodeIfPresent(String.self, forKey: .avatarText) ?? ""
+        avatarImageFileName = try container.decodeIfPresent(String.self, forKey: .avatarImageFileName)
         avatarImageSource = try container.decodeIfPresent(
             AvatarImageSource.self, forKey: .avatarImageSource
         ) ?? (avatarImageFileName == nil ? .auto : .custom)
         autoAvatarURLHash = try container.decodeIfPresent(String.self, forKey: .autoAvatarURLHash)
-            .flatMap { value in
-                // SHA-256 hex only; anything else is not a hash
-                // this app wrote and must not suppress refetch.
-                guard value.count == 64,
-                      value.allSatisfy({ $0.isHexDigit }) else { return nil }
-                return value.lowercased()
-            }
-        colorHex = String(
-            (try container.decodeIfPresent(String.self, forKey: .colorHex)
-                ?? "2563EB").prefix(16)
-        )
-        tags = Array(
-            (try container.decodeIfPresent([String].self, forKey: .tags) ?? [])
-                .prefix(100)
-                .map { String($0.prefix(256)) }
-        )
-        // Same stored-record contract as AccountStore's file
-        // parser: present-but-invalid stays configured and
-        // fail-closed. A bad scheme never silently becomes
-        // http, and an over-long host/username is never
-        // truncated into a different endpoint/credential.
-        func stringField(_ key: CodingKeys) -> (value: String?, damaged: Bool) {
-            guard container.contains(key) else { return (nil, false) }
-            do {
-                guard let value = try container.decodeIfPresent(String.self, forKey: key) else {
-                    return (nil, true) // JSON null is damaged, not absent
-                }
-                return (value, false)
-            } catch {
-                return (nil, true)
-            }
-        }
-        let schemeField = stringField(.proxyScheme)
-        let hostField = stringField(.proxyHost)
-        let usernameField = stringField(.proxyUsername)
-        var portValue: Int?
-        var portDamaged = false
-        if container.contains(.proxyPort) {
-            do {
-                if let value = try container.decodeIfPresent(Int.self, forKey: .proxyPort),
-                   value >= -1_000_000_000 && value <= 1_000_000_000 {
-                    portValue = value
-                } else {
-                    portDamaged = true
-                }
-            } catch {
-                portDamaged = true
-            }
-        }
-        let structuredPresent = container.contains(.proxyScheme)
-            || container.contains(.proxyHost)
-            || container.contains(.proxyPort)
-            || container.contains(.proxyUsername)
-        let structuredEmpty = !schemeField.damaged && !hostField.damaged
-            && !usernameField.damaged && !portDamaged
-            && (schemeField.value ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && (hostField.value ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && (usernameField.value ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && portValue == nil
-        let legacyField = stringField(.proxy)
-        // A legacy string still carrying an embedded
-        // password: this decoder has no Keychain migration
-        // channel (AccountStore's file parser is that path
-        // and does not use this decoder), so keeping the
-        // endpoint and silently dropping the password would
-        // load unauthenticated through the proxy. Such a
-        // record stays fail-closed below until the password
-        // is re-entered. The sanitized legacy string this
-        // app writes never contains a password.
-        let legacyHasPassword = legacyField.value
-            .flatMap { ProxySettings.parse($0) }?
-            .password.isEmpty == false
-        if structuredPresent && !structuredEmpty {
-            let damaged = schemeField.damaged || hostField.damaged
-                || usernameField.damaged || portDamaged
-            switch ProxySettings.validateStored(
-                schemeText: schemeField.value,
-                host: hostField.value,
-                port: portDamaged ? 0 : portValue,
-                username: usernameField.value,
-                legacy: nil
-            ) {
-            case .valid(let settings) where !damaged:
-                proxySettings = legacyHasPassword
-                    ? Account.invalidProxyPlaceholder
-                    : settings
-            case .valid, .invalid:
-                proxySettings = ProxySettings.retainedInvalidStored(
-                    schemeText: schemeField.value,
-                    hostText: hostField.value,
-                    portValue: portDamaged ? 0 : portValue,
-                    usernameText: usernameField.value
-                )
-            case .notConfigured:
-                proxySettings = Account.invalidProxyPlaceholder
-            }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex) ?? "2563EB"
+        tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        if let schemeText = try container.decodeIfPresent(String.self, forKey: .proxyScheme),
+           let scheme = ProxySettings.Scheme(rawValue: schemeText),
+           let host = try container.decodeIfPresent(String.self, forKey: .proxyHost) {
+            proxySettings = ProxySettings(
+                scheme: scheme,
+                host: host,
+                port: try container.decodeIfPresent(Int.self, forKey: .proxyPort)
+                    ?? scheme.defaultPort,
+                username: try container.decodeIfPresent(String.self, forKey: .proxyUsername) ?? ""
+            )
+        } else if let legacy = try container.decodeIfPresent(String.self, forKey: .proxy) {
+            // Legacy full URL; any embedded password is dropped here and
+            // migrated to the Keychain by AccountStore's file parser.
+            proxySettings = ProxySettings.parse(legacy)?.settings
         } else {
-            if legacyField.damaged {
-                // Type-damaged legacy proxy field (number,
-                // object, null): a configured-but-broken
-                // proxy, never "no proxy" direct.
-                proxySettings = Account.invalidProxyPlaceholder
-            } else if let legacy = legacyField.value, !legacy.isEmpty {
-                // Legacy full URL. An unparseable non-empty
-                // value -- or one still carrying an embedded
-                // password this decoder cannot migrate (see
-                // legacyHasPassword) -- becomes the invalid
-                // placeholder instead of nil/settings (no
-                // silent direct, no silent password drop).
-                if let parsed = ProxySettings.parse(legacy),
-                   let settings = parsed.settings,
-                   parsed.password.isEmpty {
-                    proxySettings = settings
-                } else {
-                    proxySettings = Account.invalidProxyPlaceholder
-                }
-            } else {
-                proxySettings = nil
-            }
+            proxySettings = nil
         }
-        // Absent forceProxy (older records) means false; a
-        // present-but-damaged value (null/string/number)
-        // fails closed as true, mirroring AccountStore's
-        // file parser, instead of throwing the whole record
-        // away or silently becoming direct.
-        if container.contains(.forceProxy) {
-            let decoded: Bool?
-            do {
-                decoded = try container.decodeIfPresent(
-                    Bool.self, forKey: .forceProxy
-                )
-            } catch {
-                decoded = nil
-            }
-            forceProxy = decoded ?? true
-        } else {
-            forceProxy = false
-        }
+        forceProxy = (try container.decodeIfPresent(Bool.self, forKey: .forceProxy) ?? false)
+            || (proxySettings?.isValid != true
+                && ((try container.decodeIfPresent(String.self, forKey: .proxy))?.isEmpty == false
+                    || (try container.decodeIfPresent(String.self, forKey: .proxyScheme)) != nil
+                    || (try container.decodeIfPresent(String.self, forKey: .proxyHost)) != nil))
     }
 
     func encode(to encoder: Encoder) throws {
@@ -381,21 +223,22 @@ struct Account: Identifiable, Codable, Equatable {
         guard let first = displayName.first(where: { $0.isLetter || $0.isNumber }) else {
             return "m"
         }
-        return String(String(first).uppercased().prefix(2))
+        return String(first).uppercased()
     }
 
     var color: Color {
         Color(hex: colorHex)
     }
 
+    func matches(query: String) -> Bool {
+        matches(normalizedQuery: query
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
     /// Query already trimmed+lowercased by the caller, so a list
     /// filter does not redo that work for every account.
     func matches(normalizedQuery q: String) -> Bool {
         if q.isEmpty { return true }
-        // The search field caps at 128; a longer query can
-        // never match a capped field and must not turn every
-        // row into a megabyte substring scan.
-        guard q.count <= 256 else { return false }
         if name.lowercased().contains(q) { return true }
         if displayName.lowercased().contains(q) { return true }
         if let identity, identity.lowercased().contains(q) { return true }
@@ -417,12 +260,6 @@ struct AccountDraft {
     var proxyPortText: String = ""
     var proxyUsername: String = ""
     var proxyPassword: String = ""
-    /// True only when the user actually typed/confirmed the
-    /// password in this edit session. Store-side guard: when
-    /// the endpoint changes and this is false, a password
-    /// carried over from the old endpoint is cleared instead
-    /// of being paired with (sent to) the new host.
-    var proxyPasswordExplicitlySet: Bool = false
     var forceProxy: Bool = false
     /// Newly picked avatar image (already downscaled/re-encoded), if any.
     var newAvatarImageData: Data?
@@ -502,13 +339,7 @@ struct AccountDraft {
         // Bound credential lengths: an unbounded username bloats
         // accounts.json and makes the .musecred export exceed the
         // importer's proxy-length cap.
-        // Username length is judged after the same trimming
-        // ProxySettings init applies: padding alone must not
-        // make a valid username "too long".
-        guard proxyUsername
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .count <= ProxySettings.maxUsernameLength,
-              proxyPassword.count <= ProxySettings.maxPasswordLength else {
+        guard proxyUsername.count <= 256, proxyPassword.count <= 1024 else {
             return false
         }
         let portText = proxyPortText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -548,11 +379,9 @@ enum LoginState: Equatable {
 
 extension Color {
     init(hex: String) {
-        var cleanedHex = hex
+        let cleanedHex = hex
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanedHex.hasPrefix("#") {
-            cleanedHex.removeFirst()
-        }
+            .replacingOccurrences(of: "#", with: "")
 
         let value = cleanedHex.count == 6 ? (UInt64(cleanedHex, radix: 16) ?? 0x2563EB) : 0x2563EB
         let red = Double((value >> 16) & 0xFF) / 255.0

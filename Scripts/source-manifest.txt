@@ -1,5 +1,5 @@
-# MuseLauncher 1.5.5 (28) source-package manifest: every file that must be
-# in MuseLauncher-1.5.5-source.zip, one relative path per line, sorted.
+# MuseLauncher 1.5.6 (29) source-package manifest: every file that must be
+# in MuseLauncher-1.5.6-source.zip, one relative path per line, sorted.
 # Scripts/package-source.sh packages exactly this list from the worktree;
 # .github/workflows/unpack-source.yml hard-codes the same list and refuses
 # a zip whose manifest differs, so adding/removing a source file means

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Static validation for MuseLauncher 1.5.5 (28). No iOS SDK required for
+# Static validation for MuseLauncher 1.5.6 (29). No iOS SDK required for
 # the structured checks; the default mode additionally parses every Swift
 # source with swiftc when available.
 #
@@ -55,7 +55,7 @@ from pathlib import Path
 
 MODE, DEFAULT_ROOT = sys.argv[1], Path(sys.argv[2])
 ARGS = sys.argv[3:]
-VERSION, BUILD, BUNDLE = "1.5.5", "28", "com.misskey24.muselauncher"
+VERSION, BUILD, BUNDLE = "1.5.6", "29", "com.misskey24.muselauncher"
 USAGE_KEYS = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
               "NSPhotoLibraryUsageDescription",
               "NSPhotoLibraryAddUsageDescription",
@@ -412,7 +412,7 @@ def structured(root):
     # Actual tree vs manifest (build junk excluded; anything else extra
     # would be silently omitted from the source package).
     junk_dirs = {".git", "build", "Payload", "DerivedData", ".build", "xcuserdata"}
-    junk_files = {".DS_Store", "MuseLauncher-1.5.5-source.zip"}
+    junk_files = {".DS_Store", "MuseLauncher-1.5.6-source.zip"}
     actual = []
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = Path(dirpath).relative_to(root)
@@ -459,14 +459,14 @@ def structured(root):
             check(re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", m.group(1)),
                   f"{wf}: action not pinned to a full commit SHA: {m.group(1)}")
     build_yml = (root / ".github/workflows/build.yml").read_text(encoding="utf-8")
-    check("paths-ignore: [MuseLauncher-1.5.5-source.zip]" in build_yml,
+    check("paths-ignore: [MuseLauncher-1.5.6-source.zip]" in build_yml,
           "build.yml must paths-ignore the source zip")
     check("if: github.ref == 'refs/heads/main'" in build_yml,
           "build.yml publish must stay main-only")
     gitignore = [ln.strip() for ln in (root / ".gitignore").read_text(encoding="utf-8").splitlines()]
     for needed in ("hidden/", "build/", "Payload/", "*.ipa", "*.xcodeproj/"):
         check(needed in gitignore, f".gitignore lacks {needed}")
-    check("MuseLauncher-1.5.5-source.zip" not in gitignore and "*.zip" not in gitignore,
+    check("MuseLauncher-1.5.6-source.zip" not in gitignore and "*.zip" not in gitignore,
           ".gitignore must not ignore the source zip (unpack trigger)")
     readme = (root / "README.md").read_text(encoding="utf-8")
     for needle in (f"{VERSION} ({BUILD})", BUNDLE, "Xcode 26.4", "2.49.1"):
@@ -532,7 +532,7 @@ def check_ipa(path, expect_commit):
               "Assets.car suspiciously small (icon/catalog not compiled?)")
         info = plistlib.loads(z.read(base + "Info.plist"))
         check_info_common(info, "IPA")
-        check(info.get("CFBundleShortVersionString") == VERSION, "IPA version != 1.5.5")
+        check(info.get("CFBundleShortVersionString") == VERSION, "IPA version != 1.5.6")
         check(info.get("CFBundleVersion") == BUILD, f"IPA build != {BUILD}")
         check(info.get("CFBundleIdentifier") == BUNDLE, "IPA Bundle ID changed")
         check(info.get("MinimumOSVersion") == "17.0", "IPA MinimumOSVersion != 17.0")

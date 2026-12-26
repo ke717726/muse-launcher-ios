@@ -3,13 +3,6 @@ import UIKit
 
 // MARK: - List / templates / history
 
-/// First-wins de-duplication by identity for list rendering.
-private func workflowDeduped<T: Identifiable>(_ items: [T]) -> [T]
-where T.ID: Hashable {
-    var seen: Set<T.ID> = []
-    return items.filter { seen.insert($0.id).inserted }
-}
-
 struct WorkflowListView: View {
     @ObservedObject var store: AccountStore
     @ObservedObject var workflowStore: WorkflowStore
@@ -22,24 +15,6 @@ struct WorkflowListView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
-                if workflowStore.recoveredFromBackup {
-                    Section {
-                        Label(
-                            "工作流数据已从备份恢复，活动运行已暂停确认，以免重复发送。 / Workflow data was recovered from backup; active runs are paused for confirmation to avoid duplicate sends.",
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .font(.footnote)
-                        .foregroundColor(.orange)
-                    }
-                }
-                if let saveError = workflowStore.saveError {
-                    Section {
-                        Label(store.t(saveError),
-                              systemImage: "exclamationmark.triangle.fill")
-                            .font(.footnote)
-                            .foregroundColor(.red)
-                    }
-                }
                 if store.accounts.count < 2 {
                     Section {
                         Label(store.t("workflow_need_two_accounts"),
@@ -57,16 +32,16 @@ struct WorkflowListView: View {
                         Text(store.t("workflow_no_templates"))
                             .foregroundColor(.secondary)
                     }
-                    ForEach(workflowDeduped(workflowStore.templates)) { template in
+                    ForEach(workflowStore.templates) { template in
                         Button {
                             createTemplate = template
                             showingCreate = true
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(String(template.name.prefix(256)))
+                                Text(template.name)
                                     .foregroundColor(.primary)
                                     .lineLimit(1)
-                                Text(String(template.task.prefix(1_000)))
+                                Text(template.task)
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                     .lineLimit(2)
@@ -75,7 +50,7 @@ struct WorkflowListView: View {
                         .buttonStyle(.plain)
                         .swipeActions {
                             Button(role: .destructive) {
-                                Task { @MainActor in await workflowStore.deleteTemplate(id: template.id) }
+                                workflowStore.deleteTemplate(id: template.id)
                             } label: {
                                 Label(store.t("delete"), systemImage: "trash")
                             }
@@ -87,16 +62,11 @@ struct WorkflowListView: View {
                         Text(store.t("workflow_no_runs"))
                             .foregroundColor(.secondary)
                     }
-                    // The active run already has its own section
-                    // above; listing it again duplicated the
-                    // navigation identity in one List.
-                    ForEach(workflowDeduped(workflowStore.runs).filter {
-                        $0.id != workflowStore.activeRun?.id
-                    }) { run in
+                    ForEach(workflowStore.runs) { run in
                         runRow(run)
                             .swipeActions {
                                 Button(role: .destructive) {
-                                    Task { @MainActor in await workflowStore.deleteRun(id: run.id) }
+                                    workflowStore.deleteRun(id: run.id)
                                 } label: {
                                     Label(store.t("delete"), systemImage: "trash")
                                 }
@@ -152,7 +122,7 @@ struct WorkflowListView: View {
                     Circle()
                         .fill(statusColor(run.status))
                         .frame(width: 9, height: 9)
-                    Text(String(run.title.prefix(256)))
+                    Text(run.title)
                         .font(.body.weight(.semibold))
                         .lineLimit(1)
                     Spacer()
@@ -160,7 +130,7 @@ struct WorkflowListView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundColor(.secondary)
                 }
-                Text("\(store.t(run.status.localizationKey)) · \(String(run.currentStepText.prefix(512)))")
+                Text("\(store.t(run.status.localizationKey)) · \(run.currentStepText)")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -198,7 +168,6 @@ struct WorkflowCreateView: View {
     @State private var saveTemplate = false
     @State private var templateName = ""
     @State private var errorKey: String?
-    @State private var isStarting = false
 
     init(
         store: AccountStore,
@@ -237,24 +206,14 @@ struct WorkflowCreateView: View {
             Form {
                 Section(store.t("workflow_task")) {
                     TextField(store.t("workflow_title"), text: $title)
-                        .onChange(of: title) { _, newValue in
-                            if newValue.count > 256 {
-                                title = String(newValue.prefix(256))
-                            }
-                        }
                     TextEditor(text: $task)
                         .frame(minHeight: 110)
-                        .onChange(of: task) { _, newValue in
-                            if newValue.count > 20_000 {
-                                task = String(newValue.prefix(20_000))
-                            }
-                        }
                     Text(store.t("workflow_task_placeholder"))
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
                 Section(store.t("workflow_participants")) {
-                    ForEach(workflowDeduped(store.accounts)) { account in
+                    ForEach(store.accounts) { account in
                         Toggle(isOn: participantBinding(account.id)) {
                             Text(account.displayName)
                                 .lineLimit(1)
@@ -264,7 +223,7 @@ struct WorkflowCreateView: View {
                 Section(store.t("workflow_planner")) {
                     Picker(store.t("workflow_planner"), selection: $plannerID) {
                         Text("—").tag(UUID?.none)
-                        ForEach(workflowDeduped(participants)) { account in
+                        ForEach(participants) { account in
                             Text(account.displayName).tag(UUID?.some(account.id))
                         }
                     }
@@ -273,13 +232,6 @@ struct WorkflowCreateView: View {
                     Toggle(store.t("workflow_save_template"), isOn: $saveTemplate)
                     if saveTemplate {
                         TextField(store.t("workflow_template_name"), text: $templateName)
-                            .onChange(of: templateName) { _, newValue in
-                                if newValue.count > 256 {
-                                    templateName = String(
-                                        newValue.prefix(256)
-                                    )
-                                }
-                            }
                     }
                 }
                 Section {
@@ -299,7 +251,7 @@ struct WorkflowCreateView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .glassProminentButton()
-                    .disabled(!canStart || isStarting)
+                    .disabled(!canStart)
                 }
             }
             .navigationTitle(store.t("workflow_new"))
@@ -330,29 +282,25 @@ struct WorkflowCreateView: View {
     }
 
     private func start() {
-        guard let plannerID, !isStarting else { return }
-        isStarting = true
+        guard let plannerID else { return }
         let ordered = store.accounts.map(\.id).filter { participantIDs.contains($0) }
-        Task { @MainActor in
-            defer { isStarting = false }
-            guard let runID = await workflowStore.createRun(
-                title: title,
-                task: task,
-                participantIDs: ordered,
-                plannerAccountID: plannerID,
-                saveAsTemplateName: saveTemplate
-                    ? (templateName.isEmpty ? title : templateName)
-                    : nil
-            ) else {
-                errorKey = workflowStore.saveError ?? "workflow_invalid_run"
-                return
-            }
-            if workflowStore.startRun(id: runID) {
-                dismiss()
-                onStarted(runID)
-            } else {
-                errorKey = workflowStore.saveError ?? "workflow_invalid_run"
-            }
+        guard let runID = workflowStore.createRun(
+            title: title,
+            task: task,
+            participantIDs: ordered,
+            plannerAccountID: plannerID,
+            saveAsTemplateName: saveTemplate
+                ? (templateName.isEmpty ? title : templateName)
+                : nil
+        ) else {
+            errorKey = "workflow_invalid_run"
+            return
+        }
+        if workflowStore.startRun(id: runID) {
+            dismiss()
+            onStarted(runID)
+        } else {
+            errorKey = workflowStore.saveError ?? "workflow_invalid_run"
         }
     }
 }
@@ -408,7 +356,7 @@ struct WorkflowDetailView: View {
                 if let attention = run?.attention,
                    attention.kind == .planParseFailed
                     || attention.kind == .verdictParseFailed {
-                    manualText = String(attention.rawText.prefix(200_000))
+                    manualText = attention.rawText
                 } else {
                     manualText = ""
                 }
@@ -476,7 +424,7 @@ struct WorkflowDetailView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
-                    Text(String(run.task.prefix(4_000)))
+                    Text(run.task)
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .lineLimit(4)
@@ -492,15 +440,6 @@ struct WorkflowDetailView: View {
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
-                    // Background persist failures land here
-                    // asynchronously; surface them instead of
-                    // letting the run look saved when it is not.
-                    if let saveError = workflowStore.saveError {
-                        Label(store.t(saveError),
-                              systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundColor(.red)
-                    }
                 }
                 controls(run)
             }
@@ -514,7 +453,7 @@ struct WorkflowDetailView: View {
                     Text(store.t("workflow_no_nodes"))
                         .foregroundColor(.secondary)
                 }
-                ForEach(workflowDeduped(run.nodes)) { node in
+                ForEach(run.nodes) { node in
                     nodeRow(run: run, node: node, namesByID: namesByID)
                 }
                 if editable {
@@ -550,7 +489,7 @@ struct WorkflowDetailView: View {
 
             if !run.summary.isEmpty {
                 Section(store.t("workflow_summary")) {
-                    Text(String(run.summary.prefix(50_000)))
+                    Text(run.summary)
                         .font(.caption)
                         .textSelection(.enabled)
                     Button {
@@ -641,37 +580,27 @@ struct WorkflowDetailView: View {
     }
 
     private func duplicate(_ run: WorkflowRun) {
-        Task { @MainActor in
-            guard let newID = await workflowStore.createRun(
-                title: run.title,
-                task: run.task,
-                participantIDs: run.participantIDs,
-                plannerAccountID: run.plannerAccountID,
-                saveAsTemplateName: nil
-            ) else {
-                editErrorKey = workflowStore.saveError ?? "workflow_invalid_run"
-                return
-            }
-            if !workflowStore.startRun(id: newID) {
-                editErrorKey = workflowStore.saveError
-                    ?? "workflow_invalid_run"
-            }
-        }
+        guard let newID = workflowStore.createRun(
+            title: run.title,
+            task: run.task,
+            participantIDs: run.participantIDs,
+            plannerAccountID: run.plannerAccountID,
+            saveAsTemplateName: nil
+        ) else { return }
+        workflowStore.startRun(id: newID)
     }
+
     // MARK: Attention panel
 
     @ViewBuilder
     private func attentionSection(run: WorkflowRun, attention: WorkflowAttention) -> some View {
         Section(store.t("workflow_attention")) {
-            Label(
-                String(attention.message.prefix(2_000)),
-                systemImage: "exclamationmark.triangle.fill"
-            )
+            Label(attention.message, systemImage: "exclamationmark.triangle.fill")
                 .foregroundColor(.orange)
                 .font(.subheadline)
             if !attention.rawText.isEmpty {
                 DisclosureGroup(store.t("workflow_raw_reply")) {
-                    Text(String(attention.rawText.prefix(50_000)))
+                    Text(attention.rawText)
                         .font(.caption)
                         .textSelection(.enabled)
                 }
@@ -679,11 +608,6 @@ struct WorkflowDetailView: View {
             if showsManualEditor(attention.kind) {
                 TextEditor(text: $manualText)
                     .frame(minHeight: 110)
-                    .onChange(of: manualText) { _, newValue in
-                        if newValue.count > 200_000 {
-                            manualText = String(newValue.prefix(200_000))
-                        }
-                    }
                     .overlay(alignment: .topLeading) {
                         if manualText.isEmpty {
                             Text(store.t("workflow_manual_placeholder"))
@@ -790,15 +714,15 @@ struct WorkflowDetailView: View {
     ) -> some View {
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 6) {
-                Text(String(node.instructions.prefix(8_000)))
+                Text(node.instructions)
                     .font(.caption)
                 if !node.acceptance.isEmpty {
-                    Text("\(store.t("workflow_node_acceptance"))：\(String(node.acceptance.prefix(2_000)))")
+                    Text("\(store.t("workflow_node_acceptance"))：\(node.acceptance)")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
                 if !node.dependencies.isEmpty {
-                    Text("\(store.t("workflow_node_depends_on"))：\(String(node.dependencies.prefix(30).joined(separator: ", ").prefix(2_000)))")
+                    Text("\(store.t("workflow_node_depends_on"))：\(node.dependencies.joined(separator: ", "))")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -821,7 +745,7 @@ struct WorkflowDetailView: View {
                 if !node.output.isEmpty {
                     Text(store.t("workflow_output"))
                         .font(.caption.weight(.semibold))
-                    Text(String(node.output.prefix(50_000)))
+                    Text(node.output)
                         .font(.caption)
                         .textSelection(.enabled)
                         .lineLimit(30)
@@ -842,7 +766,7 @@ struct WorkflowDetailView: View {
                     .fill(nodeColor(node.status))
                     .frame(width: 9, height: 9)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(String(node.title.prefix(256)))
+                    Text(node.title)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Text("\(node.id) · \(store.t(node.capability.localizationKey)) · \(store.t(node.status.localizationKey))")
@@ -903,15 +827,10 @@ struct WorkflowDetailView: View {
             merged.dependencies = edited.dependencies
             merged.assignedAccountID = edited.assignedAccountID
             nodes[index] = merged
-        } else if nodes.count < 30 {
-            nodes.append(edited)
         } else {
-            editErrorKey = "workflow_parse_node_count"
-            return
+            nodes.append(edited)
         }
-        Task { @MainActor in
-            editErrorKey = await workflowStore.updateNodes(runID: runID, nodes: nodes)
-        }
+        editErrorKey = workflowStore.updateNodes(runID: runID, nodes: nodes)
     }
 }
 
@@ -961,11 +880,6 @@ struct WorkflowNodeEditView: View {
                 Section {
                     LabeledContent("id", value: node.id)
                     TextField(store.t("workflow_node_title"), text: $title)
-                        .onChange(of: title) { _, newValue in
-                            if newValue.count > 512 {
-                                title = String(newValue.prefix(512))
-                            }
-                        }
                     Picker(store.t("workflow_node_capability"), selection: $capability) {
                         ForEach(WorkflowCapability.allCases, id: \.self) { capability in
                             Text(store.t(capability.localizationKey)).tag(capability)
@@ -973,7 +887,7 @@ struct WorkflowNodeEditView: View {
                     }
                     Picker(store.t("workflow_node_assignee"), selection: $assigneeID) {
                         Text(store.t("workflow_node_auto_assign")).tag(UUID?.none)
-                        ForEach(workflowDeduped(participants)) { account in
+                        ForEach(participants) { account in
                             Text(account.displayName).tag(UUID?.some(account.id))
                         }
                     }
@@ -981,36 +895,15 @@ struct WorkflowNodeEditView: View {
                 Section(store.t("workflow_node_instructions")) {
                     TextEditor(text: $instructions)
                         .frame(minHeight: 90)
-                        .onChange(of: instructions) { _, newValue in
-                            if newValue.count > 20_000 {
-                                instructions = String(
-                                    newValue.prefix(20_000)
-                                )
-                            }
-                        }
                 }
                 Section(store.t("workflow_node_acceptance")) {
                     TextEditor(text: $acceptance)
                         .frame(minHeight: 60)
-                        .onChange(of: acceptance) { _, newValue in
-                            if newValue.count > 10_000 {
-                                acceptance = String(
-                                    newValue.prefix(10_000)
-                                )
-                            }
-                        }
                 }
                 Section(store.t("workflow_node_dependencies")) {
                     TextField("node_1, node_2", text: $dependenciesText)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                        .onChange(of: dependenciesText) { _, newValue in
-                            if newValue.count > 2_000 {
-                                dependenciesText = String(
-                                    newValue.prefix(2_000)
-                                )
-                            }
-                        }
                 }
                 if !isNew {
                     Section {
@@ -1038,29 +931,18 @@ struct WorkflowNodeEditView: View {
                         edited.acceptance = acceptance
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         edited.capability = capability
-                        var seenDependencies = Set<String>()
                         edited.dependencies = dependenciesText
                             .split(separator: ",")
                             .compactMap {
                                 WorkflowPlanParser.sanitizeID(String($0))
                             }
-                            .filter {
-                                $0 != node.id
-                                    && seenDependencies.insert($0).inserted
-                            }
-                            .prefix(30)
-                            .map { $0 }
                         edited.assignedAccountID = assigneeID
                         onSave(edited, false)
                         dismiss()
                     }
                     .disabled(
                         title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || title.count > 200
                             || instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || instructions.count > 8000
-                            || acceptance.count > 2000
-                            || dependenciesText.count > 2000
                     )
                 }
             }

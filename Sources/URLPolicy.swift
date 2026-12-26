@@ -26,8 +26,7 @@ enum URLPolicy {
     /// port 80 is dropped (it is the http default, not an
     /// https endpoint); any other explicit port is kept.
     static func upgradedHTTPSURL(_ url: URL) -> URL? {
-        guard url.absoluteString.count <= 8192,
-              url.scheme?.lowercased() == "http",
+        guard url.scheme?.lowercased() == "http",
               let host = url.host, !host.isEmpty,
               var components = URLComponents(
                   url: url, resolvingAgainstBaseURL: false
@@ -35,14 +34,7 @@ enum URLPolicy {
             return nil
         }
         components.scheme = "https"
-        // Canonical host: case and a trailing root dot are the
-        // same host to the resolver, but string comparisons
-        // downstream (conversation binding, trust lists) must
-        // not see two spellings of it.
-        if let canonical = canonicalHost(host) {
-            components.host = canonical
-        }
-        if components.port == 80 || components.port == 443 {
+        if components.port == 80 {
             components.port = nil
         }
         return components.url
@@ -85,54 +77,8 @@ enum URLPolicy {
         "ecto1usercontent.com"
     ]
 
-    /// Canonical host spelling: lowercased, trailing root
-    /// dots folded, percent-escapes decoded once (so
-    /// `%6duse.ai` cannot slip past a trust list in one
-    /// spelling and resolve as `muse.ai` in another), and
-    /// canonically composed. Returns nil for anything that
-    /// is not a plain DNS name after decoding.
-    static func canonicalHost(_ host: String) -> String? {
-        var normalized = host
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if normalized.contains("%") {
-            guard let decoded = normalized
-                .removingPercentEncoding else { return nil }
-            normalized = decoded.lowercased()
-        }
-        normalized = normalized.precomposedStringWithCanonicalMapping
-        // A trailing root dot is the same host to the resolver
-        // and to WebKit; without folding it, `muse.ai.` missed
-        // every trust list and the login flow was treated as an
-        // external page.
-        while normalized.hasSuffix(".") {
-            normalized.removeLast()
-        }
-        guard !normalized.isEmpty, normalized.count <= 253,
-              !normalized.hasPrefix("."),
-              !normalized.contains("..") else { return nil }
-        for label in normalized.split(
-            separator: ".", omittingEmptySubsequences: false
-        ) {
-            guard (1...63).contains(label.count),
-                  !label.hasPrefix("-"), !label.hasSuffix("-"),
-                  label.allSatisfy({
-                      $0.isASCII
-                          && ($0.isLetter || $0.isNumber || $0 == "-")
-                  }) else { return nil }
-        }
-        return normalized
-    }
-
     static func hostMatches(_ host: String, domains: [String]) -> Bool {
-        guard let normalized = canonicalHost(host) else {
-            return false
-        }
-        // canonicalHost already proved every label is a plain
-        // DNS label: a leading dot (".muse.ai"), underscores,
-        // spaces or other URL-parser leftovers never satisfy a
-        // trust list by suffix alone. IDN hosts arrive as
-        // punycode.
+        let normalized = host.lowercased()
         return domains.contains { domain in
             normalized == domain || normalized.hasSuffix("." + domain)
         }

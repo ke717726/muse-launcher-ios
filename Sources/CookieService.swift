@@ -12,417 +12,29 @@ import WebKit
 enum CookieService {
     static let sessionCookieName = "hatch_sess"
 
-    // MARK: - Persistent website-data deletion queue
-    //
-    // Deleting an account must eventually remove its
-    // WKWebsiteDataStore, but removal can fail while WebKit
-    // still holds the store, and the app can be killed
-    // mid-retry. IDs are persisted (UserDefaults) before the
-    // first attempt and removed only after removal succeeds
-    // (or the account provably exists again, e.g. restored
-    // from a backup, in which case its data is live again).
-    // Processing retries at every launch and on enqueue.
-    private static let deletionQueueKey =
-        "pendingWebsiteDataDeletions.v1"
-    /// Set by AccountStore; true means the ID is a live (or
-    /// rollback-able) account whose data must not be deleted.
-    @MainActor static var websiteDataLiveCheck: ((UUID) -> Bool)?
-    @MainActor private static var deletionProcessing = false
-    @MainActor private static var deletionAttempted: Set<UUID> = []
-    @MainActor private static var deletionFailureHandlers:
-        [UUID: () -> Void] = [:]
-
-    @MainActor
-    static func enqueueWebsiteDataDeletion(
-        _ accountID: UUID, onFailure: (() -> Void)? = nil
-    ) {
-        var queue = pendingWebsiteDataDeletions()
-        if !queue.contains(accountID) {
-            queue.append(accountID)
-            UserDefaults.standard.set(
-                queue.map(\.uuidString), forKey: deletionQueueKey
-            )
-        }
-        if let onFailure {
-            deletionFailureHandlers[accountID] = onFailure
-        }
-        // A re-enqueue after a failed pass (e.g. a restore
-        // re-injected cookies after removal succeeded) must
-        // be attempted again in this launch too.
-        deletionAttempted.remove(accountID)
-        processPendingWebsiteDataDeletions()
-    }
-
-    @MainActor
-    private static func pendingWebsiteDataDeletions() -> [UUID] {
-        let raw = UserDefaults.standard.stringArray(
-            forKey: deletionQueueKey
-        ) ?? []
-        // Bounded, deduplicated: a damaged defaults value
-        // must not turn launch into an unbounded loop.
-        var seen: Set<UUID> = []
-        return raw.prefix(1_000).compactMap { value in
-            guard let id = UUID(uuidString: value),
-                  seen.insert(id).inserted else { return nil }
-            return id
-        }
-    }
-
-    @MainActor
-    private static func dequeueWebsiteDataDeletion(_ id: UUID) {
-        let queue = pendingWebsiteDataDeletions().filter { $0 != id }
-        if queue.isEmpty {
-            UserDefaults.standard.removeObject(
-                forKey: deletionQueueKey
-            )
-        } else {
-            UserDefaults.standard.set(
-                queue.map(\.uuidString), forKey: deletionQueueKey
-            )
-        }
-        deletionFailureHandlers.removeValue(forKey: id)
-    }
-
-    @MainActor
-    static func processPendingWebsiteDataDeletions() {
-        guard !deletionProcessing else { return }
-        deletionProcessing = true
-        // GCD recursion, no Swift Task: this runs on the
-        // cold-launch chain (build 22 crash class).
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                processNextWebsiteDataDeletion()
-            }
-        }
-    }
-
-    @MainActor
-    private static func processNextWebsiteDataDeletion() {
-        guard let id = pendingWebsiteDataDeletions().first(
-            where: { !deletionAttempted.contains($0) }
-        ) else {
-            deletionProcessing = false
-            deletionAttempted = []
-            return
-        }
-        deletionAttempted.insert(id)
-        if websiteDataLiveCheck?(id) == true {
-            dequeueWebsiteDataDeletion(id)
-            processNextWebsiteDataDeletion()
-            return
-        }
-        attemptWebsiteDataDeletion(id: id, attempt: 0)
-    }
-
-    @MainActor
-    private static func attemptWebsiteDataDeletion(
-        id: UUID, attempt: Int
-    ) {
-        // The account may have been restored while retrying;
-        // never delete live data.
-        if websiteDataLiveCheck?(id) == true {
-            finishWebsiteDataDeletion(id: id, removed: true)
-            return
-        }
-        WKWebsiteDataStore.remove(
-            forIdentifier: id
-        ) { error in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    if error == nil {
-                        finishWebsiteDataDeletion(
-                            id: id, removed: true
-                        )
-                    } else if attempt < 7 {
-                        DispatchQueue.main.asyncAfter(
-                            deadline: .now() + 0.25
-                        ) {
-                            MainActor.assumeIsolated {
-                                attemptWebsiteDataDeletion(
-                                    id: id, attempt: attempt + 1
-                                )
-                            }
-                        }
-                    } else {
-                        finishWebsiteDataDeletion(
-                            id: id, removed: false
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    @MainActor
-    private static func finishWebsiteDataDeletion(
-        id: UUID, removed: Bool
-    ) {
-        if removed {
-            dequeueWebsiteDataDeletion(id)
-        } else {
-            // Stay queued for the next launch/enqueue;
-            // surface once to whoever enqueued it.
-            deletionFailureHandlers.removeValue(forKey: id)?()
-        }
-        processNextWebsiteDataDeletion()
-    }
-
     @MainActor
     static func dataStore(for accountID: UUID) -> WKWebsiteDataStore {
         WKWebsiteDataStore(forIdentifier: accountID)
     }
 
     @MainActor
-    static func allCookies(
-        for accountID: UUID, timeout: TimeInterval = 15
-    ) async -> [HTTPCookie] {
+    static func allCookies(for accountID: UUID) async -> [HTTPCookie] {
         let store = dataStore(for: accountID).httpCookieStore
-        // Bounded wait: a wedged WebKit cookie store must not
-        // hang credential export/login checks forever. The
-        // timeout is generous; on expiry the caller sees an
-        // empty store (and export verification fails closed).
-        // Concrete resume-once box + GCD timeout, no
-        // withTaskCancellationHandler nesting and no generic
-        // continuation box (build 22 crash class on
-        // iOS 17.1.2): cancellation no longer resumes early,
-        // the timeout cap is the bound and callers discard
-        // cancelled results anyway. The cap is 15s by
-        // default (export/restore verification); the
-        // login-state sweep passes 5s so one wedged store
-        // cannot stall every account's dot behind it.
-        let once = CookieListOnce()
-        store.getAllCookies { cookies in
-            once.resume(cookies)
-        }
-        once.startTimeout(seconds: timeout, value: [])
-        while true {
-            if let value = once.finishedValue() { return value }
-            try? await Task.sleep(nanoseconds: 200_000_000)
+        return await withCheckedContinuation { continuation in
+            store.getAllCookies { cookies in
+                continuation.resume(returning: cookies)
+            }
         }
     }
 
     @MainActor
-    @discardableResult
-    static func setCookie(
-        _ cookie: HTTPCookie, for accountID: UUID,
-        timeout: TimeInterval = 15
-    ) async -> Bool {
-        guard timeout > 0 else { return false }
+    static func setCookie(_ cookie: HTTPCookie, for accountID: UUID) async {
         let store = dataStore(for: accountID).httpCookieStore
-        let once = CookieVoidOnce()
-        store.setCookie(cookie) {
-            once.resume(true)
-        }
-        once.startTimeout(seconds: timeout)
-        while true {
-            if let value = once.finishedValue() { return value }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
-    }
-
-    /// Completion core for the cold-launch chain: no Swift
-    /// Task/continuation, GCD timeout, completion exactly
-    /// once on the main actor.
-    @MainActor
-    static func allCookies(
-        for accountID: UUID, timeout: TimeInterval = 15,
-        completion: @escaping @MainActor ([HTTPCookie]) -> Void
-    ) {
-        guard timeout > 0 else {
-            completion([])
-            return
-        }
-        let store = dataStore(for: accountID).httpCookieStore
-        let once = CookieListOnce()
-        once.onFinish = { cookies in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { completion(cookies) }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            store.setCookie(cookie) {
+                continuation.resume()
             }
         }
-        store.getAllCookies { cookies in
-            once.resume(cookies)
-        }
-        once.startTimeout(seconds: timeout, value: [])
-    }
-
-    @MainActor
-    static func setCookie(
-        _ cookie: HTTPCookie, for accountID: UUID,
-        timeout: TimeInterval = 15,
-        completion: @escaping @MainActor (Bool) -> Void
-    ) {
-        guard timeout > 0 else {
-            completion(false)
-            return
-        }
-        let store = dataStore(for: accountID).httpCookieStore
-        let once = CookieVoidOnce()
-        once.onFinish = { ok in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { completion(ok) }
-            }
-        }
-        store.setCookie(cookie) {
-            once.resume(true)
-        }
-        once.startTimeout(seconds: timeout)
-    }
-
-    /// Sequential batch write under ONE total deadline
-    /// (P1-2): per-cookie 15s caps alone let a wedged store
-    /// stall restore/replay for cookies x 15s (up to 1000).
-    /// Each write gets only the time left; expiry or a
-    /// shouldContinue veto fails the batch (callers keep
-    /// the pending copy / report restore failure).
-    @MainActor
-    static func setCookies(
-        _ cookies: [HTTPCookie], for accountID: UUID,
-        totalTimeout: TimeInterval,
-        shouldContinue: @escaping @MainActor () -> Bool = { true },
-        completion: @escaping @MainActor (Bool) -> Void
-    ) {
-        let deadline = Date().addingTimeInterval(totalTimeout)
-        func step(_ index: Int) {
-            if index >= cookies.count {
-                completion(true)
-                return
-            }
-            guard shouldContinue() else {
-                completion(false)
-                return
-            }
-            let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 0 else {
-                completion(false)
-                return
-            }
-            setCookie(
-                cookies[index], for: accountID,
-                timeout: min(15, remaining)
-            ) { ok in
-                guard ok else {
-                    completion(false)
-                    return
-                }
-                step(index + 1)
-            }
-        }
-        step(0)
-    }
-
-    /// Concrete resume-once boxes for the cookie-store
-    /// timeout race. A result that arrives before the
-    /// continuation registers is stored and delivered when
-    /// it registers; the GCD timeout is cancelled on any
-    /// resume instead of lingering for the full 15s.
-    private final class CookieListOnce: @unchecked Sendable {
-        private let lock = NSLock()
-        private var result: [HTTPCookie]?
-        private var finished = false
-        private var timeoutItem: DispatchWorkItem?
-        var onFinish: (([HTTPCookie]) -> Void)?
-
-        func startTimeout(seconds: TimeInterval, value: [HTTPCookie]) {
-            let item = DispatchWorkItem { [weak self] in
-                self?.resume(value)
-            }
-            lock.lock()
-            if finished {
-                lock.unlock()
-                item.cancel()
-                return
-            }
-            timeoutItem = item
-            lock.unlock()
-            DispatchQueue.global().asyncAfter(
-                deadline: .now() + seconds, execute: item
-            )
-        }
-
-        func resume(_ value: [HTTPCookie]) {
-            lock.lock()
-            guard !finished else {
-                lock.unlock()
-                return
-            }
-            finished = true
-            result = value
-            let item = timeoutItem
-            timeoutItem = nil
-            let finish = onFinish
-            onFinish = nil
-            lock.unlock()
-            item?.cancel()
-            finish?(value)
-        }
-
-        func finishedValue() -> [HTTPCookie]? {
-            lock.lock(); defer { lock.unlock() }
-            return finished ? result : nil
-        }
-    }
-
-    private final class CookieVoidOnce: @unchecked Sendable {
-        private let lock = NSLock()
-        private var result: Bool?
-        private var finished = false
-        private var timeoutItem: DispatchWorkItem?
-        var onFinish: ((Bool) -> Void)?
-
-        func startTimeout(seconds: TimeInterval) {
-            let item = DispatchWorkItem { [weak self] in
-                self?.resume(false)
-            }
-            lock.lock()
-            if finished {
-                lock.unlock()
-                item.cancel()
-                return
-            }
-            timeoutItem = item
-            lock.unlock()
-            DispatchQueue.global().asyncAfter(
-                deadline: .now() + seconds, execute: item
-            )
-        }
-
-        func resume(_ value: Bool) {
-            lock.lock()
-            guard !finished else {
-                lock.unlock()
-                return
-            }
-            finished = true
-            result = value
-            let item = timeoutItem
-            timeoutItem = nil
-            let finish = onFinish
-            onFinish = nil
-            lock.unlock()
-            item?.cancel()
-            finish?(value)
-        }
-
-        func finishedValue() -> Bool? {
-            lock.lock(); defer { lock.unlock() }
-            return finished ? result : nil
-        }
-    }
-
-    /// Canonical cookie identity for dedupe/verification,
-    /// shared by export, import validation and pending
-    /// replay so they can never disagree: ".muse.ai",
-    /// "muse.ai", "MUSE.AI." are one domain to the browser.
-    /// Export previously folded only case, so a store holding
-    /// both spellings exported duplicates the importer then
-    /// rejected -- failing the whole archive.
-    static func cookieIdentity(
-        domain: String, path: String, name: String
-    ) -> String {
-        var folded = domain.lowercased()
-        while folded.hasPrefix(".") { folded.removeFirst() }
-        while folded.hasSuffix(".") { folded.removeLast() }
-        return folded + "\u{1}" + path + "\u{1}" + name
     }
 
     /// Domain rule from the credential format spec: after removing one
@@ -432,10 +44,6 @@ enum CookieService {
         if host.hasPrefix(".") {
             host.removeFirst()
         }
-        if host.hasSuffix(".") {
-            host.removeLast()
-        }
-        guard host.count <= 253 else { return false }
         guard host == "muse.ai" || host.hasSuffix(".muse.ai") else {
             return false
         }
@@ -454,21 +62,9 @@ enum CookieService {
     /// `hatch_sess` on muse.ai means signed in; a session-only cookie is
     /// reported as unknown rather than guessing; absence means signed out.
     @MainActor
-    static func loginState(
-        for accountID: UUID, timeout: TimeInterval = 15
-    ) async -> LoginState {
-        let cookies = await allCookies(for: accountID, timeout: timeout)
+    static func loginState(for accountID: UUID) async -> LoginState {
+        let cookies = await allCookies(for: accountID)
         return loginState(from: cookies)
-    }
-
-    @MainActor
-    static func loginState(
-        for accountID: UUID, timeout: TimeInterval = 15,
-        completion: @escaping @MainActor (LoginState) -> Void
-    ) {
-        allCookies(for: accountID, timeout: timeout) { cookies in
-            completion(loginState(from: cookies))
-        }
     }
 
     static func loginState(from cookies: [HTTPCookie]) -> LoginState {
@@ -495,12 +91,7 @@ enum CookieService {
     static func hasUsableSessionCookie(_ cookies: [HTTPCookie]) -> Bool {
         let now = Date()
         return cookies.contains { cookie in
-            // Same rule as loginState: the session cookie
-            // counts only at path "/". A same-named cookie
-            // scoped to a subpath is not proof of sign-in and
-            // must not make export/restore claim success.
             guard cookie.name == sessionCookieName,
-                  cookie.path == "/",
                   isMuseCookieDomain(cookie.domain) else {
                 return false
             }
@@ -516,36 +107,22 @@ enum CookieService {
     /// account email/phone; some sites also keep a plain identity
     /// cookie. Only the extracted identity string leaves this
     /// function — cookie values are never logged or persisted.
+    @MainActor
+    static func identityFromCookies(for accountID: UUID) async -> String? {
+        let cookies = await allCookies(for: accountID)
+        return identity(from: cookies)
+    }
+
     static func identity(from cookies: [HTTPCookie]) -> String? {
-        // Single pass into rank buckets (session/auth first),
-        // capped per bucket and by total value bytes scanned:
-        // the old filter+prefix+sort lowercased names
-        // O(n log n) times on the caller's (main) thread and
-        // could miss the session cookie entirely when it sat
-        // past the first 2000 cookies. Bucketing sees every
-        // cookie's name/domain once and parses at most a
-        // bounded candidate set.
-        var buckets: [[HTTPCookie]] = [[], [], [], []]
-        for cookie in cookies
-        where isMuseCookieDomain(cookie.domain) {
-            let rank = cookieIdentityRank(cookie.name)
-            if buckets[rank].count < 64 {
-                buckets[rank].append(cookie)
-            }
+        let museCookies = cookies.filter { isMuseCookieDomain($0.domain) }
+        // Session/auth-looking cookies first, the rest after.
+        let ordered = museCookies.sorted { lhs, rhs in
+            cookieIdentityRank(lhs.name) < cookieIdentityRank(rhs.name)
         }
-        var scannedValueBytes = 0
-        for bucket in buckets {
-            for cookie in bucket {
-                scannedValueBytes += (cookie.value as NSString).length
-                guard scannedValueBytes <= 1024 * 1024 else {
-                    return nil
-                }
-                if let identity = identity(
-                    fromCookieValue: cookie.value,
-                    cookieName: cookie.name
-                ) {
-                    return identity
-                }
+        for cookie in ordered {
+            if let identity = identity(fromCookieValue: cookie.value,
+                                       cookieName: cookie.name) {
+                return identity
             }
         }
         return nil
@@ -567,9 +144,6 @@ enum CookieService {
 
     private static func identity(fromCookieValue rawValue: String,
                                  cookieName: String) -> String? {
-        // Identity cookies/JWTs are small; never percent-decode
-        // and JSON-parse an unbounded cookie value on this path.
-        guard rawValue.count <= 64 * 1024 else { return nil }
         var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
             value = String(value.dropFirst().dropLast())
@@ -606,8 +180,7 @@ enum CookieService {
 
     private static func jwtPayload(_ value: String) -> Any? {
         let segments = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard segments.count == 3,
-              segments.allSatisfy({ !$0.isEmpty && $0.count <= 32768 }) else {
+        guard segments.count == 3, segments.allSatisfy({ !$0.isEmpty }) else {
             return nil
         }
         let base64url = CharacterSet(charactersIn:
@@ -690,7 +263,7 @@ enum CookieService {
         let domain = String(parts[1]).lowercased()
         let localAllowed = CharacterSet(charactersIn:
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-")
-        guard !local.isEmpty, local.count <= 64,
+        guard !local.isEmpty,
               local.unicodeScalars.allSatisfy({ localAllowed.contains($0) }),
               domain.contains("."),
               !domain.hasPrefix("."), !domain.hasSuffix("."),

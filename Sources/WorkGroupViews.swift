@@ -7,8 +7,7 @@ struct WorkGroupAvatarView: View, Equatable {
     var circular: Bool = false
 
     var body: some View {
-        let size = size.isFinite ? min(max(size, 1), 512) : 44
-        return ZStack {
+        ZStack {
             Color(hex: group.colorHex)
             VStack(spacing: 0) {
                 Text(String(group.name.trimmingCharacters(in: .whitespaces).prefix(1)))
@@ -36,7 +35,6 @@ struct WorkGroupEditView: View {
 
     @State private var draft: WorkGroupDraft
     @State private var showingDissolveConfirm = false
-    @State private var saveFailed = false
     private let isNew: Bool
 
     init(store: AccountStore, group: WorkGroup?) {
@@ -55,11 +53,6 @@ struct WorkGroupEditView: View {
             Form {
                 Section(store.t("name")) {
                     TextField(store.t("group_name_placeholder"), text: $draft.name)
-                        .onChange(of: draft.name) { _, newValue in
-                            if newValue.count > 64 {
-                                draft.name = String(newValue.prefix(64))
-                            }
-                        }
                     if draft.trimmedName.count > 16 {
                         Text(store.t("name_too_long"))
                             .font(.footnote)
@@ -67,11 +60,6 @@ struct WorkGroupEditView: View {
                     }
                     TextField(store.t("tags_placeholder"), text: $draft.tagsText)
                         .autocorrectionDisabled()
-                        .onChange(of: draft.tagsText) { _, newValue in
-                            if newValue.count > 512 {
-                                draft.tagsText = String(newValue.prefix(512))
-                            }
-                        }
                 }
                 Section(store.t("color")) {
                     HStack(spacing: 12) {
@@ -135,9 +123,6 @@ struct WorkGroupEditView: View {
                         .disabled(!draft.isValid(isNew: isNew))
                 }
             }
-            .alert(store.t("save_failed"), isPresented: $saveFailed) {
-                Button(store.t("ok"), role: .cancel) {}
-            }
             .confirmationDialog(
                 store.t("group_dissolve_title"),
                 isPresented: $showingDissolveConfirm,
@@ -189,18 +174,12 @@ struct WorkGroupEditView: View {
     }
 
     private func save() {
-        // Explicit failure state: the sheet used to just stay
-        // up with no explanation when persistence refused.
         if isNew {
             if store.createGroup(draft: draft) != nil {
                 dismiss()
-            } else {
-                saveFailed = true
             }
         } else if store.updateGroup(draft: draft) {
             dismiss()
-        } else {
-            saveFailed = true
         }
     }
 }
@@ -225,10 +204,6 @@ struct WorkGroupDetailView: View {
     @State private var showingManualContinue = false
     @State private var isScanning = false
     @State private var scanMessage: String?
-    /// Initial (on-appear) scan, owned explicitly so
-    /// onDisappear can cancel it the way .task did.
-    @State private var initialScanTask: Task<Void, Never>?
-    @State private var isAppeared = false
 
     private var group: WorkGroup? {
         store.workGroups.first { $0.id == groupID }
@@ -256,9 +231,7 @@ struct WorkGroupDetailView: View {
         let currentMembers = currentGroup.map { store.members(of: $0) } ?? []
         var valid: [MergedThreadRecord] = []
         var invalid: [InvalidThread] = []
-        var seenThreadIDs: Set<String> = []
-        for record in store.threads(for: groupID)
-        where seenThreadIDs.insert(record.id).inserted {
+        for record in store.threads(for: groupID) {
             if let reason = store.effectiveInvalidReason(for: record) {
                 invalid.append(InvalidThread(record: record, reason: reason))
             } else {
@@ -330,29 +303,8 @@ struct WorkGroupDetailView: View {
                     )
                 }
             }
-            .onAppear {
-                isAppeared = true
-                // GCD, not .task: defer past the sheet's first
-                // frame, then run the same scan in an owned
-                // task that onDisappear cancels (below), so
-                // dismissing still stops the scan recording
-                // threads for a view that is gone. The
-                // isAppeared check covers a dismissal that
-                // lands before this block runs.
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard isAppeared, initialScanTask == nil
-                        else { return }
-                        initialScanTask = Task {
-                            await scan(activateAll: false)
-                        }
-                    }
-                }
-            }
-            .onDisappear {
-                isAppeared = false
-                initialScanTask?.cancel()
-                initialScanTask = nil
+            .task {
+                await scan(activateAll: false)
             }
         }
     }
@@ -462,14 +414,12 @@ struct WorkGroupDetailView: View {
     ) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(record.title.isEmpty
-                     ? store.t("group_thread_untitled")
-                     : String(record.title.prefix(512)))
+                Text(record.title.isEmpty ? store.t("group_thread_untitled") : record.title)
                     .foregroundColor(invalidReason == nil ? .primary : .secondary)
                     .lineLimit(2)
                 // Prefer the live display name (identity may have been
                 // detected after the snapshot was recorded).
-                Text("\(String((namesByID[record.accountID] ?? record.accountName).prefix(128))) · \(dateText(record.lastSeenAt))")
+                Text("\(namesByID[record.accountID] ?? record.accountName) · \(dateText(record.lastSeenAt))")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 if let invalidReason {
@@ -563,25 +513,19 @@ struct WorkGroupDetailView: View {
         guard !isScanning else { return }
         isScanning = true
         defer { isScanning = false }
-        let scanMembers = members
         if activateAll {
-            onActivateMembers(scanMembers)
+            onActivateMembers(members)
             try? await Task.sleep(nanoseconds: 1_200_000_000)
         }
         var scannedAny = false
         // Two passes: newly activated pages need time to load/hydrate
-        // before their sidebar links exist. Dismissing the sheet
-        // cancels the initial scan task (onDisappear); honour it
-        // instead of recording threads (and publishing) for a
-        // view that is gone.
+        // before their sidebar links exist.
         for pass in 0..<2 {
-            if Task.isCancelled { return }
             if pass > 0 {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
             }
-            for account in scanMembers
+            for account in members
             where activateAll || activatedIDs.contains(account.id) {
-                if Task.isCancelled { return }
                 guard webViewStore.existingWebView(for: account.id) != nil else {
                     continue
                 }
@@ -641,12 +585,7 @@ struct ManualContinuationView: View {
     @State private var text = ""
     @State private var isLoadingInfo = true
     @State private var isFilling = false
-    @State private var fillTask: Task<Void, Never>?
     @State private var resultMessage: String?
-    /// Initial page-info load, owned explicitly so
-    /// onDisappear can cancel it the way .task did.
-    @State private var pageInfoTask: Task<Void, Never>?
-    @State private var isAppeared = false
 
     var body: some View {
         NavigationStack {
@@ -676,11 +615,6 @@ struct ManualContinuationView: View {
                     }
                     TextEditor(text: $text)
                         .frame(minHeight: 180)
-                        .onChange(of: text) { _, newValue in
-                            if newValue.count > 100_000 {
-                                text = String(newValue.prefix(100_000))
-                            }
-                        }
                     Text(store.t("manual_continue_note"))
                         .font(.footnote)
                         .foregroundColor(.secondary)
@@ -716,44 +650,11 @@ struct ManualContinuationView: View {
                     }
                 }
             }
-            .onAppear {
-                isAppeared = true
-                // GCD, not .task: defer past the sheet's first
-                // frame, then load in an owned task that
-                // onDisappear cancels (below), matching the
-                // old .task cancellation. The isAppeared
-                // check covers a dismissal that lands before
-                // this block runs; pageInfoTask == nil keeps
-                // a duplicate onAppear from starting a second
-                // load (onDisappear clears it, so a later
-                // re-appear reloads as .task did).
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard isAppeared, pageInfoTask == nil
-                        else { return }
-                        pageInfoTask = Task {
-                            targetID = candidates.first?.id
-                            let info = await webViewStore
-                                .currentPageInfo(
-                                    accountID: sourceAccount.id
-                                )
-                            // Do not overwrite text the user
-                            // started typing while the page
-                            // info was loading.
-                            if text.isEmpty {
-                                text = template(info: info)
-                            }
-                            isLoadingInfo = false
-                        }
-                    }
-                }
-            }
-            .onDisappear {
-                isAppeared = false
-                pageInfoTask?.cancel()
-                pageInfoTask = nil
-                fillTask?.cancel()
-                fillTask = nil
+            .task {
+                targetID = candidates.first?.id
+                let info = await webViewStore.currentPageInfo(accountID: sourceAccount.id)
+                text = template(info: info)
+                isLoadingInfo = false
             }
         }
     }
@@ -763,30 +664,22 @@ struct ManualContinuationView: View {
         var lines: [String] = []
         if isChinese {
             lines.append("请基于下面这段上下文继续对话。")
-            if !info.title.isEmpty {
-                lines.append("标题：\(String(info.title.prefix(512)))")
-            }
-            if !info.urlString.isEmpty {
-                lines.append("原链接：\(String(info.urlString.prefix(4096)))")
-            }
+            if !info.title.isEmpty { lines.append("标题：\(info.title)") }
+            if !info.urlString.isEmpty { lines.append("原链接：\(info.urlString)") }
             lines.append("")
             lines.append("摘录：")
             lines.append(info.selectedText.isEmpty
                 ? "（在原页面选中文字后打开本功能可自动带入，或在此手动粘贴）"
-                : String(info.selectedText.prefix(50_000)))
+                : info.selectedText)
         } else {
             lines.append("Please continue the conversation based on the context below.")
-            if !info.title.isEmpty {
-                lines.append("Title: \(String(info.title.prefix(512)))")
-            }
-            if !info.urlString.isEmpty {
-                lines.append("Original link: \(String(info.urlString.prefix(4096)))")
-            }
+            if !info.title.isEmpty { lines.append("Title: \(info.title)") }
+            if !info.urlString.isEmpty { lines.append("Original link: \(info.urlString)") }
             lines.append("")
             lines.append("Excerpt:")
             lines.append(info.selectedText.isEmpty
                 ? "(Select text on the original page before opening this, or paste manually here.)"
-                : String(info.selectedText.prefix(50_000)))
+                : info.selectedText)
         }
         return lines.joined(separator: "\n")
     }
@@ -799,29 +692,18 @@ struct ManualContinuationView: View {
         isFilling = true
         resultMessage = nil
         onSwitchTarget(target)
-        // Capture the text being filled; edits during the wait
-        // must not change what lands in the composer, and
-        // dismissing the sheet cancels the fill instead of
-        // filling a composer the user has moved on from.
-        let fillText = text
-        fillTask?.cancel()
-        fillTask = Task { @MainActor in
+        Task { @MainActor in
             // Give the target page a moment to exist before filling.
             try? await Task.sleep(nanoseconds: 600_000_000)
-            guard !Task.isCancelled else {
-                isFilling = false
-                return
-            }
             let filled = await webViewStore.fillComposer(
                 accountID: target.id,
-                text: fillText
+                text: text
             )
             isFilling = false
-            guard !Task.isCancelled else { return }
             if filled {
                 resultMessage = store.t("manual_continue_filled")
             } else {
-                UIPasteboard.general.string = fillText
+                UIPasteboard.general.string = text
                 resultMessage = store.t("manual_continue_fill_failed")
             }
         }

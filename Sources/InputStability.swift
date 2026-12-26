@@ -30,34 +30,17 @@ final class KeyboardActivityCenter: ObservableObject {
 
     @Published private(set) var isVisible = false
     private(set) var lastChangeAt = Date.distantPast
-    /// Whether the app is foreground-active. Deliberately NOT
-    /// @Published: publishing it would redraw the account-bar
-    /// slot on every resign/active flip for no visual change.
-    /// Waiters poll it inside `waitUntilIdle` instead.
-    private(set) var isForeground =
-        UIApplication.shared.applicationState == .active
-    /// Page work (auto-approve / fill / workflow send / probes)
-    /// must defer not only while the keyboard is up but also
-    /// while the app is not foreground: backgrounding force-
-    /// resets `isVisible` to false, and releasing waiters on
-    /// that reset ran their JavaScript in the background (or
-    /// in the resign transition) instead of after return.
-    var shouldDeferPageWork: Bool { isVisible || !isForeground }
+    /// H1: willHide flips isVisible at the START of the hide
+    /// animation; page work must stay deferred until it ends.
+    private(set) var hideGraceUntil = Date.distantPast
+    var isBusyForPageWork: Bool {
+        isVisible || Date() < hideGraceUntil
+    }
     /// Last keyboard end frame seen, kept for foreground recalibration.
     private var lastFrame: CGRect?
-    /// Frame that was on screen when resign/background forced a reset.
-    /// Cleared only on a successful recalibration, a real
-    /// show/hide notification, or expiry of the retry window --
-    /// never merely because one recalibration attempt failed.
+    /// Frame that was on screen when resign/background forced a reset;
+    /// consumed by `recalibrateAfterForeground()`.
     private var frameBeforeBackgroundReset: CGRect?
-    /// Deadline for recalibration retries after foregrounding.
-    /// didBecomeActive can fire before the first responder is
-    /// restored or before the scene reports foregroundActive,
-    /// so a single failed check must not consume the frame:
-    /// that left a still-up keyboard permanently judged
-    /// hidden (no fresh willShow ever arrives for it).
-    private var recalibrateDeadline: Date?
-    private var recalibrateRetryTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
     /// Shared first-responder probe cache for waitUntilIdle:
     /// several waiters (task probe, identity, avatar, composer
@@ -66,16 +49,6 @@ final class KeyboardActivityCenter: ObservableObject {
     /// interval now serves every waiter.
     private var lastFirstResponderCheckAt = Date.distantPast
     private var lastFirstResponderCheckFound = true
-    /// Periodic stuck-visible self-heal, armed while the
-    /// keyboard is judged visible even when no waiter is
-    /// parked in waitUntilIdle (a missed willHide otherwise
-    /// left the account bar collapsed for the whole launch).
-    /// DispatchSourceTimer on the main queue, not a
-    /// Task.sleep loop: no Swift-concurrency task stays
-    /// parked for the whole keyboard session, and hiding
-    /// the keyboard cancels the timer outright (setVisible).
-    private var selfHealTimer: DispatchSourceTimer?
-    private var selfHealStaleChecks = 0
 
     private init() {
         let center = NotificationCenter.default
@@ -93,6 +66,7 @@ final class KeyboardActivityCenter: ObservableObject {
                 queue: .main
             ) { [weak self] note in
                 let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+                let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
                 // queue: .main already delivers on the main thread,
                 // so handle synchronously instead of hopping through
                 // a Task: `isVisible` then flips in the same runloop
@@ -103,7 +77,7 @@ final class KeyboardActivityCenter: ObservableObject {
                 // snapping away mid-animation).
                 MainActor.assumeIsolated {
                     self?.handleKeyboardNotification(
-                        name: name, frame: frame
+                        name: name, frame: frame, duration: duration
                     )
                 }
             }
@@ -112,42 +86,29 @@ final class KeyboardActivityCenter: ObservableObject {
         // willHide is not guaranteed when the app resigns active or
         // backgrounds with the keyboard up; reset instead of trusting
         // a notification that may never come.
-        // Brief inactive (Control Centre, Face ID, a system
-        // prompt) is not backgrounding: the keyboard and its
-        // first responder survive it, and force-resetting
-        // visibility there collapsed/expanded the account bar
-        // and released/re-parked page-work waiters for a
-        // sub-second interruption. Only a real backgrounding
-        // resets (willHide is not guaranteed there).
-        let resignToken = center.addObserver(
-            forName: UIApplication.willResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.noteResignActive()
+        // H5: willResignActive (notification centre, banners)
+        // must not fake a keyboard hide.
+        for name in [
+            UIApplication.didEnterBackgroundNotification,
+        ] {
+            let token = center.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.resetForBackground()
+                }
             }
+            observers.append(token)
         }
-        observers.append(resignToken)
-        let backgroundToken = center.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.resetForBackground()
-            }
-        }
-        observers.append(backgroundToken)
         let activeToken = center.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                self.isForeground = true
-                self.recalibrateAfterForeground()
+                self?.recalibrateAfterForeground()
             }
         }
         observers.append(activeToken)
@@ -155,18 +116,22 @@ final class KeyboardActivityCenter: ObservableObject {
 
     private func handleKeyboardNotification(
         name: Notification.Name,
-        frame: CGRect?
+        frame: CGRect?,
+        duration: TimeInterval = 0.25
     ) {
         switch name {
-        case UIResponder.keyboardWillHideNotification,
-             UIResponder.keyboardDidHideNotification:
-            clearPendingRecalibration()
+        case UIResponder.keyboardWillHideNotification:
+            frameBeforeBackgroundReset = nil
+            if let frame { lastFrame = frame }
+            hideGraceUntil = Date().addingTimeInterval(
+                max(duration, 0.2) + 0.05
+            )
+            setVisible(false)
+        case UIResponder.keyboardDidHideNotification:
+            frameBeforeBackgroundReset = nil
             if let frame { lastFrame = frame }
             setVisible(false)
         default:
-            // A real show/change-frame notification supersedes
-            // any pending foreground recalibration.
-            clearPendingRecalibration()
             // willShow / didShow / willChangeFrame: trust the actual
             // end frame. didShow in particular must re-check it — the
             // keyboard may have settled parked or as a short accessory
@@ -178,6 +143,14 @@ final class KeyboardActivityCenter: ObservableObject {
                 return
             }
             lastFrame = frame
+            // H4: interactive drag / frame change while visible
+            // must not flip hidden early; only willHide/didHide
+            // (or zero overlap) hides.
+            if name == UIResponder.keyboardWillChangeFrameNotification,
+               isVisible, Self.overlapHeight(frame: frame) > 0 {
+                return
+            }
+            hideGraceUntil = .distantPast
             setVisible(Self.isOnScreen(frame: frame))
         }
     }
@@ -210,111 +183,31 @@ final class KeyboardActivityCenter: ObservableObject {
         }
         return referenceRects.contains { rect in
             let intersection = rect.intersection(frame)
-            // >44pt: a hardware-keyboard accessory bar alone
-            // is 44pt and must not collapse the account bar
-            // or defer page work, but compact/floating
-            // software keyboards can be <=80pt tall -- the
-            // old >80 threshold judged those hidden, leaving
-            // the account bar up over the composer and every
-            // keyboard gate open mid-typing.
             return !intersection.isNull
-                && intersection.height > 44
+                && intersection.height > 80
                 && intersection.width > 0
         }
+    }
+
+    private static func overlapHeight(frame: CGRect) -> CGFloat {
+        var best: CGFloat = 0
+        for scene in UIApplication.shared.connectedScenes {
+            guard let ws = scene as? UIWindowScene else { continue }
+            for w in ws.windows {
+                let i = w.frame.intersection(frame)
+                if !i.isNull { best = max(best, i.height) }
+            }
+        }
+        return best
     }
 
     private func setVisible(_ visible: Bool) {
         guard isVisible != visible else { return }
         isVisible = visible
         lastChangeAt = Date()
-        if visible {
-            scheduleSelfHeal()
-        } else {
-            stopSelfHeal()
-        }
-    }
-
-    /// Two consecutive foreground checks (2s apart, past a
-    /// 3s grace after the show) with no text-input first
-    /// responder mean willHide was missed: reset instead of
-    /// trusting the stale frame forever. A real input
-    /// session always holds a first responder, so this
-    /// cannot fire mid-typing; backgrounded checks are
-    /// skipped (first-responder state there proves nothing).
-    private func scheduleSelfHeal() {
-        stopSelfHeal()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        // First check after 2s, then every 2s -- the same
-        // cadence as the old sleep loop.
-        timer.schedule(deadline: .now() + 2, repeating: 2)
-        timer.setEventHandler { [weak self] in
-            // Main-queue timer: already on the main thread.
-            MainActor.assumeIsolated {
-                self?.selfHealTick()
-            }
-        }
-        selfHealTimer = timer
-        timer.resume()
-    }
-
-    private func stopSelfHeal() {
-        selfHealTimer?.cancel()
-        selfHealTimer = nil
-        selfHealStaleChecks = 0
-    }
-
-    private func selfHealTick() {
-        guard isVisible else {
-            stopSelfHeal()
-            return
-        }
-        // Backgrounded / inside the post-show grace: skip
-        // this tick, keeping the stale count, as the old
-        // loop's `continue` did.
-        guard isForeground,
-              Date().timeIntervalSince(lastChangeAt) > 3
-        else { return }
-        if keyboardStateLooksStale(forceFresh: true) {
-            selfHealStaleChecks += 1
-            if selfHealStaleChecks >= 2 {
-                clearPendingRecalibration()
-                // setVisible(false) stops the timer.
-                setVisible(false)
-            }
-        } else {
-            selfHealStaleChecks = 0
-        }
-    }
-
-    /// Internal (not private): ContentView forwards
-    /// scenePhase .inactive here too -- a scene can go
-    /// inactive (split view, another window) without the
-    /// app resigning active, and page work must defer in
-    /// that state as well instead of running behind an
-    /// inactive scene.
-    func noteResignActive() {
-        // Foreground gate closes (page work defers), but
-        // keyboard visibility is left exactly as it was:
-        // didBecomeActive recalibrates if a frame was saved
-        // by a real backgrounding in between.
-        isForeground = false
-    }
-
-    private func clearPendingRecalibration() {
-        frameBeforeBackgroundReset = nil
-        recalibrateDeadline = nil
-        recalibrateRetryTask?.cancel()
-        recalibrateRetryTask = nil
     }
 
     private func resetForBackground() {
-        isForeground = false
-        // A retry loop from a brief foreground blip must not
-        // keep firing (or expire the frame) while backgrounded;
-        // the next foregrounding gets a fresh retry window.
-        recalibrateRetryTask?.cancel()
-        recalibrateRetryTask = nil
-        recalibrateDeadline = nil
         guard isVisible else { return }
         frameBeforeBackgroundReset = lastFrame
         setVisible(false)
@@ -323,64 +216,18 @@ final class KeyboardActivityCenter: ObservableObject {
     /// After returning to the foreground the keyboard may still be up
     /// without a fresh willShow. Restore visibility only if the frame
     /// that was on screen before the reset still overlaps the screen
-    /// AND a text input still holds first responder.
-    ///
-    /// A failed check does NOT consume the frame. The first
-    /// attempt races first-responder restoration and scene
-    /// activation, so failure is retried for up to 12 seconds;
-    /// only success, a real show/hide, or expiry clears the
-    /// pending frame. (Consuming it on the first failure left
-    /// `isVisible` false forever under a still-up keyboard:
-    /// the account bar reappeared over the composer and every
-    /// keyboard gate let page work run mid-typing.)
-    /// Idempotent: safe to call from both didBecomeActive and
-    /// scenePhase; repeat calls join the same retry window.
+    /// AND a text input still holds first responder — otherwise the
+    /// keyboard really is gone and the reset stands. Idempotent:
+    /// safe to call from both didBecomeActive and scenePhase.
     func recalibrateAfterForeground() {
-        // scenePhase can report .active a beat before
-        // didBecomeActive; either signal means foreground.
-        isForeground = true
-        guard !isVisible else { return }
-        // No saved frame (willShow itself was missed, or the
-        // keyboard came up during the inactive blip): a live
-        // text-input first responder under the last known
-        // on-screen frame is still proof enough.
-        let frame = frameBeforeBackgroundReset ?? lastFrame
-        guard let frame else { return }
+        guard !isVisible, let frame = frameBeforeBackgroundReset else {
+            return
+        }
+        frameBeforeBackgroundReset = nil
         if Self.isOnScreen(frame: frame),
            Self.hasTextInputFirstResponder() {
-            clearPendingRecalibration()
             lastFrame = frame
             setVisible(true)
-            return
-        }
-        let now = Date()
-        if recalibrateDeadline == nil {
-            recalibrateDeadline = now.addingTimeInterval(12)
-        }
-        guard let deadline = recalibrateDeadline, now < deadline else {
-            // Window expired with no first responder on the old
-            // frame: the keyboard really is gone. Expiring
-            // bounds the false-positive risk of a stale frame
-            // matching a later hardware-keyboard accessory bar.
-            clearPendingRecalibration()
-            return
-        }
-        guard recalibrateRetryTask == nil else { return }
-        recalibrateRetryTask = Task { @MainActor [weak self] in
-            // 350ms early (first-responder restoration is
-            // usually sub-second), backing off to 1s so a
-            // 12s window does not walk the window tree
-            // ~34 times.
-            let remaining = deadline.timeIntervalSinceNow
-            let delay: UInt64 = remaining > 9
-                ? 3200_000_000 : 1_000_000_000
-            try? await Task.sleep(nanoseconds: delay)
-            guard let self, !Task.isCancelled else { return }
-            self.recalibrateRetryTask = nil
-            guard self.isForeground else { return }
-            // Re-arms a fresh retry task while the window is
-            // still open; success/expiry leaves none behind.
-            self.recalibrateAfterForeground()
         }
     }
 
@@ -390,15 +237,7 @@ final class KeyboardActivityCenter: ObservableObject {
     /// state after a missed willHide.
     private static func hasTextInputFirstResponder() -> Bool {
         for scene in UIApplication.shared.connectedScenes {
-            // Foreground scenes only: a first responder
-            // left in a backgrounded scene proves nothing
-            // about the keyboard in front of the user, and
-            // counting it blocked the stuck-visible
-            // self-heal (and recalibration) indefinitely.
-            guard let windowScene = scene as? UIWindowScene,
-                  scene.activationState == .foregroundActive
-                    || scene.activationState == .foregroundInactive
-            else {
+            guard let windowScene = scene as? UIWindowScene else {
                 continue
             }
             for window in windowScene.windows
@@ -437,29 +276,13 @@ final class KeyboardActivityCenter: ObservableObject {
         return !lastFirstResponderCheckFound
     }
 
-    /// Suspends the caller (freeing the MainActor) until the app
-    /// is foreground AND the keyboard is hidden, or `timeout`
-    /// seconds of wall-clock time pass. Always returns on the
-    /// MainActor.
-    ///
-    /// Backgrounding never releases a waiter early: the
-    /// background reset flips `isVisible` to false, but
-    /// `shouldDeferPageWork` stays true via `!isForeground`,
-    /// so waiters released on that flip cannot run
-    /// auto-approve / composer-fill / workflow-send
-    /// JavaScript in the background. The timeout is a total
-    /// wall-clock deadline, backgrounded time included:
-    /// callers' post-wait `shouldDeferPageWork` re-check
-    /// decides whether anything may actually run.
-    ///
-    /// A still-visible state with no text-input first responder
-    /// after a 1-second foreground grace period (and once more
-    /// at the deadline) is treated as a missed willHide and
-    /// reset, so `while shouldDeferPageWork { waitUntilIdle }`
-    /// callers terminate instead of hanging on a stale true.
-    /// The stale check never runs while backgrounded: first
-    /// responder state there says nothing about the keyboard
-    /// the user will return to.
+    /// Suspends the caller (freeing the MainActor) until the keyboard is
+    /// hidden or `timeout` seconds pass. Always returns on the MainActor
+    /// and never waits indefinitely: after a 1-second grace period (and
+    /// once more at the deadline) a still-visible state with no
+    /// text-input first responder is treated as a missed willHide and
+    /// reset, so `while isVisible { waitUntilIdle }` callers terminate
+    /// instead of hanging on a stale true.
     ///
     /// Poll cadence is deliberately slow (500ms, first-responder
     /// walk at most every 2s shared across waiters): every waiter
@@ -467,43 +290,25 @@ final class KeyboardActivityCenter: ObservableObject {
     /// up to half a second after the keyboard hides is invisible,
     /// while the old 150ms tick + per-waiter tree walk burned
     /// MainActor time throughout the input session it was meant
-    /// to protect. Backgrounded polls are suspended with the
-    /// process and cost nothing.
+    /// to protect.
     func waitUntilIdle(timeout: TimeInterval) async {
-        // NaN/infinite/negative timeouts must not hang waiters
-        // (or release them instantly mid-typing).
-        let timeout = timeout.isFinite
-            ? min(max(timeout, 0), 3600) : 30
-        guard shouldDeferPageWork else { return }
-        // One total wall-clock deadline: backgrounded time
-        // COUNTS. The old foreground-only accounting slid
-        // the deadline forward across every backgrounding,
-        // so a 30s keyboard wait (auto-approve / task probe
-        // / workflow send) could park for hours of real time
-        // and then fire long after the user stopped caring.
-        // Callers re-check shouldDeferPageWork on return and
-        // fail/defer cleanly when it is still up; nothing
-        // runs in the background because the return only
-        // releases the wait, and every caller's gate sees
-        // !isForeground and stands down.
-        let deadline = Date().addingTimeInterval(timeout)
-        while shouldDeferPageWork, !Task.isCancelled {
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0 { break }
-            if isForeground, isVisible,
-               Date().timeIntervalSince(lastChangeAt) > 1,
+        guard isBusyForPageWork else { return }
+        let start = Date()
+        let deadline = start.addingTimeInterval(timeout)
+        while isBusyForPageWork, !Task.isCancelled {
+            let now = Date()
+            if now >= deadline { break }
+            if isVisible, now.timeIntervalSince(start) > 1,
                keyboardStateLooksStale() {
-                clearPendingRecalibration()
+                frameBeforeBackgroundReset = nil
                 setVisible(false)
-                break
+                return
             }
-            try? await Task.sleep(
-                nanoseconds: UInt64(min(0.5, remaining) * 1_000_000_000)
-            )
+            try? await Task.sleep(nanoseconds: 500_000_000)
         }
-        if isForeground, isVisible, !Task.isCancelled,
+        if isVisible, !Task.isCancelled,
            keyboardStateLooksStale(forceFresh: true) {
-            clearPendingRecalibration()
+            frameBeforeBackgroundReset = nil
             setVisible(false)
         }
     }
@@ -531,22 +336,11 @@ final class KeyboardActivityCenter: ObservableObject {
 /// keeps the renderer from compositing the hidden bar during the
 /// keyboard animation.
 struct KeyboardCollapsibleBar<Content: View>: View {
-    /// Fallback slot height until the content's natural height
-    /// has been measured (first layout pass).
     var height: CGFloat
     @ViewBuilder var content: Content
 
     @ObservedObject private var keyboardCenter =
         KeyboardActivityCenter.shared
-    /// Measured natural height of the content. The slot used
-    /// to hard-code the caller's arithmetic (76pt); any drift
-    /// between that number and the bar's real height (glass
-    /// padding, Dynamic Type, a taller capsule) clipped the
-    /// bar while shown and made the keyboard collapse reclaim
-    /// a different height than the bar occupied -- a visible
-    /// jump on top of the instant collapse. Measuring makes
-    /// the collapse delta exactly the bar's own height.
-    @State private var measuredHeight: CGFloat = 0
 
     init(height: CGFloat, @ViewBuilder content: () -> Content) {
         self.height = height
@@ -555,43 +349,18 @@ struct KeyboardCollapsibleBar<Content: View>: View {
 
     var body: some View {
         let keyboardVisible = keyboardCenter.isVisible
-        let slotHeight = measuredHeight > 0 ? measuredHeight : height
+        // K1: keep the slot height constant; only hide. The
+        // old 76<->0 instant collapse resized the WKWebView a
+        // second time on top of the system safe-area animation
+        // (composer jumped twice). Trade-off: a blank slot
+        // remains above the keyboard.
         content
             .fixedSize(horizontal: false, vertical: true)
-            // Measure the fixed-size content itself, inside the
-            // slot frame: while collapsed the content keeps its
-            // natural height (clipped by the 0-height slot), so
-            // the measurement stays valid across keyboard flips
-            // and never feeds back into the slot height.
-            .background {
-                GeometryReader { geometry in
-                    Color.clear.preference(
-                        key: CollapsibleBarHeightKey.self,
-                        value: geometry.size.height
-                    )
-                }
-            }
-            .frame(
-                height: keyboardVisible ? 0
-                    : (slotHeight.isFinite ? max(slotHeight, 0) : 0),
-                alignment: .top
-            )
+            .frame(height: height, alignment: .top)
             .clipped()
             .opacity(keyboardVisible ? 0 : 1)
             .allowsHitTesting(!keyboardVisible)
             .accessibilityHidden(keyboardVisible)
-            .onPreferenceChange(CollapsibleBarHeightKey.self) { value in
-                if value > 0, abs(value - measuredHeight) > 0.5 {
-                    measuredHeight = value
-                }
-            }
-    }
-}
-
-private struct CollapsibleBarHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
     }
 }
 

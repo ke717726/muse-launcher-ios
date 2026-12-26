@@ -12,7 +12,7 @@ xcuserdata/
 DerivedData/
 *.dSYM/
 *.moved-aside
-# NOTE: MuseLauncher-1.5.5-source.zip is deliberately NOT ignored: the
+# NOTE: MuseLauncher-1.5.6-source.zip is deliberately NOT ignored: the
 # unpack flow is triggered by pushing that exact zip to main, and ignoring
 # it would make `git add` silently skip it. Other zips are not ignored
 # either, so a stray archive shows up in `git status` instead of hiding.

@@ -10,7 +10,7 @@ struct AccountListView: View {
     @State private var query = ""
     @State private var editingAccount: Account?
     @State private var showingAdd = false
-    @State private var deletingAccounts: [Account] = []
+    @State private var deletingAccount: Account?
     @State private var editMode: EditMode = .inactive
     @State private var showingCreateGroup = false
     @State private var editingGroup: WorkGroup?
@@ -41,30 +41,17 @@ struct AccountListView: View {
         )
         var result = Filtered()
         var matchedMemberIDs: Set<UUID> = []
-        // Duplicate ids (corrupt store) must not reach ForEach:
-        // SwiftUI identity collisions render/drop rows
-        // unpredictably. First record wins, as in byID above.
-        var seenGroupIDs: Set<UUID> = []
-        var seenAccountIDs: Set<UUID> = []
-        for group in store.workGroups
-        where seenGroupIDs.insert(group.id).inserted {
-            let names = group.memberIDs.prefix(50)
-                .compactMap { byID[$0]?.displayName }
-            result.memberNames[group.id] = String(
-                names.joined(separator: " · ").prefix(512)
-            )
+        for group in store.workGroups {
+            let names = group.memberIDs.compactMap { byID[$0]?.displayName }
+            result.memberNames[group.id] = names.joined(separator: " · ")
             if group.matches(normalizedQuery: normalizedQuery, memberNames: names) {
                 result.groups.append(group)
                 matchedMemberIDs.formUnion(group.memberIDs)
             }
         }
         result.accounts = store.accounts.filter { account in
-            guard seenAccountIDs.insert(account.id).inserted else {
-                return false
-            }
             // Searching a group name/tag also surfaces its members.
-            return account.matches(normalizedQuery: normalizedQuery)
-                || matchedMemberIDs.contains(account.id)
+            account.matches(normalizedQuery: normalizedQuery) || matchedMemberIDs.contains(account.id)
         }
         return result
     }
@@ -82,10 +69,7 @@ struct AccountListView: View {
                         Image(systemName: "person.crop.circle.badge.questionmark")
                             .font(.largeTitle)
                             .foregroundColor(.secondary)
-                        Text(store.t(
-                            store.accounts.isEmpty && !isSearching
-                                ? "empty_title" : "no_matching_accounts"
-                        ))
+                        Text(store.t("no_matching_accounts"))
                             .foregroundColor(.secondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -115,10 +99,6 @@ struct AccountListView: View {
                                     account: account,
                                     isSelected: account.id == store.selectedAccountID,
                                     loginStateText: loginStateText(for: account),
-                                    avatarCacheVersion: store.avatarCacheVersion,
-                                    proxyWarningText: account.hasInvalidProxy
-                                        ? store.t("proxy_invalid_blocked")
-                                        : nil,
                                     deleteText: store.t("delete"),
                                     editText: store.t("edit"),
                                     editAccountText: store.t("edit_account"),
@@ -128,75 +108,18 @@ struct AccountListView: View {
                                         dismiss()
                                     },
                                     onEdit: { editingAccount = account },
-                                    onDelete: { deletingAccounts = [account] }
+                                    onDelete: { deletingAccount = account }
                                 )
                                 .equatable()
                             }
                             .onMove { offsets, destination in
                                 // Reordering is only meaningful on the full list.
-                                guard !isSearching,
-                                      offsets.allSatisfy({
-                                          filteredSnapshot.accounts.indices
-                                              .contains($0)
-                                      }),
-                                      (0...filteredSnapshot.accounts.count)
-                                          .contains(destination) else {
-                                    return
-                                }
-                                // Map rendered offsets to full-list
-                                // indices by ID: the rendered list
-                                // drops duplicate IDs, so raw
-                                // offsets could move the wrong
-                                // account in the store.
-                                let fullIndexByID = Dictionary(
-                                    store.accounts.enumerated().map {
-                                        ($0.element.id, $0.offset)
-                                    },
-                                    uniquingKeysWith: { first, _ in first }
-                                )
-                                let mappedOffsets = IndexSet(
-                                    offsets.compactMap {
-                                        fullIndexByID[
-                                            filteredSnapshot
-                                                .accounts[$0].id
-                                        ]
-                                    }
-                                )
-                                let mappedDestination: Int
-                                if destination
-                                    < filteredSnapshot.accounts.count {
-                                    mappedDestination = fullIndexByID[
-                                        filteredSnapshot
-                                            .accounts[destination].id
-                                    ] ?? store.accounts.count
-                                } else {
-                                    mappedDestination =
-                                        store.accounts.count
-                                }
-                                guard mappedOffsets.count
-                                        == offsets.count else {
-                                    return
-                                }
-                                store.moveAccounts(
-                                    fromOffsets: mappedOffsets,
-                                    toOffset: mappedDestination
-                                )
+                                guard !isSearching else { return }
+                                store.moveAccounts(fromOffsets: offsets, toOffset: destination)
                             }
                             .onDelete { offsets in
-                                // Edit-mode multi-delete: confirm
-                                // the whole selection at once
-                                // (the old loop kept only the
-                                // last account and silently
-                                // spared the rest).
-                                // Offsets are from the rendered
-                                // snapshot; if the store changed
-                                // under it, drop out-of-range
-                                // rows instead of trapping.
-                                deletingAccounts = offsets.compactMap {
-                                    filteredSnapshot.accounts.indices
-                                        .contains($0)
-                                        ? filteredSnapshot.accounts[$0]
-                                        : nil
+                                for index in offsets {
+                                    deletingAccount = filteredSnapshot.accounts[index]
                                 }
                             }
                         }
@@ -207,11 +130,6 @@ struct AccountListView: View {
             .navigationTitle(store.t("account_list"))
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: store.t("search_accounts"))
-            .onChange(of: query) { _, newValue in
-                if newValue.count > 128 {
-                    query = String(newValue.prefix(128))
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(store.t("done")) { dismiss() }
@@ -261,36 +179,30 @@ struct AccountListView: View {
                 WorkGroupEditView(store: store, group: group)
             }
             .confirmationDialog(
-                deletingAccounts.count > 1
-                    ? String(
-                        format: store.t("delete_accounts_title"),
-                        "\(deletingAccounts.count)"
-                    )
-                    : store.t("delete_account_title"),
+                store.t("delete_account_title"),
                 isPresented: Binding(
-                    get: { !deletingAccounts.isEmpty },
-                    set: { if !$0 { deletingAccounts = [] } }
+                    get: { deletingAccount != nil },
+                    set: { if !$0 { deletingAccount = nil } }
                 ),
                 titleVisibility: .visible
             ) {
                 Button(store.t("delete"), role: .destructive) {
-                    let targets = deletingAccounts
-                    deletingAccounts = []
-                    targets.forEach(onDelete)
+                    if let deletingAccount {
+                        onDelete(deletingAccount)
+                    }
+                    deletingAccount = nil
                 }
                 Button(store.t("cancel"), role: .cancel) {
-                    deletingAccounts = []
+                    deletingAccount = nil
                 }
             } message: {
-                Text(deletingAccounts.count > 1
-                    ? store.t("delete_accounts_message")
-                        + AccountStore.nameList(
-                            deletingAccounts.map(\.shareableName)
-                        )
-                    : store.t("delete_account_message"))
+                Text(store.t("delete_account_message"))
             }
             .onAppear {
-                store.refreshLoginStates()
+                // T2: defer cookie refresh past sheet animation.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    store.refreshLoginStates()
+                }
             }
         }
     }
@@ -356,16 +268,13 @@ private struct GroupListRow: View, Equatable {
 }
 
 /// One account row; same Equatable isolation as GroupListRow.
-/// The avatar does not observe the store, so loginStateText
-/// (login dot) and avatarCacheVersion (async avatar load
-/// landing) are equality inputs that keep it live.
+/// The avatar subview still observes the store itself, so login
+/// dots and avatar images stay live even when the row is skipped.
 private struct AccountListRow: View, Equatable {
     var store: AccountStore
     var account: Account
     var isSelected: Bool
     var loginStateText: String
-    var avatarCacheVersion: Int
-    var proxyWarningText: String?
     var deleteText: String
     var editText: String
     var editAccountText: String
@@ -378,8 +287,6 @@ private struct AccountListRow: View, Equatable {
         lhs.account == rhs.account
             && lhs.isSelected == rhs.isSelected
             && lhs.loginStateText == rhs.loginStateText
-            && lhs.avatarCacheVersion == rhs.avatarCacheVersion
-            && lhs.proxyWarningText == rhs.proxyWarningText
             && lhs.deleteText == rhs.deleteText
             && lhs.editText == rhs.editText
             && lhs.editAccountText == rhs.editAccountText
@@ -405,10 +312,7 @@ private struct AccountListRow: View, Equatable {
                             .lineLimit(1)
                     }
                     if !account.tags.isEmpty {
-                        Text(String(
-                            account.tags.prefix(20)
-                                .joined(separator: " · ").prefix(256)
-                        ))
+                        Text(account.tags.joined(separator: " · "))
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .lineLimit(1)
@@ -416,17 +320,6 @@ private struct AccountListRow: View, Equatable {
                     Text(loginStateText)
                         .font(.caption2)
                         .foregroundColor(.secondary)
-                    if let proxyWarningText {
-                        // Retained-but-invalid proxy: loading is
-                        // blocked fail-closed; say so in the
-                        // list, not only in a one-time notice.
-                        Label(
-                            proxyWarningText,
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .font(.caption2)
-                        .foregroundColor(.orange)
-                    }
                 }
                 Spacer()
                 if isSelected {
