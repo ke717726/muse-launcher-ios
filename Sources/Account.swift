@@ -124,11 +124,11 @@ struct Account: Identifiable, Codable, Equatable {
         } else {
             proxySettings = nil
         }
-        forceProxy = (try container.decodeIfPresent(Bool.self, forKey: .forceProxy) ?? false)
+        forceProxy = try ((container.decodeIfPresent(Bool.self, forKey: .forceProxy) ?? false)
             || (proxySettings?.isValid != true
-                && ((try container.decodeIfPresent(String.self, forKey: .proxy))?.isEmpty == false
-                    || (try container.decodeIfPresent(String.self, forKey: .proxyScheme)) != nil
-                    || (try container.decodeIfPresent(String.self, forKey: .proxyHost)) != nil))
+                && ((container.decodeIfPresent(String.self, forKey: .proxy))?.isEmpty == false
+                    || (container.decodeIfPresent(String.self, forKey: .proxyScheme)) != nil
+                    || (container.decodeIfPresent(String.self, forKey: .proxyHost)) != nil)))
     }
 
     func encode(to encoder: Encoder) throws {
