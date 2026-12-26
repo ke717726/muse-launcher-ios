@@ -2,12 +2,12 @@ name: Build unsigned IPA
 "on":
   push:
     branches: [main]
-    paths-ignore: [MuseLauncher-1.5.5-source.zip]
+    paths-ignore: [MuseLauncher-1.5.6-source.zip]
   workflow_dispatch:
 permissions:
   contents: write
 concurrency:
-  group: build-unsigned-ipa-155-28-matrix
+  group: build-unsigned-ipa-156-29-matrix
   cancel-in-progress: true
 jobs:
   build:
@@ -62,8 +62,8 @@ jobs:
           plutil -p "$APP/Info.plist" | grep -E 'CFBundle(ShortVersionString|Version|Identifier)'
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")
-          test "$VERSION" = "1.5.5"
-          test "$BUILD" = "28"
+          test "$VERSION" = "1.5.6"
+          test "$BUILD" = "29"
           file "$APP/MuseLauncher"
           lipo -info "$APP/MuseLauncher"
           codesign -dv "$APP" 2>&1 || true
@@ -74,12 +74,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v1.5.5-unsigned"
+          TAG="v1.5.6-unsigned"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "Muse Launcher 1.5.5 (28) unsigned IPA" --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Version 1.5.5 build 28. Sign it with your own certificate before installing."
+            gh release edit "$TAG" --title "Muse Launcher 1.5.6 (29) unsigned IPA" --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Version 1.5.6 build 29. Sign it with your own certificate before installing."
             gh release upload "$TAG" MuseLauncher-unsigned.ipa --clobber
           else
-            gh release create "$TAG" MuseLauncher-unsigned.ipa --title "Muse Launcher 1.5.5 (28) unsigned IPA" --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Version 1.5.5 build 28. Sign it with your own certificate before installing."
+            gh release create "$TAG" MuseLauncher-unsigned.ipa --title "Muse Launcher 1.5.6 (29) unsigned IPA" --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Version 1.5.6 build 29. Sign it with your own certificate before installing."
           fi
       - name: Upload IPA artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
