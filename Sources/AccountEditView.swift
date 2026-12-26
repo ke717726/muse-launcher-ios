@@ -256,6 +256,20 @@ struct AccountEditView: View {
                             .textInputAutocapitalization(.never)
                         SecureField(store.t("proxy_password"), text: $draft.proxyPassword)
                             .textContentType(.password)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        if !draft.proxyPassword.isEmpty {
+                            // SecureField bullets do not always render
+                            // for a programmatically loaded password;
+                            // show the filled length so "is it saved?"
+                            // is answerable at a glance.
+                            Text(String(
+                                format: store.t("proxy_password_filled"),
+                                "\(draft.proxyPassword.count)"
+                            ))
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                        }
                         if !draft.proxyIsValid {
                             Text(store.t("proxy_invalid"))
                                 .font(.footnote)

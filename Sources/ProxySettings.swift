@@ -410,8 +410,9 @@ enum ProxyTester {
             let elapsed = Int(Date().timeIntervalSince(started) * 1000)
             guard let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode) else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 return Result(succeeded: false, exitIP: nil, milliseconds: elapsed,
-                              message: "http")
+                              message: "http/\(status)")
             }
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             let ip = (object?["ip"] as? String)?.trimmingCharacters(
@@ -424,8 +425,13 @@ enum ProxyTester {
             return Result(succeeded: true, exitIP: ip, milliseconds: elapsed, message: "ok")
         } catch {
             let elapsed = Int(Date().timeIntervalSince(started) * 1000)
+            // Carry the URLError code (e.g. network/-1001 timeout,
+            // network/-1004 cannot connect, network/-1017 proxy auth)
+            // so a screenshot of the test result is diagnosable.
+            let code = (error as? URLError)?.code.rawValue
+                ?? (error as NSError).code
             return Result(succeeded: false, exitIP: nil, milliseconds: elapsed,
-                          message: "network")
+                          message: "network/\(code)")
         }
     }
 }
@@ -442,9 +448,22 @@ extension ProxyTester {
         func t(_ key: String) -> String { L10n.text(key, language: language) }
         var lines: [String] = []
         if let settings {
-            let tcpOK = await tcpReachable(host: settings.host, port: settings.port)
-            lines.append(t(tcpOK ? "proxy_stage_tcp_ok" : "proxy_stage_tcp_failed"))
-            if !tcpOK { return lines.joined(separator: "\n") }
+            let tcp = await tcpReachable(host: settings.host, port: settings.port)
+            var line = t(tcp.ok ? "proxy_stage_tcp_ok" : "proxy_stage_tcp_failed")
+            if !tcp.detail.isEmpty {
+                line += " (\(tcp.detail))"
+            }
+            lines.append(line)
+            // Manual SOCKS5 handshake diagnostic, independent of
+            // URLSession's ProxyConfiguration path: it separates
+            // "server/network rejects the handshake" from "iOS
+            // proxy stack fails despite a good handshake". A failed
+            // handshake does not stop stage 2 from running.
+            if settings.scheme == .socks5 {
+                lines += await socksHandshakeDiagnostic(
+                    settings: settings, password: password
+                )
+            }
         } else {
             lines.append(t("proxy_stage_direct"))
         }
@@ -463,28 +482,73 @@ extension ProxyTester {
         return lines.joined(separator: "\n")
     }
 
-    private static func tcpReachable(host: String, port: Int) async -> Bool {
+    /// TCP reachability with a human-readable failure detail: the
+    /// last `.waiting` error (which may still recover, so it does not
+    /// finish the check) or the terminal `.failed` error. 8 seconds
+    /// because a cross-border SYN retransmit can exceed the old 5.
+    private static func tcpReachable(
+        host: String, port: Int
+    ) async -> (ok: Bool, detail: String) {
         await withCheckedContinuation { continuation in
             guard (1...65535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
-                continuation.resume(returning: false); return
+                continuation.resume(returning: (false, "invalid-port")); return
             }
             let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
-            let lock = NSLock(); var done = false
-            func finish(_ ok: Bool) {
+            let queue = DispatchQueue(label: "muselauncher.proxy-tcp-check")
+            let lock = NSLock(); var done = false; var lastWaiting = ""
+            func finish(_ ok: Bool, _ detail: String) {
                 lock.lock(); defer { lock.unlock() }
                 guard !done else { return }; done = true
-                connection.cancel(); continuation.resume(returning: ok)
+                connection.cancel()
+                continuation.resume(returning: (ok, detail))
+            }
+            func describe(_ error: NWError) -> String {
+                "\(error)".replacingOccurrences(of: "\n", with: " ")
             }
             connection.stateUpdateHandler = { state in
                 switch state {
-                case .ready: finish(true)
-                case .failed, .cancelled: finish(false)
-                default: break
+                case .ready:
+                    finish(true, "")
+                case .waiting(let error):
+                    lock.lock(); lastWaiting = "waiting: \(describe(error))"; lock.unlock()
+                case .failed(let error):
+                    finish(false, "failed: \(describe(error))")
+                case .cancelled:
+                    finish(false, "cancelled")
+                default:
+                    break
                 }
             }
-            connection.start(queue: .global(qos: .utility))
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { finish(false) }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 8) {
+                lock.lock(); let waiting = lastWaiting; lock.unlock()
+                finish(false, waiting.isEmpty ? "timeout-8s" : "timeout-8s \(waiting)")
+            }
         }
+    }
+
+    /// Manual SOCKS5 handshake against the proxy endpoint, bypassing
+    /// URLSession entirely: greeting, username/password auth (when a
+    /// credential is configured), then CONNECT api.ipify.org:443.
+    /// One English diagnostic line per step, e.g.
+    /// `socks-greeting-ok`, `socks-auth-fail-1`, `socks-connect-rep-0`.
+    private static func socksHandshakeDiagnostic(
+        settings: ProxySettings, password: String
+    ) async -> [String] {
+        guard (1...65535).contains(settings.port),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(settings.port)) else {
+            return ["socks-diagnostic-invalid-port"]
+        }
+        let usernameBytes = Array(settings.username.utf8)
+        let passwordBytes = Array(password.utf8)
+        guard usernameBytes.count <= 255, passwordBytes.count <= 255 else {
+            return ["socks-diagnostic-credential-too-long"]
+        }
+        let probe = SocksHandshakeProbe(
+            host: settings.host, port: nwPort,
+            username: usernameBytes, password: passwordBytes
+        )
+        return await probe.run()
     }
 
     /// Reachable means a final 2xx/3xx status. 403 (WAF/bot block) and
@@ -525,5 +589,186 @@ extension ProxyTester {
             code = getCode
         }
         return (200...399).contains(code)
+    }
+}
+
+/// State machine for the manual SOCKS5 handshake diagnostic. Every
+/// callback (connection state, send/receive completions, per-step
+/// timer) runs on one serial queue, so the mutable state needs no
+/// lock and the continuation is resumed exactly once from `finish`.
+private final class SocksHandshakeProbe: @unchecked Sendable {
+    private enum Stage: String {
+        case tcp, greeting, auth, connect
+    }
+
+    private let connection: NWConnection
+    private let username: [UInt8]
+    private let password: [UInt8]
+    private let queue = DispatchQueue(label: "muselauncher.socks-diagnostic")
+
+    private var stage: Stage = .tcp
+    private var buffer: [UInt8] = []
+    private var lines: [String] = []
+    private var done = false
+    private var timer: DispatchWorkItem?
+    private var continuation: CheckedContinuation<[String], Never>?
+
+    init(host: String, port: NWEndpoint.Port, username: [UInt8], password: [UInt8]) {
+        connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+        self.username = username
+        self.password = password
+    }
+
+    func run() async -> [String] {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            connection.stateUpdateHandler = { [weak self] state in
+                self?.handle(state: state)
+            }
+            armTimer()
+            connection.start(queue: queue)
+        }
+    }
+
+    private var hasCredential: Bool {
+        !username.isEmpty || !password.isEmpty
+    }
+
+    private func handle(state: NWConnection.State) {
+        guard !done else { return }
+        switch state {
+        case .ready:
+            guard stage == .tcp else { return }
+            stage = .greeting
+            // Offer no-auth plus username/password when a credential
+            // is configured, mirroring what the system stack sends.
+            let methods: [UInt8] = hasCredential ? [0, 2] : [0]
+            send([5, UInt8(methods.count)] + methods)
+            receiveMore()
+        case .waiting(let error):
+            // Not terminal: the per-step timer reports it as a
+            // timeout if the path never becomes usable.
+            _ = error
+        case .failed(let error):
+            lines.append("socks-\(stage.rawValue)-failed-\(describe(error))")
+            finish()
+        case .cancelled:
+            finish()
+        default:
+            break
+        }
+    }
+
+    private func send(_ bytes: [UInt8]) {
+        armTimer()
+        connection.send(
+            content: Data(bytes), completion: .contentProcessed { [weak self] error in
+                guard let self, !self.done, let error else { return }
+                self.lines.append("socks-\(self.stage.rawValue)-send-failed-\(self.describe(error))")
+                self.finish()
+            }
+        )
+    }
+
+    private func receiveMore() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 512) {
+            [weak self] data, _, isComplete, error in
+            guard let self, !self.done else { return }
+            if let data, !data.isEmpty {
+                self.buffer += Array(data)
+                self.processBuffer()
+                if self.done { return }
+            }
+            if let error {
+                self.lines.append("socks-\(self.stage.rawValue)-recv-failed-\(self.describe(error))")
+                self.finish()
+                return
+            }
+            if isComplete {
+                self.lines.append("socks-\(self.stage.rawValue)-closed")
+                self.finish()
+                return
+            }
+            self.receiveMore()
+        }
+    }
+
+    private func processBuffer() {
+        switch stage {
+        case .tcp:
+            break
+        case .greeting:
+            guard buffer.count >= 2 else { return }
+            let version = buffer[0], method = buffer[1]
+            buffer.removeFirst(2)
+            guard version == 5, method != 0xFF else {
+                lines.append("socks-greeting-fail-\(method)")
+                finish()
+                return
+            }
+            if method == 2 {
+                lines.append("socks-greeting-ok")
+                stage = .auth
+                send(
+                    [1, UInt8(username.count)] + username
+                        + [UInt8(password.count)] + password
+                )
+            } else if method == 0 {
+                lines.append(hasCredential ? "socks-greeting-noauth" : "socks-greeting-ok")
+                sendConnect()
+            } else {
+                lines.append("socks-greeting-method-\(method)")
+                finish()
+            }
+        case .auth:
+            guard buffer.count >= 2 else { return }
+            let status = buffer[1]
+            buffer.removeFirst(2)
+            guard status == 0 else {
+                lines.append("socks-auth-fail-\(status)")
+                finish()
+                return
+            }
+            lines.append("socks-auth-ok")
+            sendConnect()
+        case .connect:
+            guard buffer.count >= 4 else { return }
+            let reply = buffer[1]
+            lines.append("socks-connect-rep-\(reply)")
+            finish()
+        }
+    }
+
+    private func sendConnect() {
+        stage = .connect
+        let domain = Array("api.ipify.org".utf8)
+        send([5, 1, 0, 3, UInt8(domain.count)] + domain + [0x01, 0xBB]) // :443
+    }
+
+    /// Five seconds per step; re-armed on every send.
+    private func armTimer() {
+        timer?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.done else { return }
+            self.lines.append("socks-\(self.stage.rawValue)-timeout")
+            self.finish()
+        }
+        timer = work
+        queue.asyncAfter(deadline: .now() + 5, execute: work)
+    }
+
+    private func describe(_ error: NWError) -> String {
+        "\(error)"
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: " ", with: "-")
+    }
+
+    private func finish() {
+        guard !done else { return }
+        done = true
+        timer?.cancel()
+        connection.cancel()
+        continuation?.resume(returning: lines)
+        continuation = nil
     }
 }

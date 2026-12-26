@@ -246,6 +246,7 @@ enum L10n {
         "proxy_port": Entry(zh: "端口", en: "Port"),
         "proxy_username": Entry(zh: "用户名", en: "Username"),
         "proxy_password": Entry(zh: "密码", en: "Password"),
+        "proxy_password_filled": Entry(zh: "密码已填（%@ 位）", en: "Password filled (%@ characters)"),
         "proxy_invalid": Entry(zh: "代理配置无效，请检查主机和端口", en: "Invalid proxy configuration; check host and port"),
         "proxy_test": Entry(zh: "测试代理", en: "Test proxy"),
         "proxy_test_ok": Entry(zh: "代理可用，出口 IP", en: "Proxy works, exit IP"),
