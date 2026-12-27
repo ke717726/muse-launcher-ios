@@ -1112,7 +1112,7 @@ enum WorkflowPrompts {
 // Encoding stays synthesized (all keys written).
 
 private struct LossyDecodableArray<Element: Decodable>: Decodable {
-    var elements: [Element] = []
+    var elements: [Element] = []; init() {}
     init(from decoder: Decoder) throws {
         var container = try decoder.unkeyedContainer()
         while !container.isAtEnd {
