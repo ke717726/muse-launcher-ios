@@ -961,7 +961,7 @@ final class ContentRuleListCache {
             return try await task.value
         }
         let task = Task<WKContentRuleList, Error> { @MainActor in
-            let store = WKContentRuleListStore.default()
+            guard let store = WKContentRuleListStore.default() else { throw ContentRuleListError.lookupFailed }
             if let existing = try? await Self.lookUp(
                    store: store, identifier: identifier
                ) {

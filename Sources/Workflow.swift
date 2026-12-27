@@ -1111,7 +1111,7 @@ enum WorkflowPrompts {
 // one old record never discards a run/template/breaker list.
 // Encoding stays synthesized (all keys written).
 
-private struct LossyDecodableArray<Element: Decodable>: Decodable {
+private struct LossyDecodableArray<Element: Decodable>: Decodable { init() {}
     var elements: [Element] = []
     init(from decoder: Decoder) throws {
         var container = try decoder.unkeyedContainer()

@@ -3211,7 +3211,7 @@ final class WebViewStore: ObservableObject {
     /// no credentials, no non-standard port, no localhost /
     /// private-IP literal hosts (the source string comes from
     /// page DOM and must not become a LAN probe).
-    static func isDownloadableAvatarURL(_ url: URL) -> Bool {
+    nonisolated static func isDownloadableAvatarURL(_ url: URL) -> Bool {
         if url.scheme == "blob" {
             return true
         }
