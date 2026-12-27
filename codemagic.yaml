@@ -159,7 +159,7 @@ workflows:
           ditto -c -k --sequesterRsrc --keepParent Payload "$IPA"
           ls -lh "$IPA"
           shasum -a 256 "$IPA" | tee "$IPA.sha256"
-          unzip -l "$IPA" | head -30
+          unzip -l "$IPA" | sed -n '1,30p'
           # Same deep IPA verification as build.yml (icon/document
           # types/parseable strings/privacy pairing/thin arm64 Mach-O
           # min iOS 17.0/source-commit stamp).
