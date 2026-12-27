@@ -5,14 +5,14 @@ import SwiftUI
 /// refreshed from the Muse assistant avatar shown in the account's
 /// own muse.ai page; a custom avatar (picked from Photos, imported,
 /// or explicitly removed) is never overwritten by that refresh.
-enum AvatarImageSource: String, Codable, Equatable {
+enum AvatarImageSource: String, Codable, Equatable, Sendable {
     case auto
     case custom
 }
 
 /// One Muse account profile. Each account owns an isolated
 /// WKWebsiteDataStore keyed by `id` (iOS 17+).
-struct Account: Identifiable, Codable, Equatable {
+struct Account: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
     /// Monotonic sequence number, never reused after deletion.
     var seq: Int64
@@ -284,6 +284,14 @@ struct AccountDraft {
     }
 }
 
+/// Account-count / accounts-file caps, shared by AccountStore
+/// (load + commit) and the cold-start snapshot. Values are the
+/// historic ones; changing them changes load truncation.
+enum AccountLimits {
+    static let maxStoredAccounts = 500
+    static let maxAccountsFileSize = 16 * 1024 * 1024
+}
+
 enum AccountPalette {
     static let colors = [
         "2563EB", // blue
@@ -295,6 +303,74 @@ enum AccountPalette {
         "0891B2", // cyan
         "4D7C0F"  // lime
     ]
+}
+
+/// Row of palette swatches, shared by the account editor, the
+/// work-group editor, the shared-space creator and the accent
+/// picker (four hand-rolled copies before). `selectionStyle`
+/// preserves each call site's selected marker exactly.
+struct PaletteColorPicker: View {
+    enum SelectionStyle {
+        /// Primary-colour ring around the swatch (editors).
+        case ring
+        /// Primary-colour stroke on the swatch edge (accent).
+        case strokeBorder
+        /// White checkmark on the swatch (shared space).
+        case checkmark
+    }
+
+    @Binding var selection: String
+    var colors: [String] = AccountPalette.colors
+    var diameter: CGFloat = 34
+    var spacing: CGFloat = 12
+    var selectionStyle: SelectionStyle = .ring
+    var accessibilityLabels: Bool = false
+
+    var body: some View {
+        HStack(spacing: spacing) {
+            ForEach(colors, id: \.self) { hex in
+                swatchButton(hex)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func swatchButton(_ hex: String) -> some View {
+        let button = Button {
+            selection = hex
+        } label: {
+            Circle()
+                .fill(Color(hex: hex))
+                .frame(width: diameter, height: diameter)
+                .overlay {
+                    if selection == hex {
+                        switch selectionStyle {
+                        case .ring:
+                            Circle()
+                                .stroke(Color.primary, lineWidth: 2)
+                                .frame(
+                                    width: diameter + 6,
+                                    height: diameter + 6
+                                )
+                        case .strokeBorder:
+                            Circle().strokeBorder(
+                                Color.primary, lineWidth: 2
+                            )
+                        case .checkmark:
+                            Image(systemName: "checkmark")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(.white)
+                        }
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        if accessibilityLabels {
+            button.accessibilityLabel(hex)
+        } else {
+            button
+        }
+    }
 }
 
 enum LoginState: Equatable {

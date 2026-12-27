@@ -140,8 +140,7 @@ final class WebViewStore: ObservableObject {
     /// progress callbacks fire at high frequency for every live
     /// account, and publishing the whole dictionary redrew the
     /// entire ContentView (toolbar included) on each tick. Only
-    /// the selected account's state is published below; other
-    /// accounts remain readable via navigationState(for:).
+    /// the selected account's state is published below.
     private var navigationStates: [UUID: BrowserNavigationState] = [:]
     /// Selected account's navigation state WITHOUT live progress:
     /// `progress` in the published copy is pinned to 0 and the
@@ -627,7 +626,9 @@ final class WebViewStore: ObservableObject {
         // configuration an older build left on this store is
         // cleared here, before the web view exists.
         let dataStore = WKWebsiteDataStore(forIdentifier: account.id)
-        dataStore.proxyConfigurations = []
+        Self.clearLegacyProxyConfigurations(
+            on: dataStore, accountID: account.id
+        )
         configuration.websiteDataStore = dataStore
         configuration.allowsInlineMediaPlayback = true
         // No autoplay: [] let any page start audio/video (and its
@@ -1212,10 +1213,6 @@ final class WebViewStore: ObservableObject {
         }
     }
 
-    func navigationState(for accountID: UUID) -> BrowserNavigationState {
-        navigationStates[accountID] ?? BrowserNavigationState()
-    }
-
     func removeWebView(
         for accountID: UUID,
         hiddenMetaCancelReason: String = "source-removed"
@@ -1399,36 +1396,87 @@ final class WebViewStore: ObservableObject {
     /// theme into the current document alone leaves the old
     /// script to write the stale class/colorScheme/cookie
     /// back on the next navigation or refresh.
+    /// Accounts whose data store already had any legacy
+    /// proxy configuration cleared (compat, proxy removed in
+    /// 1.5.7 (48)). Persisted so makeWebView does not pay the
+    /// proxyConfigurations write on every creation forever;
+    /// an account id not in the set (new, restored, or first
+    /// launch after upgrade) is cleared once and recorded.
+    private static let proxyClearedDefaultsKey =
+        "ml.proxyConfigurationsClearedAccountIDs.v1"
+    private static var proxyClearedAccountIDs: Set<UUID>?
+
+    private static func clearLegacyProxyConfigurations(
+        on dataStore: WKWebsiteDataStore, accountID: UUID
+    ) {
+        if proxyClearedAccountIDs == nil {
+            let stored = UserDefaults.standard.stringArray(
+                forKey: proxyClearedDefaultsKey
+            ) ?? []
+            proxyClearedAccountIDs = Set(
+                stored.compactMap(UUID.init(uuidString:))
+            )
+        }
+        guard proxyClearedAccountIDs?.contains(accountID) != true
+        else { return }
+        dataStore.proxyConfigurations = []
+        proxyClearedAccountIDs?.insert(accountID)
+        if let ids = proxyClearedAccountIDs {
+            UserDefaults.standard.set(
+                ids.map(\.uuidString).sorted(),
+                forKey: proxyClearedDefaultsKey
+            )
+        }
+    }
+
+    /// Shared WKUserScript instances: immutable, and
+    /// installUserScripts runs on every web-view creation
+    /// and theme change, so rebuilding five script objects
+    /// (and re-generating the theme source) each time was
+    /// repeated allocation on the cold-start path.
+    private static let imeTrackerUserScript = WKUserScript(
+        source: InjectedScripts.imeTrackerScript,
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: true
+    )
+    private static let downloadHookUserScript = WKUserScript(
+        source: InjectedScripts.downloadHookScript,
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: true
+    )
+    private static let themeDarkUserScript = WKUserScript(
+        source: InjectedScripts.themeScript(dark: true),
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
+    private static let themeLightUserScript = WKUserScript(
+        source: InjectedScripts.themeScript(dark: false),
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
+    private static let headerAvatarRepairUserScript = WKUserScript(
+        source: InjectedScripts.headerAvatarRepairScript,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
+
     private func installUserScripts(on controller: WKUserContentController) {
         controller.removeAllUserScripts()
-        controller.addUserScript(WKUserScript(
-            source: InjectedScripts.imeTrackerScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        ))
+        controller.addUserScript(Self.imeTrackerUserScript)
         // blob:/data: a[download] hook; must be reinstalled here
         // because removeAllUserScripts above wipes it on every
         // theme change. Click-only, no input observers.
-        controller.addUserScript(WKUserScript(
-            source: InjectedScripts.downloadHookScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        ))
+        controller.addUserScript(Self.downloadHookUserScript)
         // Apply the current theme as early as possible on each document.
-        controller.addUserScript(WKUserScript(
-            source: InjectedScripts.themeScript(dark: themeDark),
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
-        ))
+        controller.addUserScript(
+            themeDark ? Self.themeDarkUserScript
+                : Self.themeLightUserScript
+        )
         // Blank header-avatar repair; must be reinstalled here
         // because removeAllUserScripts above wipes it on every
         // theme change. Muse-host only, debounced scans, no
         // input observers (see InjectedScripts).
-        controller.addUserScript(WKUserScript(
-            source: InjectedScripts.headerAvatarRepairScript,
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
-        ))
+        controller.addUserScript(Self.headerAvatarRepairUserScript)
         // B2 reading-position restore; installed here (not
         // one-off) because removeAllUserScripts above wipes
         // everything on every theme change. Muse-host gated

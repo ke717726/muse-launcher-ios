@@ -62,26 +62,8 @@ struct WorkGroupEditView: View {
                         .autocorrectionDisabled()
                 }
                 Section(store.t("color")) {
-                    HStack(spacing: 12) {
-                        ForEach(AccountPalette.colors, id: \.self) { hex in
-                            Button {
-                                draft.colorHex = hex
-                            } label: {
-                                Circle()
-                                    .fill(Color(hex: hex))
-                                    .frame(width: 34, height: 34)
-                                    .overlay {
-                                        if draft.colorHex == hex {
-                                            Circle()
-                                                .stroke(Color.primary, lineWidth: 2)
-                                                .frame(width: 40, height: 40)
-                                        }
-                                    }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 4)
+                    PaletteColorPicker(selection: $draft.colorHex)
+                        .padding(.vertical, 4)
                 }
                 Section {
                     // Owner lookup table built once per pass;

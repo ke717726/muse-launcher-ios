@@ -22,10 +22,6 @@ struct SharedSpace: Identifiable, Codable, Equatable, Sendable {
     var createdAt: Date
     var boundAccounts: [BoundAccount]
 
-    var boundAccountIDs: Set<UUID> {
-        Set(boundAccounts.map(\.id))
-    }
-
     func isBound(accountID: UUID) -> Bool {
         boundAccounts.contains { $0.id == accountID }
     }
@@ -93,21 +89,6 @@ struct SharedFileEntry: Identifiable, Codable, Equatable, Sendable {
     var createdAt: Date
 }
 
-/// Result of a feed attempt, handed back to the UI for feedback and
-/// manual fallback. Feeding only attaches the file; it never sends.
-enum SharedFeedOutcome: Equatable {
-    /// The page accepted the attachment via the injected script.
-    case attached
-    /// Payload over the in-page feed limit; staged for manual picking.
-    case tooLarge(stagedURL: URL?)
-    /// The script could not attach; staged for manual picking/sharing.
-    case failed(stagedURL: URL?)
-    /// Binding validation refused the feed (account not bound).
-    case notBound
-    /// Nothing to feed / source file missing.
-    case unavailable
-}
-
 // MARK: - Store
 
 /// Owns shared spaces and their files.
@@ -150,6 +131,9 @@ final class SharedSpaceStore: ObservableObject {
     /// In-page JS feed cap (base64 through evaluateJavaScript).
     nonisolated static let maxFeedSize: Int64 = 10 * 1024 * 1024
     nonisolated static let maxSpaces = 100
+    /// Entry-metadata file inside each space directory and
+    /// at the root of every .musespace.zip bundle.
+    nonisolated static let manifestFileName = "manifest.json"
     nonisolated static let maxEntriesPerSpace = 500
     /// Mobile archive cap: total file bytes in one space
     /// export/import bundle (manifest counted separately).
@@ -170,14 +154,16 @@ final class SharedSpaceStore: ObservableObject {
     private let fileManager = FileManager.default
 
     /// Resolved once; was computed, so every fileURL/manifest
-    /// lookup paid a search-path query + createDirectory syscall.
+    /// lookup paid a search-path query. Pure path computation:
+    /// no createDirectory syscall here (it ran in init via
+    /// loadAsync) -- writeJSON creates the parent directory
+    /// before writing, and load tolerates a missing directory.
     private static var cachedRootDirectory: URL?
     private var rootDirectory: URL {
         if let cached = Self.cachedRootDirectory { return cached }
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         let dir = base.appendingPathComponent("SharedSpace", isDirectory: true)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         Self.cachedRootDirectory = dir
         return dir
     }
@@ -195,7 +181,7 @@ final class SharedSpaceStore: ObservableObject {
     }
 
     private func manifestFileURL(_ spaceID: UUID) -> URL {
-        spaceDirectory(spaceID).appendingPathComponent("manifest.json")
+        spaceDirectory(spaceID).appendingPathComponent(Self.manifestFileName)
     }
 
     func fileURL(spaceID: UUID, entry: SharedFileEntry) -> URL {
@@ -272,7 +258,11 @@ final class SharedSpaceStore: ObservableObject {
     /// the empty initial memory.
     private func loadAsync() {
         let root = rootDirectory
-        Self.ioQueue.async { [weak self] in
+        // Utility QoS for the load only: it must not compete
+        // with first frame / first page load. Writes on the
+        // same serial queue keep userInitiated, and ordering
+        // (load enqueued first) is unchanged.
+        Self.ioQueue.async(qos: .utility) { [weak self] in
             let indexURL = root.appendingPathComponent(
                 "workspaces.json"
             )
@@ -313,7 +303,7 @@ final class SharedSpaceStore: ObservableObject {
                             space.id.uuidString,
                             isDirectory: true
                         )
-                        .appendingPathComponent("manifest.json")
+                        .appendingPathComponent(Self.manifestFileName)
                     if let manifest = Self.readJSON(
                            ManifestFile.self, from: manifestURL
                        ) ?? Self.readJSON(
@@ -538,7 +528,7 @@ final class SharedSpaceStore: ObservableObject {
                         "corrupt-\(stamp)-\(UUID().uuidString.prefix(8))"
                     )
                     try FileManager.default.copyItem(at: url, to: archive)
-                    pruneCorruptArchives(for: url, keeping: 3)
+                    CorruptArchives.prune(for: url, keeping: 3)
                 }
             }
             try atomicWrite(data, to: url)
@@ -557,28 +547,6 @@ final class SharedSpaceStore: ObservableObject {
             return WriteOutcome(
                 success: false, cache: cachedBefore,
                 lastBackup: lastBackup
-            )
-        }
-    }
-
-    /// Keep only the newest `keeping` `<file>.corrupt-*`
-    /// archives beside `url`; repeated corruption must not
-    /// accumulate unbounded copies in the space directory.
-    private nonisolated static func pruneCorruptArchives(
-        for url: URL, keeping: Int
-    ) {
-        let directory = url.deletingLastPathComponent()
-        let prefix = url.lastPathComponent + ".corrupt-"
-        guard let names = try? FileManager.default
-            .contentsOfDirectory(atPath: directory.path) else {
-            return
-        }
-        let archives = names
-            .filter { $0.hasPrefix(prefix) }
-            .sorted(by: >)
-        for name in archives.dropFirst(max(0, keeping)) {
-            try? FileManager.default.removeItem(
-                at: directory.appendingPathComponent(name)
             )
         }
     }
@@ -1402,21 +1370,7 @@ final class SharedSpaceStore: ObservableObject {
         var totalSize: Int64
     }
 
-    /// Synchronous compatibility wrapper: the read/zip/stage work
-    /// runs on the caller's actor. Prefer `prepareFeedPayloadAsync`,
-    /// which moves it off the main thread.
-    func prepareFeedPayload(
-        spaceID: UUID,
-        entryIDs: [UUID],
-        handoffPrompt: String
-    ) -> FeedPayload? {
-        guard let job = feedPayloadJob(
-            spaceID: spaceID, entryIDs: entryIDs, handoffPrompt: handoffPrompt
-        ) else { return nil }
-        return Self.buildFeedPayload(job)
-    }
-
-    /// Same payload as `prepareFeedPayload`, but the file reads, ZIP
+    /// Builds the feed payload with the file reads, ZIP
     /// assembly (up to 64MB in memory) and staging copy run in a
     /// detached task instead of blocking the main thread. Only the
     /// cheap snapshot of space/entries/paths happens on the main
@@ -1586,7 +1540,7 @@ final class SharedSpaceStore: ObservableObject {
         ) else {
             return nil
         }
-        zipEntries.insert((path: "manifest.json", data: manifestData), at: 0)
+        zipEntries.insert((path: Self.manifestFileName, data: manifestData), at: 0)
         zipEntries.append((
             path: "README_HANDOFF.txt",
             data: Data(job.handoffPrompt.utf8)
@@ -1615,17 +1569,35 @@ final class SharedSpaceStore: ObservableObject {
         )
     }
 
+    /// Pure path, cached: init used to resolve this (search
+    /// path + createDirectory + setResourceValues syscalls)
+    /// just to prune staged copies. Creation and the
+    /// backup-exclusion flag now happen in
+    /// ensureManualPickDirectory, called by the staging entry
+    /// points that actually write there; pruning a directory
+    /// that does not exist yet is already a no-op.
+    private static var cachedManualPickDirectory: URL?
     private var manualPickDirectory: URL {
+        if let cached = Self.cachedManualPickDirectory {
+            return cached
+        }
         let documents = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
-        var dir = documents.appendingPathComponent("SharedSpaceFeed", isDirectory: true)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        // Staged copies are transient manual-pick aids, not user
-        // documents: keep them out of iCloud/device backups.
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? dir.setResourceValues(values)
+        let dir = documents.appendingPathComponent("SharedSpaceFeed", isDirectory: true)
+        Self.cachedManualPickDirectory = dir
         return dir
+    }
+
+    private nonisolated static func ensureManualPickDirectory(
+        _ directory: URL
+    ) {
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true
+        )
+        // Staged copies are transient manual-pick aids, not
+        // user documents: keep them out of iCloud/device
+        // backups.
+        excludeFromBackup(directory)
     }
 
     /// Deletes staged copies older than a day and keeps at most
@@ -1714,6 +1686,7 @@ final class SharedSpaceStore: ObservableObject {
         in directory: URL
     ) -> URL? {
         let fm = FileManager.default
+        ensureManualPickDirectory(directory)
         pruneStagedCopies(in: directory)
         let destination = uniqueStageDestination(
             displayName: displayName,
@@ -1733,6 +1706,7 @@ final class SharedSpaceStore: ObservableObject {
         displayName: String,
         in directory: URL
     ) -> URL? {
+        ensureManualPickDirectory(directory)
         pruneStagedCopies(in: directory)
         let destination = uniqueStageDestination(
             displayName: displayName,
@@ -1751,33 +1725,17 @@ final class SharedSpaceStore: ObservableObject {
 
     /// Exports the whole space as `<name>.musespace.zip`
     /// (manifest.json + files/…), staged for the share sheet.
-    /// Synchronous compatibility wrapper: the read/zip/stage work
-    /// runs on the caller's actor. Prefer `exportSpaceZipAsync`,
-    /// which moves it off the main thread.
+    /// Streaming up to 512MB of files into the staged ZIP runs
+    /// in a detached task instead of blocking the main thread.
+    /// Only the cheap snapshot of space/entries/paths happens
+    /// on the main actor; everything handed over is a Sendable
+    /// value.
     ///
-    /// Export is gated here, not just in the UI: the acting account
-    /// must be bound (`canUse`), except for an orphaned space whose
-    /// bound accounts are all deleted, where export is the recovery
-    /// path. A locked space exports nothing, whoever asks.
-    func exportSpaceZip(
-        spaceID: UUID,
-        actingAccountID: UUID?,
-        liveAccountIDs: Set<UUID>
-    ) -> URL? {
-        guard let job = exportJob(
-            spaceID: spaceID,
-            actingAccountID: actingAccountID,
-            liveAccountIDs: liveAccountIDs
-        ) else { return nil }
-        return Self.buildExportZip(job)
-    }
-
-    /// Same export as `exportSpaceZip` (including the acting-account
-    /// gate), but streaming up to 512MB of files into the staged
-    /// ZIP runs in a detached task instead of blocking the main
-    /// thread. Only the cheap snapshot of space/entries/paths
-    /// happens on the main actor; everything handed over is a
-    /// Sendable value.
+    /// Export is gated here, not just in the UI: the acting
+    /// account must be bound (`canUse`), except for an orphaned
+    /// space whose bound accounts are all deleted, where export
+    /// is the recovery path. A locked space exports nothing,
+    /// whoever asks.
     func exportSpaceZipAsync(
         spaceID: UUID,
         actingAccountID: UUID?,
@@ -1918,7 +1876,7 @@ final class SharedSpaceStore: ObservableObject {
         }
         var zipEntries: [(path: String, source: StoredZipSource)] = []
         zipEntries.reserveCapacity(fileEntries.count + 1)
-        zipEntries.append((path: "manifest.json", source: .data(manifestData)))
+        zipEntries.append((path: Self.manifestFileName, source: .data(manifestData)))
         for file in fileEntries {
             zipEntries.append((
                 path: file.path,
@@ -1927,6 +1885,7 @@ final class SharedSpaceStore: ObservableObject {
         }
         // Prune before writing so reclaimed staged copies make
         // room for a cap-size archive.
+        ensureManualPickDirectory(job.manualPickDirectory)
         pruneStagedCopies(in: job.manualPickDirectory)
         let fm = FileManager.default
         let tmp = job.manualPickDirectory
@@ -2021,17 +1980,17 @@ final class SharedSpaceStore: ObservableObject {
                 let localOffset = offset
                 var header = Data()
                 header.reserveCapacity(30 + nameBytes.count)
-                appendUInt32(&header, 0x0403_4B50) // local file header
-                appendUInt16(&header, 20)          // version needed
-                appendUInt16(&header, 0x0800)      // UTF-8 filename flag
-                appendUInt16(&header, 0)           // stored
-                appendUInt16(&header, dosTime)
-                appendUInt16(&header, dosDate)
-                appendUInt32(&header, 0)           // CRC, patched below
-                appendUInt32(&header, UInt32(size))
-                appendUInt32(&header, UInt32(size))
-                appendUInt16(&header, UInt16(nameBytes.count))
-                appendUInt16(&header, 0)           // extra length
+                ZipArchive.appendUInt32(&header, 0x0403_4B50) // local file header
+                ZipArchive.appendUInt16(&header, 20)          // version needed
+                ZipArchive.appendUInt16(&header, 0x0800)      // UTF-8 filename flag
+                ZipArchive.appendUInt16(&header, 0)           // stored
+                ZipArchive.appendUInt16(&header, dosTime)
+                ZipArchive.appendUInt16(&header, dosDate)
+                ZipArchive.appendUInt32(&header, 0)           // CRC, patched below
+                ZipArchive.appendUInt32(&header, UInt32(size))
+                ZipArchive.appendUInt32(&header, UInt32(size))
+                ZipArchive.appendUInt16(&header, UInt16(nameBytes.count))
+                ZipArchive.appendUInt16(&header, 0)           // extra length
                 header.append(contentsOf: nameBytes)
                 try writer.write(contentsOf: header)
                 offset += Int64(header.count)
@@ -2074,28 +2033,28 @@ final class SharedSpaceStore: ObservableObject {
                 // to the end of the entry data.
                 var crcBytes = Data()
                 crcBytes.reserveCapacity(4)
-                appendUInt32(&crcBytes, crc)
+                ZipArchive.appendUInt32(&crcBytes, crc)
                 try writer.seek(toOffset: UInt64(localOffset + 14))
                 try writer.write(contentsOf: crcBytes)
                 try writer.seek(toOffset: UInt64(offset))
 
-                appendUInt32(&central, 0x0201_4B50) // central directory
-                appendUInt16(&central, 20)          // version made by
-                appendUInt16(&central, 20)          // version needed
-                appendUInt16(&central, 0x0800)
-                appendUInt16(&central, 0)
-                appendUInt16(&central, dosTime)
-                appendUInt16(&central, dosDate)
-                appendUInt32(&central, crc)
-                appendUInt32(&central, UInt32(size))
-                appendUInt32(&central, UInt32(size))
-                appendUInt16(&central, UInt16(nameBytes.count))
-                appendUInt16(&central, 0) // extra
-                appendUInt16(&central, 0) // comment
-                appendUInt16(&central, 0) // disk number
-                appendUInt16(&central, 0) // internal attributes
-                appendUInt32(&central, 0) // external attributes
-                appendUInt32(&central, UInt32(localOffset))
+                ZipArchive.appendUInt32(&central, 0x0201_4B50) // central directory
+                ZipArchive.appendUInt16(&central, 20)          // version made by
+                ZipArchive.appendUInt16(&central, 20)          // version needed
+                ZipArchive.appendUInt16(&central, 0x0800)
+                ZipArchive.appendUInt16(&central, 0)
+                ZipArchive.appendUInt16(&central, dosTime)
+                ZipArchive.appendUInt16(&central, dosDate)
+                ZipArchive.appendUInt32(&central, crc)
+                ZipArchive.appendUInt32(&central, UInt32(size))
+                ZipArchive.appendUInt32(&central, UInt32(size))
+                ZipArchive.appendUInt16(&central, UInt16(nameBytes.count))
+                ZipArchive.appendUInt16(&central, 0) // extra
+                ZipArchive.appendUInt16(&central, 0) // comment
+                ZipArchive.appendUInt16(&central, 0) // disk number
+                ZipArchive.appendUInt16(&central, 0) // internal attributes
+                ZipArchive.appendUInt32(&central, 0) // external attributes
+                ZipArchive.appendUInt32(&central, UInt32(localOffset))
                 central.append(contentsOf: nameBytes)
             }
             let centralOffset = offset
@@ -2105,14 +2064,14 @@ final class SharedSpaceStore: ObservableObject {
             try writer.write(contentsOf: central)
             var end = Data()
             end.reserveCapacity(22)
-            appendUInt32(&end, 0x0605_4B50) // end of central directory
-            appendUInt16(&end, 0)
-            appendUInt16(&end, 0)
-            appendUInt16(&end, UInt16(entries.count))
-            appendUInt16(&end, UInt16(entries.count))
-            appendUInt32(&end, UInt32(central.count))
-            appendUInt32(&end, UInt32(centralOffset))
-            appendUInt16(&end, 0) // comment length
+            ZipArchive.appendUInt32(&end, 0x0605_4B50) // end of central directory
+            ZipArchive.appendUInt16(&end, 0)
+            ZipArchive.appendUInt16(&end, 0)
+            ZipArchive.appendUInt16(&end, UInt16(entries.count))
+            ZipArchive.appendUInt16(&end, UInt16(entries.count))
+            ZipArchive.appendUInt32(&end, UInt32(central.count))
+            ZipArchive.appendUInt32(&end, UInt32(centralOffset))
+            ZipArchive.appendUInt16(&end, 0) // comment length
             try writer.write(contentsOf: end)
         } catch {
             return false
@@ -2142,24 +2101,6 @@ final class SharedSpaceStore: ObservableObject {
             }
         }
         return crc
-    }
-
-    private nonisolated static func appendUInt16(
-        _ data: inout Data,
-        _ value: UInt16
-    ) {
-        data.append(UInt8(value & 0xFF))
-        data.append(UInt8((value >> 8) & 0xFF))
-    }
-
-    private nonisolated static func appendUInt32(
-        _ data: inout Data,
-        _ value: UInt32
-    ) {
-        data.append(UInt8(value & 0xFF))
-        data.append(UInt8((value >> 8) & 0xFF))
-        data.append(UInt8((value >> 16) & 0xFF))
-        data.append(UInt8((value >> 24) & 0xFF))
     }
 
     /// A parsed .musespace.zip waiting for the user to choose the new
@@ -2342,7 +2283,7 @@ final class SharedSpaceStore: ObservableObject {
             }
         }
         let manifestEntries = archive.filter {
-            ($0.path as NSString).lastPathComponent == "manifest.json"
+            ($0.path as NSString).lastPathComponent == Self.manifestFileName
         }
         guard manifestEntries.count == 1,
               let manifestEntry = manifestEntries.first, manifestEntry.size <= 8 * 1024 * 1024,
@@ -2486,7 +2427,7 @@ final class SharedSpaceStore: ObservableObject {
         for file in pending.files {
             // Space deleted mid-commit: stop, keep staging
             // for retry, never persist into a recreated dir.
-            guard self.space(id: space.id) != nil,
+            guard space(id: space.id) != nil,
                   !deletedSpaceIDs.contains(space.id) else {
                 return .failure(.saveFailed)
             }
@@ -2517,7 +2458,7 @@ final class SharedSpaceStore: ObservableObject {
                 return .failure(.saveFailed)
             }
         }
-        guard self.space(id: space.id) != nil,
+        guard space(id: space.id) != nil,
               !deletedSpaceIDs.contains(space.id) else {
             return .failure(.saveFailed)
         }

@@ -186,7 +186,17 @@ struct ContentView: View {
                 // launch: domain lock is opt-in (default off)
                 // and tracker blocking must not tax cold start
                 // before the first page even exists.
-                if let selected = accountStore.selectedAccount {
+                // C5: consume a pending App-Intent account open
+                // BEFORE the first web view is created, so cold
+                // start builds the requested account's page
+                // instead of building the previously selected
+                // account's page and then switching (two web
+                // views, two loads, for one launch).
+                if let pending = pendingAccountOpenTarget() {
+                    activatedAccountIDs.insert(pending.id)
+                    webViewStore.selectedAccountID = pending.id
+                    accountStore.selectAccount(id: pending.id)
+                } else if let selected = accountStore.selectedAccount {
                     activatedAccountIDs.insert(selected.id)
                 }
                 syncWebViewStore()
@@ -277,10 +287,10 @@ struct ContentView: View {
                     }
                 }
                 checkUpdatesIfDue()
-                // C5/B6: consume an App-Intent account open and
-                // a share-extension payload that arrived before
-                // the UI existed.
-                consumePendingAccountOpen()
+                // B6: consume a share-extension payload that
+                // arrived before the UI existed. (The C5
+                // pending account open was consumed above,
+                // before the first web view was created.)
                 consumePendingShare()
                 // B1: load the snapshot + pre-decode avatars
                 // off the first-frame path.
@@ -1603,10 +1613,18 @@ struct ContentView: View {
     /// the target account, attach via JS (never auto-send), and fall
     /// back to share/clipboard/manual picking with the file staged in
     /// Documents/SharedSpaceFeed for the page's own file picker.
+    /// The locked-binding gate every feed stage re-checks:
+    /// the target account must still be bound to a space that
+    /// still exists. Checked before building the payload and
+    /// again after the await, since either can change meanwhile.
+    private func feedBindingValid(spaceID: UUID, targetID: UUID) -> Bool {
+        sharedSpaceStore.canUse(spaceID: spaceID, accountID: targetID)
+            && sharedSpaceStore.space(id: spaceID) != nil
+    }
+
     private func performFeed(spaceID: UUID, entryIDs: [UUID], target: Account) {
         sheetState.showingSharedSpaces = false
-        guard sharedSpaceStore.canUse(spaceID: spaceID, accountID: target.id),
-              sharedSpaceStore.space(id: spaceID) != nil else {
+        guard feedBindingValid(spaceID: spaceID, targetID: target.id) else {
             feedNotice = FeedNotice(
                 title: accountStore.t("shared_spaces"),
                 message: accountStore.t("space_not_bound")
@@ -1641,10 +1659,7 @@ struct ContentView: View {
             guard accountStore.accounts.contains(
                       where: { $0.id == target.id }
                   ),
-                  sharedSpaceStore.canUse(
-                      spaceID: spaceID, accountID: target.id
-                  ),
-                  sharedSpaceStore.space(id: spaceID) != nil,
+                  feedBindingValid(spaceID: spaceID, targetID: target.id),
                   !sharedSpaceStore.entries(for: spaceID)
                       .filter({ entryIDs.contains($0.id) }).isEmpty
             else {
@@ -1720,11 +1735,20 @@ struct ContentView: View {
     /// Selection goes through the normal tap path; a stale or
     /// deleted id is dropped by PendingAccountOpen/account
     /// lookup, never guessed.
+    /// Read-and-clear the pending App-Intent open, resolved
+    /// to a live account. A stale or deleted id is dropped by
+    /// PendingAccountOpen/account lookup, never guessed.
+    private func pendingAccountOpenTarget() -> Account? {
+        guard let id = PendingAccountOpen.consume() else {
+            return nil
+        }
+        return accountStore.accounts.first(where: { $0.id == id })
+    }
+
     private func consumePendingAccountOpen() {
-        guard let id = PendingAccountOpen.consume(),
-              let account = accountStore.accounts.first(
-                  where: { $0.id == id }
-              ) else { return }
+        guard let account = pendingAccountOpenTarget() else {
+            return
+        }
         selectAccount(account)
     }
 
@@ -1803,7 +1827,15 @@ struct ContentView: View {
 
     private func checkUpdatesIfDue() {
         guard accountStore.updateCheckDue else { return }
-        Task {
+        // Deferred past first frame / first page load: the
+        // GitHub request and its settings persist must not
+        // compete with cold start. Due-ness is re-checked
+        // after the wait so a check that landed meanwhile
+        // (e.g. from Settings) is not repeated.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled,
+                  accountStore.updateCheckDue else { return }
             let info = await UpdateChecker.check()
             accountStore.noteUpdateCheck(info: info)
         }

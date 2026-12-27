@@ -36,6 +36,33 @@ struct TaskBoardHistoryItem: Identifiable, Equatable {
     var wasWaitingApproval: Bool
 }
 
+/// Resume-once box for an evaluateJavaScript/timeout race,
+/// shared by TaskBoardStore and AccountQuotaProbe (the two
+/// copies were verbatim). MainActor-isolated: both racers
+/// (the evaluate completion, which WebKit calls on the main
+/// queue, and the main-queue timeout) resume through
+/// MainActor.assumeIsolated, so the flag needs no lock.
+@MainActor
+final class EvaluationRace {
+    private var resumed = false
+    private let continuation: CheckedContinuation<String?, Never>
+    var timeoutWorkItem: DispatchWorkItem?
+
+    init(_ continuation: CheckedContinuation<String?, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ value: String?) {
+        guard !resumed else { return }
+        resumed = true
+        // Drop the timeout (and the retain cycle through
+        // its closure) as soon as either side wins.
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        continuation.resume(returning: value)
+    }
+}
+
 /// Foreground-only task board. Polls activated accounts' web views with
 /// the injected probe snapshot; nothing runs while the app is backgrounded
 /// (iOS freezes web-view JavaScript there anyway). In-memory only.
@@ -170,32 +197,6 @@ final class TaskBoardStore: ObservableObject {
             finishedAt: Date(),
             wasWaitingApproval: previous == .waitingApproval
         )
-    }
-
-    /// Resume-once box for the evaluate/timeout race below.
-    /// MainActor-isolated: both racers (the evaluate
-    /// completion, which WebKit calls on the main queue, and
-    /// the main-queue timeout) resume through
-    /// MainActor.assumeIsolated, so the flag needs no lock.
-    @MainActor
-    private final class EvaluationRace {
-        private var resumed = false
-        private let continuation: CheckedContinuation<String?, Never>
-        var timeoutWorkItem: DispatchWorkItem?
-
-        init(_ continuation: CheckedContinuation<String?, Never>) {
-            self.continuation = continuation
-        }
-
-        func resume(_ value: String?) {
-            guard !resumed else { return }
-            resumed = true
-            // Drop the timeout (and the retain cycle through
-            // its closure) as soon as either side wins.
-            timeoutWorkItem?.cancel()
-            timeoutWorkItem = nil
-            continuation.resume(returning: value)
-        }
     }
 
     /// evaluateJavaScript with a 5s timeout race. A hung

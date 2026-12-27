@@ -182,6 +182,20 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// Enforced on the declared length up front and on received
     /// bytes while streaming (chunked responses declare none).
     private static let maxServerDownloadSize: Int64 = 512 * 1024 * 1024
+    /// Concurrent WKDownloads per account. Subframe attachment
+    /// responses are accepted (hidden-iframe / form-target
+    /// exports are a normal download flow), so this cap -- with
+    /// the size cap and the stall watchdog -- is the hard bound
+    /// against a page flooding the disk with drive-by files.
+    private static let maxConcurrentServerDownloads = 4
+    /// Terminal download dialogs (complete / failure / export
+    /// picker) retry presentation for this many 0.5 s ticks
+    /// (60 s) while another alert or picker is up. 20 ticks
+    /// (10 s) lost the dialog whenever the user was reading a
+    /// JS panel or a prior download alert: the file was saved
+    /// (or not) with no visible outcome -- the "spinner, then
+    /// nothing" failure.
+    private static let maxDownloadPresentationAttempts = 120
 
     private struct ActiveDownload {
         let download: WKDownload
@@ -195,6 +209,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         /// genuine user/system cancellation stays silent.
         var destinationFailed = false
         var exceededSizeCap = false
+        /// Rejected by the concurrency cap in adopt() (the
+        /// decision-time checks raced); didFail reports the
+        /// busy message instead of swallowing the cancel.
+        var concurrencyRejected = false
         var httpStatusCode: Int?
         var progressObservation: NSKeyValueObservation?
         /// Watchdog state: last time received bytes advanced.
@@ -207,9 +225,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         var timedOut = false
     }
     /// No received-byte progress for this long = stalled.
-    /// Generous: slow networks pause, but five minutes with
-    /// zero bytes is a dead connection, not a slow one.
-    private static let downloadStallTimeout: TimeInterval = 300
+    /// 60 s with zero new bytes is a dead connection, not a
+    /// slow one; 300 s left the page spinner turning for five
+    /// minutes before any failure surfaced.
+    private static let downloadStallTimeout: TimeInterval = 60
     /// Retained until finish/failure so the download and its
     /// chosen destination outlive the navigation that spawned it.
     private var activeDownloads: [ObjectIdentifier: ActiveDownload] = [:]
@@ -270,10 +289,17 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// transfer. Cleared when the last transfer ends; a stale
     /// timer (see beginBlobTransfer) bounds the retain.
     private var blobSelfRetain: BrowserWebViewDelegate?
-    /// Last blob-failure alert time. A page posting fabricated
-    /// error messages must not be able to stack failure alerts
-    /// faster than the user can dismiss them.
+    /// Last blob-failure alert time. An external page posting
+    /// fabricated error messages must not be able to stack
+    /// failure alerts faster than the user can dismiss them;
+    /// muse.ai is exempt (see shouldPresentBlobAlert) so a
+    /// real download failure there is never swallowed.
     private var lastBlobErrorAlertAt = Date.distantPast
+    /// Same 3 s gate for blocked/busy server-download alerts
+    /// (subframe auto-download, unsupported scheme, popup,
+    /// concurrency cap): external pages are throttled,
+    /// muse.ai is not.
+    private var lastBlockedDownloadAlertAt = Date.distantPast
     /// Serial queue for blob chunk base64-decode + file write.
     /// A 32 MB transfer is ~86 chunks; decoding and writing them
     /// on the main thread hitched typing/scrolling for the whole
@@ -300,6 +326,47 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             zh: "文件超过 512MB 上限，已取消下载，未保存到本地。",
             en: "The file exceeds the 512 MB limit; the download was cancelled and nothing was saved."
         )
+    }
+
+    /// Blocked/busy download alert with the reason-specific
+    /// message. External hosts are throttled to one per 3 s
+    /// (a page auto-firing blocked downloads must not stack
+    /// dialogs); muse.ai always shows, so a download the user
+    /// actually tapped there never fails silently. `host` is
+    /// the acting page (source frame / current page), never
+    /// the download target: an external page pointing blocked
+    /// downloads at a muse.ai URL must stay throttled.
+    private func presentBlockedDownloadAlert(
+        message: String,
+        host: String?
+    ) {
+        if !URLPolicy.isMuseHost(host) {
+            let now = Date()
+            guard now.timeIntervalSince(
+                lastBlockedDownloadAlertAt
+            ) >= 3 else { return }
+            lastBlockedDownloadAlertAt = now
+        }
+        presentDownloadAlert(
+            title: t("download_failed"),
+            message: message
+        )
+    }
+
+    /// Decision-time concurrency check for server downloads.
+    /// Returns true (and shows the busy alert) when the cap is
+    /// already reached, so the caller cancels instead of
+    /// starting a WKDownload that adopt() would only reject.
+    /// adopt() re-checks as the race-proof backstop.
+    private func rejectIfServerDownloadsFull(host: String?) -> Bool {
+        guard activeDownloads.count
+            >= Self.maxConcurrentServerDownloads else {
+            return false
+        }
+        presentBlockedDownloadAlert(
+            message: t("download_busy"), host: host
+        )
+        return true
     }
 
     init(
@@ -467,9 +534,11 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             || navigationAction.navigationType == .formSubmitted
     }
 
-    /// Downloads only on a user gesture or in the main frame:
-    /// a subframe must never auto-download (drive-by file)
-    /// without the user tapping it.
+    /// Explicit download intent (a[download]) only on a user
+    /// gesture or in the main frame: a subframe must never
+    /// auto-download without the user tapping it. Server
+    /// attachment responses are a different path -- see the
+    /// response policy, which accepts subframes too.
     private static func downloadAllowed(
         _ navigationAction: WKNavigationAction
     ) -> Bool {
@@ -501,9 +570,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             } else {
                 decisionHandler(.cancel)
                 if navigationAction.shouldPerformDownload {
-                    presentDownloadAlert(
-                        title: t("download_failed"),
-                        message: t("download_blocked")
+                    presentBlockedDownloadAlert(
+                        message: t("download_blocked"),
+                        host: navigationAction.sourceFrame
+                            .request.url?.host ?? url.host
                     )
                 }
             }
@@ -532,14 +602,26 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // schemes means a subframe, a cross-origin blob, or
             // a gesture-less programmatic navigation -- let
             // WebKit try, and surface its failure if it cannot.
-            decisionHandler(.download)
+            if rejectIfServerDownloadsFull(
+                host: navigationAction.sourceFrame
+                    .request.url?.host ?? url.host
+            ) {
+                decisionHandler(.cancel)
+            } else {
+                decisionHandler(.download)
+            }
         } else if navigationAction.shouldPerformDownload {
             // Subframe auto-download (no user gesture, not the
             // main frame) or a download scheme we never serve.
+            // Name the actual reason: download_blocked blames
+            // cookies, which sent users chasing the wrong fix.
             decisionHandler(.cancel)
-            presentDownloadAlert(
-                title: t("download_failed"),
-                message: t("download_blocked")
+            presentBlockedDownloadAlert(
+                message: ["https", "blob", "data"].contains(scheme)
+                    ? t("download_blocked_subframe")
+                    : t("download_unsupported_scheme"),
+                host: navigationAction.sourceFrame
+                    .request.url?.host ?? url.host
             )
         } else if scheme == "javascript"
             || (["data", "blob"].contains(scheme)
@@ -603,9 +685,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         guard let url = navigationAction.request.url,
               let upgraded = URLPolicy.upgradedHTTPSURL(url) else {
             if navigationAction.shouldPerformDownload {
-                presentDownloadAlert(
-                    title: t("download_failed"),
-                    message: t("download_blocked")
+                presentBlockedDownloadAlert(
+                    message: t("download_unsupported_scheme"),
+                    host: navigationAction.sourceFrame
+                        .request.url?.host
                 )
             }
             return
@@ -614,10 +697,17 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         request.url = upgraded
         if navigationAction.shouldPerformDownload {
             guard Self.downloadAllowed(navigationAction) else {
-                presentDownloadAlert(
-                    title: t("download_failed"),
-                    message: t("download_blocked")
+                presentBlockedDownloadAlert(
+                    message: t("download_blocked_subframe"),
+                    host: navigationAction.sourceFrame
+                        .request.url?.host ?? url.host
                 )
+                return
+            }
+            guard !rejectIfServerDownloadsFull(
+                host: navigationAction.sourceFrame
+                    .request.url?.host ?? url.host
+            ) else {
                 return
             }
             downloadSelfRetain = self
@@ -645,9 +735,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // downloads still get a visible failure.
             decisionHandler(.cancel)
             if !navigationResponse.canShowMIMEType || Self.isAttachment(response) {
-                presentDownloadAlert(
-                    title: t("download_failed"),
-                    message: t("download_blocked")
+                presentBlockedDownloadAlert(
+                    message: t("download_cleartext_blocked"),
+                    host: webView.url?.host ?? response.url?.host
                 )
             }
             return
@@ -664,9 +754,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // the same visible failure as the action policy.
             decisionHandler(.cancel)
             if !navigationResponse.canShowMIMEType || Self.isAttachment(response) {
-                presentDownloadAlert(
-                    title: t("download_failed"),
-                    message: t("download_blocked")
+                presentBlockedDownloadAlert(
+                    message: t("download_blocked"),
+                    host: webView.url?.host ?? response.url?.host
                 )
             }
             return
@@ -679,18 +769,21 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // target=_blank / window.open attachment links, which
         // createWebViewWith loads into this same web view.
         if !navigationResponse.canShowMIMEType || Self.isAttachment(response) {
-            // Server-driven downloads only from the main
-            // frame: a subframe attachment response is a
-            // drive-by download with no user gesture behind
-            // it that this delegate can verify.
-            if navigationResponse.isForMainFrame {
-                decisionHandler(.download)
-            } else {
+            // Main frame and subframe alike: a hidden iframe
+            // or a form targeted at an iframe returning an
+            // attachment is the standard export flow on many
+            // sites, and killing every subframe attachment
+            // silently lost those downloads (the page spinner
+            // turned, no file ever arrived). The drive-by
+            // bound is native instead: at most
+            // maxConcurrentServerDownloads in flight, the
+            // 512 MB cap, and the 60 s stall watchdog.
+            if rejectIfServerDownloadsFull(
+                host: webView.url?.host ?? response.url?.host
+            ) {
                 decisionHandler(.cancel)
-                presentDownloadAlert(
-                    title: t("download_failed"),
-                    message: t("download_blocked")
-                )
+            } else {
+                decisionHandler(.download)
             }
         } else {
             decisionHandler(.allow)
@@ -731,10 +824,25 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     private func adopt(_ download: WKDownload) {
         download.delegate = self
         downloadSelfRetain = self
+        // Idempotent: startDownload's completion and a
+        // didBecome can both reach here for one download;
+        // re-adopting would reset the destination, the
+        // reportable-failure flags and the watchdog clock.
+        guard activeDownloads[ObjectIdentifier(download)] == nil else {
+            return
+        }
         var active = ActiveDownload(
             download: download,
             destinationURL: nil
         )
+        // Concurrency backstop: decision-time checks can race
+        // (several subframe responses deciding before any
+        // didBecome registers), so the cap is enforced again
+        // here, where registration is serial on the main
+        // thread. Flagged, then cancelled below once the
+        // entry exists for didFail to read.
+        active.concurrencyRejected = activeDownloads.count
+            >= Self.maxConcurrentServerDownloads
         // Streaming size-cap enforcement for responses that
         // declare no length (chunked): cancel as soon as received
         // bytes pass the cap instead of filling the disk and
@@ -750,14 +858,24 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                       var current = self.activeDownloads[
                           ObjectIdentifier(download)
                       ] else { return }
-                // Activity stamp for the stall watchdog,
-                // throttled: progress KVO can fire per chunk.
-                if completed != current.lastCompletedUnitCount,
-                   Date().timeIntervalSince(
-                       current.lastProgressAt
-                   ) >= 5 || current.lastCompletedUnitCount == 0 {
+                // Activity stamp for the stall watchdog. Only
+                // a byte increase is progress: the old
+                // condition's `|| lastCompletedUnitCount == 0`
+                // (&& binds tighter than ||) re-stamped on
+                // every KVO fire while completed stayed 0, so
+                // a download that never received a byte never
+                // looked stalled and spun forever. The stamp
+                // itself is throttled to 1 s (KVO can fire per
+                // chunk); lastCompletedUnitCount always tracks
+                // the high-water mark.
+                if completed > current.lastCompletedUnitCount {
                     current.lastCompletedUnitCount = completed
-                    current.lastProgressAt = Date()
+                    let now = Date()
+                    if now.timeIntervalSince(
+                        current.lastProgressAt
+                    ) >= 1 {
+                        current.lastProgressAt = now
+                    }
                     self.activeDownloads[
                         ObjectIdentifier(download)
                     ] = current
@@ -771,6 +889,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         }
         activeDownloads[ObjectIdentifier(download)] = active
         scheduleDownloadWatchdog(for: download)
+        if active.concurrencyRejected {
+            download.cancel { _ in }
+        }
     }
 
     /// Stall watchdog: re-arms itself while the download is
@@ -796,8 +917,19 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             }
         }
         activeDownloads[key]?.watchdogWorkItem = work
+        // Fire when the stall window actually expires, not on
+        // a fixed 60 s poll: progress at t=59 re-armed for
+        // another full poll and the cancel landed up to
+        // ~2x the timeout after the last byte.
+        let lastProgressAt = activeDownloads[key]?.lastProgressAt
+            ?? Date()
+        let remaining = Self.downloadStallTimeout
+            - Date().timeIntervalSince(lastProgressAt)
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 60, execute: work
+            deadline: .now() + min(
+                Self.downloadStallTimeout, max(0.5, remaining)
+            ),
+            execute: work
         )
     }
 
@@ -817,6 +949,13 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     ) {
         if activeDownloads[ObjectIdentifier(download)] == nil {
             adopt(download)
+        }
+        // Over the concurrency cap: no destination, no bytes
+        // saved; didFail shows the busy message.
+        if activeDownloads[ObjectIdentifier(download)]?
+            .concurrencyRejected == true {
+            completionHandler(nil)
+            return
         }
         // Declared-length pre-check: reject an over-cap file
         // before a single byte lands. Flagged so didFail shows
@@ -864,6 +1003,16 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         context?.progressObservation?.invalidate()
         context?.watchdogWorkItem?.cancel()
         releaseDownloadSelfRetainIfIdle()
+        if context?.concurrencyRejected == true {
+            // Cancel raced a finish; it was still rejected
+            // for the cap, not a missing file.
+            presentBlockedDownloadAlert(
+                message: t("download_busy"),
+                host: webView?.url?.host
+                    ?? download.originalRequest?.url?.host
+            )
+            return
+        }
         if let destination = context?.destinationURL {
             DownloadFileStore.releaseReservedDestination(destination)
             if FileManager.default.fileExists(atPath: destination.path) {
@@ -912,6 +1061,14 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // Cancellations we initiated for a reportable reason
         // (size cap, unreservable destination) arrive here as
         // NSURLErrorCancelled too -- surface those explicitly.
+        if context?.concurrencyRejected == true {
+            presentBlockedDownloadAlert(
+                message: t("download_busy"),
+                host: webView?.url?.host
+                    ?? download.originalRequest?.url?.host
+            )
+            return
+        }
         if context?.timedOut == true {
             presentDownloadAlert(
                 title: t("download_failed"),
@@ -1091,9 +1248,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // around the fail-closed block (cookie cleanup):
             // loading it here would bypass the gate.
             if navigationAction.shouldPerformDownload {
-                presentDownloadAlert(
-                    title: t("download_failed"),
-                    message: t("download_blocked")
+                presentBlockedDownloadAlert(
+                    message: t("download_blocked"),
+                    host: navigationAction.sourceFrame
+                        .request.url?.host ?? url.host
                 )
             }
             return nil
@@ -1121,9 +1279,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             if popupAllowed {
                 handleCleartextHTTP(navigationAction, in: webView)
             } else if navigationAction.shouldPerformDownload {
-                presentDownloadAlert(
-                    title: t("download_failed"),
-                    message: t("download_blocked")
+                presentBlockedDownloadAlert(
+                    message: t("download_blocked_popup"),
+                    host: sourceHost
                 )
             }
             return nil
@@ -1140,6 +1298,11 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // open a window (external hosts: user gesture only);
             // anything reaching here gets WebKit's attempt and
             // a visible failure.
+            guard !rejectIfServerDownloadsFull(
+                host: sourceHost ?? url.host
+            ) else {
+                return nil
+            }
             downloadSelfRetain = self
             webView.startDownload(using: navigationAction.request) {
                 [weak self] download in
@@ -1148,9 +1311,11 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             return nil
         }
         if navigationAction.shouldPerformDownload {
-            presentDownloadAlert(
-                title: t("download_failed"),
-                message: t("download_blocked")
+            presentBlockedDownloadAlert(
+                message: ["https", "blob", "data"].contains(scheme)
+                    ? t("download_blocked_popup")
+                    : t("download_unsupported_scheme"),
+                host: sourceHost
             )
             return nil
         }
@@ -1309,25 +1474,55 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// load-blocked check below, and a visible completion
     /// alert per saved file -- no worse than the server-driven
     /// https attachment downloads WKDownload already accepts.
+    ///
+    /// There is no ack channel back to JS, so a rejected
+    /// begin MUST surface here: the hook has already consumed
+    /// the click and will stream chunk/end into the void,
+    /// which is exactly the silent-spinner failure. chunk/end
+    /// for an unknown id stay silent (the begin rejection
+    /// already alerted, and alerting on fabricated chunks
+    /// would let any page stack dialogs).
     func userContentController(
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
+        let frameURL = message.frameInfo.request.url
+        let isExternalFrame = !URLPolicy.isMuseHost(frameURL?.host)
+        let rawBody = message.body as? [String: Any]
+        let rawType = rawBody?["type"] as? String
         guard message.name == Self.downloadMessageHandlerName,
               message.frameInfo.isMainFrame,
-              let frameURL = message.frameInfo.request.url,
+              let frameURL,
               URLPolicy.isBlobDownloadFrameURL(frameURL),
-              let body = message.body as? [String: Any],
-              let type = body["type"] as? String,
+              let body = rawBody,
+              let type = rawType,
               let transferID = body["id"] as? String,
               !transferID.isEmpty, transferID.count <= 64 else {
+            if rawType == "begin",
+               shouldPresentBlobAlert(isExternal: isExternalFrame) {
+                // Subframe / non-https frame: the hook only
+                // installs in the https main frame, so this is
+                // an embedded frame's own download attempt --
+                // name that reason instead of dropping it.
+                let frameRejected = !message.frameInfo.isMainFrame
+                    || !(frameURL.map {
+                        URLPolicy.isBlobDownloadFrameURL($0)
+                    } ?? false)
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: frameRejected
+                        ? t("download_blob_frame_blocked")
+                        : t("download_blob_failed")
+                )
+            }
             return
         }
-        let isExternalFrame = !URLPolicy.isMuseHost(frameURL.host)
         if loadBlocked {
             // Same fail-closed rule as WKDownload paths; report
             // once at begin instead of silently swallowing it.
-            if type == "begin" {
+            // Cookie wording is correct for this reason.
+            if type == "begin",
+               shouldPresentBlobAlert(isExternal: isExternalFrame) {
                 presentDownloadAlert(
                     title: t("download_failed"),
                     message: t("download_blocked")
@@ -1350,20 +1545,26 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             presentBlobErrorAlert(
                 code: body["code"] as? String,
                 status: (body["status"] as? NSNumber)?.intValue,
-                frameHost: frameURL.host
+                frameHost: frameURL.host,
+                isExternal: isExternalFrame
             )
         default:
             break
         }
     }
 
-    /// Shared 3 s gate for every blob-path failure alert:
-    /// begin/chunk/error messages are page-controlled, so
-    /// without it an external page could stack alerts faster
-    /// than the user can dismiss them.
-    private func shouldPresentBlobAlert() -> Bool {
+    /// 3 s gate for blob-path failure alerts, external hosts
+    /// only: begin/chunk/error messages are page-controlled,
+    /// so without it an external page could stack alerts
+    /// faster than the user can dismiss them. muse.ai is
+    /// exempt -- throttling there swallowed the one failure
+    /// alert for a download the user actually tapped (a prior
+    /// alert within 3 s ate the begin rejection, leaving the
+    /// spinner-and-nothing outcome).
+    private func shouldPresentBlobAlert(isExternal: Bool) -> Bool {
         let now = Date()
-        guard now.timeIntervalSince(lastBlobErrorAlertAt) >= 3 else {
+        if isExternal,
+           now.timeIntervalSince(lastBlobErrorAlertAt) < 3 {
             return false
         }
         lastBlobErrorAlertAt = now
@@ -1374,15 +1575,29 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// response.ok and retried the fetch once (D5), so this
     /// alert is the user-visible end of that path, with a
     /// Retry button that re-runs the retained download in
-    /// the page. Throttled so fabricated error messages
-    /// cannot stack alerts; tooLarge has no retry (retrying
-    /// cannot shrink the file).
+    /// the page. Throttled on external hosts so fabricated
+    /// error messages cannot stack alerts; tooLarge has no
+    /// retry (retrying cannot shrink the file).
     private func presentBlobErrorAlert(
         code: String?,
         status: Int?,
-        frameHost: String?
+        frameHost: String?,
+        isExternal: Bool
     ) {
-        guard shouldPresentBlobAlert() else { return }
+        guard shouldPresentBlobAlert(isExternal: isExternal) else {
+            return
+        }
+        if code == "timeout" {
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: localized(
+                    zh: "读取页面生成的文件超时（30 秒），未保存。可点「重试」，或重新点击页面上的下载。",
+                    en: "Reading the file generated by the page timed out (30 s); nothing was saved. Tap Retry, or tap the download on the page again."
+                ),
+                retryHost: frameHost
+            )
+            return
+        }
         if code == "blockedGesture" {
             presentDownloadAlert(
                 title: t("download_failed"),
@@ -1454,7 +1669,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         let expectedSize = (body["size"] as? NSNumber)?.int64Value
         if let expectedSize,
            expectedSize < 0 || expectedSize > Self.maxBlobDownloadSize {
-            if shouldPresentBlobAlert() {
+            if shouldPresentBlobAlert(isExternal: isExternal) {
                 presentDownloadAlert(
                     title: t("download_failed"),
                     message: t("download_too_large")
@@ -1470,10 +1685,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             .filter { $0.isExternal }.count
         guard blobTransfers.count < 2,
               !isExternal || externalInFlight < 1 else {
-            if shouldPresentBlobAlert() {
+            if shouldPresentBlobAlert(isExternal: isExternal) {
                 presentDownloadAlert(
                     title: t("download_failed"),
-                    message: t("download_blob_failed")
+                    message: t("download_busy")
                 )
             }
             return
@@ -1507,16 +1722,19 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     private func appendBlobChunk(id: String, body: [String: Any]) {
-        // Unknown id: silently drop. Alerting here would let
-        // any external page stack failure alerts by posting
-        // fabricated chunks; a real transfer is in the table.
+        // Unknown id: silently drop. A real transfer whose
+        // begin was rejected already got its alert at begin;
+        // alerting here too would let any external page stack
+        // failure alerts by posting fabricated chunks.
         guard let transfer = blobTransfers[id] else { return }
         guard (body["seq"] as? NSNumber)?.intValue == transfer.nextSeq,
               let base64 = body["data"] as? String,
               base64.count <= Self.maxBlobChunkBase64Length,
               base64.count % 4 == 0 else {
             abortBlobTransfer(id: id)
-            if shouldPresentBlobAlert() {
+            if shouldPresentBlobAlert(
+                isExternal: transfer.isExternal
+            ) {
                 presentDownloadAlert(
                     title: t("download_failed"),
                     message: t("download_blob_failed")
@@ -1536,7 +1754,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
               newSize <= Self.maxBlobDownloadSize,
               transfer.expectedSize.map({ newSize <= $0 }) ?? true else {
             abortBlobTransfer(id: id)
-            if shouldPresentBlobAlert() {
+            if shouldPresentBlobAlert(
+                isExternal: transfer.isExternal
+            ) {
                 presentDownloadAlert(
                     title: t("download_failed"),
                     message: t("download_too_large")
@@ -1592,6 +1812,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     private func finishBlobTransfer(id: String) {
+        // Unknown id: begin was rejected (and alerted) or the
+        // transfer already ended with its own alert; silent.
         guard let transfer = blobTransfers.removeValue(forKey: id) else {
             return
         }
@@ -1691,13 +1913,19 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     private func pruneStaleBlobTransfers() {
         let cutoff = Date().addingTimeInterval(-180)
-        var pruned = false
+        var prunedExternalOnly = false
+        var prunedMuse = false
         for (id, transfer) in blobTransfers
         where transfer.lastActivity < cutoff {
             abortBlobTransfer(id: id)
-            pruned = true
+            if transfer.isExternal {
+                prunedExternalOnly = true
+            } else {
+                prunedMuse = true
+            }
         }
-        if pruned, shouldPresentBlobAlert() {
+        if (prunedMuse || prunedExternalOnly),
+           shouldPresentBlobAlert(isExternal: !prunedMuse) {
             presentDownloadAlert(
                 title: t("download_failed"),
                 message: localized(
@@ -1718,7 +1946,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     private func presentDownloadComplete(for url: URL, attempt: Int = 0) {
         DispatchQueue.main.async { [self] in
             guard let presenter = downloadPresenter() else {
-                if attempt < 20 {
+                if attempt < Self.maxDownloadPresentationAttempts {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         [self] in
                         presentDownloadComplete(for: url, attempt: attempt + 1)
@@ -1772,7 +2000,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// UIFileSharingEnabled); the export picker additionally
     /// lets the user copy it into any local folder they pick.
     /// asCopy keeps the Downloads original if they cancel or
-    /// pick another folder. Retries briefly while another alert
+    /// pick another folder. Retries for up to 60 s while another alert
     /// or picker is up; if no presenter ever frees up (account
     /// evicted mid-download) the Downloads copy still stands.
     private func presentExportPicker(for url: URL, attempt: Int = 0) {
@@ -1781,7 +2009,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // alive; it must survive until the picker is up.
         DispatchQueue.main.async { [self] in
             guard let presenter = downloadPresenter() else {
-                if attempt < 20 {
+                if attempt < Self.maxDownloadPresentationAttempts {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         [self] in
                         presentExportPicker(for: url, attempt: attempt + 1)
@@ -1816,7 +2044,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     ) {
         DispatchQueue.main.async { [self] in
             guard let presenter = downloadPresenter() else {
-                if attempt < 20 {
+                if attempt < Self.maxDownloadPresentationAttempts {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         [self] in
                         presentDownloadAlert(

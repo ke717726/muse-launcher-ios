@@ -1,102 +1,4 @@
-// FeatureSystem.swift
-// MuseLauncher 1.5.7 / build 49 feature pack. Deployment target iOS 17,
-// verified against the iOS 17.1.2 runtime surface: no API newer than
-// iOS 17 is used anywhere in this file (App Intents parts are iOS 16+).
-// This file is additive only; it changes no existing type's behaviour
-// until the integration hooks at the bottom of this header are wired.
-//
-// Contents
-//   B1  Cold-start cache: account-list snapshot + ImageIO avatar
-//       pre-decode + first-screen account bar view.
-//   B3  External-domain lock: WKContentRuleList JSON generation +
-//       compile cache, locking top-level navigation to muse.ai and
-//       its subdomains.
-//   B4  Appearance: four appearance themes (system / light / dark /
-//       pure black) + accent colour + typography density, model +
-//       UserDefaults persistence + JSON import/export + settings
-//       section view.
-//   B7  Request governance actor: token-bucket throttling +
-//       bounded concurrency + exponential-backoff retry with jitter.
-//   C4  Tracker content blocking: WKContentRuleList for known
-//       tracking domains (third-party subresources only).
-//   C5  App Intents: open a specific account (AppIntent +
-//       AppShortcutsProvider, iOS 16+), entities backed by the B1
-//       snapshot so Shortcuts never has to boot AccountStore.
-//
-// ---------------------------------------------------------------------
-// Localisation keys (bilingual), all in Localization.swift's
-// central table; FeatureL10n below is a thin wrapper.
-//
-//   key                              zh                        en
-//   feature_appearance               外观                      Appearance
-//   feature_theme                    主题                      Theme
-//   feature_theme_system             跟随系统                  System
-//   feature_theme_light              浅色                      Light
-//   feature_theme_dark               深色                      Dark
-//   feature_theme_pure_black         纯黑                      Pure Black
-//   feature_accent_color             主题色                    Accent Colour
-//   feature_accent_custom            自定义颜色                Custom Colour
-//   feature_density                  排版密度                  Typography Density
-//   feature_density_compact          紧凑                      Compact
-//   feature_density_regular          标准                      Regular
-//   feature_density_comfortable      宽松                      Comfortable
-//   feature_appearance_export        导出外观设置              Export Appearance
-//   feature_appearance_import        导入外观设置              Import Appearance
-//   feature_appearance_reset         恢复默认外观              Reset Appearance
-//   feature_appearance_import_failed 导入失败，文件不是有效的外观设置
-//                                    Import failed: not a valid appearance file
-//   feature_appearance_note          纯黑主题在深色基础上使用纯黑背景，适合 OLED 屏幕。
-//                                    Pure Black uses a true-black background on top of Dark, suited to OLED screens.
-//   feature_domain_lock              域名锁                    Domain Lock
-//   feature_domain_lock_note         开启后网页只能在 muse.ai 及其子域名内跳转，外部链接与第三方登录页会被拦截。
-//                                    When on, pages can only navigate within muse.ai and its subdomains; external links and third-party sign-in pages are blocked.
-//   feature_tracker_blocking         追踪拦截                  Tracker Blocking
-//   feature_tracker_blocking_note    拦截已知追踪域名的第三方脚本、图片等子资源，不影响页面跳转。
-//                                    Blocks third-party scripts, images and other subresources from known tracking domains. Page navigation is unaffected.
-//   feature_open_account             打开账号                  Open Account
-//   feature_account_parameter        账号                      Account
-//   feature_opening_account          正在打开账号              Opening account
-//   feature_cold_start_accounts      账号                      Accounts
-//
-// App Intent titles/phrases are LocalizedStringResource literals in
-// the C5 section (Shortcuts reads them from the intent metadata, not
-// from L10n): "打开账号 / Open Account", phrases
-// "用 \(.applicationName) 打开账号" and
-// "Open an account in \(.applicationName)".
-//
-// ---------------------------------------------------------------------
-// Integration hooks (no existing file is modified by this file):
-//   1. MuseLauncherApp.init / ContentView.onAppear:
-//        ContentRuleLists.prewarm()              // B3 + C4 compile
-//        Task { await AvatarPredecodeCache.shared
-//                   .prewarm(snapshot: ColdStartCache.load()) } // B1
-//   2. AccountStore commit points (accounts / selection changed):
-//        ColdStartCache.save(accounts: accounts,
-//                            selectedAccountID: selectedAccountID)
-//   3. ContentView root: while AccountStore is still empty but a
-//      snapshot exists, show ColdStartAccountBarView; apply
-//        .featureAppearance(appearanceStore.settings,
-//                           systemScheme: systemColorScheme)
-//      in place of / alongside .preferredColorScheme, and read
-//      @Environment(\.featureDensity) for row metrics.
-//   4. WebViewStore.webView(for:), after installUserScripts and
-//      before the first load:
-//        ContentRuleLists.applyCached(
-//            to: configuration.userContentController)
-//      On toggle change, re-apply to every live web view's
-//      userContentController (apply(to:) async variant), then reload.
-//   5. SettingsView Form: FeatureSettingsSection(
-//          appearanceStore:..., language: store.languageMode,
-//          onRulesChanged: { re-apply rule lists to live web views })
-//   6. ContentView onAppear + scenePhase == .active:
-//        if let id = PendingAccountOpen.consume() {
-//            selectAccount(id)   // existing selection path
-//        }
-//      (C5 writes the pending id; also observe
-//      PendingAccountOpen.notification for the already-foreground
-//      case.)
-//   7. B7 call sites: wrap avatar/probe/update fetches in
-//      RequestGovernor.shared.runWithRetry { ... }.
+// FeatureSystem.swift — cold-start snapshot, rule lists, appearance, request governor, App Intents, share inbox.
 
 import AppIntents
 import CryptoKit
@@ -186,18 +88,12 @@ struct AccountListSnapshot: Codable, Equatable {
 
     static let currentVersion = 1
     /// Matches AccountStore's stored-account cap.
-    static let maxEntries = 500
+    static let maxEntries = AccountLimits.maxStoredAccounts
 
     var version: Int
     var savedAtEpoch: Double
     var selectedAccountID: UUID?
     var entries: [Entry]
-
-    var savedAt: Date { Date(timeIntervalSince1970: savedAtEpoch) }
-
-    func isFresh(maxAge: TimeInterval) -> Bool {
-        Date().timeIntervalSince(savedAt) <= maxAge
-    }
 
     init(accounts: [Account], selectedAccountID: UUID?) {
         version = Self.currentVersion
@@ -248,18 +144,10 @@ enum ColdStartCache {
         return support.appendingPathComponent("Avatars", isDirectory: true)
     }
 
-    /// Persist the current list. Call from AccountStore's commit
-    /// points; encoding a few hundred small entries is sub-ms to a
-    /// few ms, and the write is atomic (tmp + rename via .atomic).
-    @discardableResult
-    static func save(
-        accounts: [Account], selectedAccountID: UUID?
-    ) -> Bool {
-        save(snapshot: AccountListSnapshot(
-            accounts: accounts, selectedAccountID: selectedAccountID
-        ))
-    }
-
+    /// Persist a snapshot built by the caller (AccountStore
+    /// builds it off the main actor). Encoding a few hundred
+    /// small entries is sub-ms to a few ms, and the write is
+    /// atomic (tmp + rename via .atomic).
     @discardableResult
     static func save(snapshot: AccountListSnapshot) -> Bool {
         guard let directory = cacheDirectory, let url = snapshotURL else {
@@ -314,10 +202,6 @@ enum ColdStartCache {
         )
     }
 
-    static func clear() {
-        guard let url = snapshotURL else { return }
-        try? FileManager.default.removeItem(at: url)
-    }
 }
 
 extension AccountListSnapshot {
@@ -463,6 +347,12 @@ final class AvatarPredecodeCache: ObservableObject {
         return cache
     }()
 
+    /// Files a prewarm is currently decoding. A second
+    /// prewarm (onAppear can fire again, or overlap the
+    /// first) must not decode the same files concurrently:
+    /// the cache check alone cannot see in-flight work.
+    private var prewarmInFlightFileNames: Set<String> = []
+
     func image(fileName: String) -> UIImage? {
         cache.object(forKey: (fileName as NSString).lastPathComponent as NSString)
     }
@@ -491,11 +381,29 @@ final class AvatarPredecodeCache: ObservableObject {
             let selected = ordered.remove(at: index)
             ordered.insert(selected, at: 0)
         }
+        // Dedupe by file name (entries can share one avatar
+        // file) and against in-flight prewarms, not just the
+        // landed cache.
+        var seenFileNames: Set<String> = []
         let missing = ordered.prefix(24).filter { entry in
-            guard let fileName = entry.avatarImageFileName else { return false }
+            guard let fileName = entry.avatarImageFileName
+            else { return false }
+            let key = (fileName as NSString).lastPathComponent
+            guard seenFileNames.insert(key).inserted,
+                  !prewarmInFlightFileNames.contains(key)
+            else { return false }
             return image(fileName: fileName) == nil
         }
         guard !missing.isEmpty else { return }
+        let inFlightKeys = Set(missing.compactMap {
+            $0.avatarImageFileName.map {
+                ($0 as NSString).lastPathComponent
+            }
+        })
+        prewarmInFlightFileNames.formUnion(inFlightKeys)
+        defer {
+            prewarmInFlightFileNames.subtract(inFlightKeys)
+        }
         let decoded = await AvatarImagePredecoder.predecode(
             entries: missing,
             selectedAccountID: snapshot.selectedAccountID,
@@ -522,13 +430,11 @@ final class AvatarPredecodeCache: ObservableObject {
 
 // MARK: - B1 First-screen account bar
 
-/// First-frame account bar rendered purely from the snapshot (plus
-/// any pre-decoded avatars), shown while AccountStore is still
-/// loading. Taps report the account id; the caller selects through
+/// First-frame account bar rendered purely from the snapshot,
+/// shown while AccountStore is still loading. Taps report the account id; the caller selects through
 /// the normal path once the store is ready (or queues the id).
 struct ColdStartAccountBarView: View {
     var snapshot: AccountListSnapshot
-    var avatarImages: [UUID: UIImage] = [:]
     var onSelect: (UUID) -> Void = { _ in }
 
     var body: some View {
@@ -561,46 +467,12 @@ struct ColdStartAccountBarView: View {
         }
     }
 
-    @ViewBuilder
     private func avatarTile(_ entry: AccountListSnapshot.Entry) -> some View {
-        if let image = avatarImages[entry.id] {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: 28, height: 28)
-                .clipShape(Circle())
-        } else {
-            Text(entry.avatarDisplayText)
-                .font(.caption.bold())
-                .foregroundColor(.white)
-                .frame(width: 28, height: 28)
-                .background(entry.color, in: Circle())
-        }
-    }
-}
-
-/// Skeleton rows for the brief window where neither the snapshot
-/// nor AccountStore has anything to show.
-struct ColdStartPlaceholderView: View {
-    var rowCount: Int = 4
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ForEach(0..<max(rowCount, 0), id: \.self) { _ in
-                HStack(spacing: 10) {
-                    Circle()
-                        .fill(Color.secondary.opacity(0.25))
-                        .frame(width: 36, height: 36)
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.secondary.opacity(0.25))
-                        .frame(width: 140, height: 14)
-                    Spacer()
-                }
-            }
-        }
-        .padding(16)
-        .redacted(reason: .placeholder)
-        .accessibilityHidden(true)
+        Text(entry.avatarDisplayText)
+            .font(.caption.bold())
+            .foregroundColor(.white)
+            .frame(width: 28, height: 28)
+            .background(entry.color, in: Circle())
     }
 }
 
@@ -778,18 +650,6 @@ enum ContentRuleLists {
     }
 
     // MARK: Compile cache + installation
-
-    /// Compile (or fetch from WebKit's store / the in-memory
-    /// cache) the rule list for `json`. Concurrent calls for the
-    /// same identifier share one compilation.
-    @MainActor
-    static func compiledRuleList(
-        prefix: String, json: String
-    ) async throws -> WKContentRuleList {
-        try await ContentRuleListCache.shared.ruleList(
-            identifier: identifier(prefix: prefix, json: json), json: json
-        )
-    }
 
     /// Kick off compilation of whichever lists the current flags
     /// enable, so `applyCached` can install synchronously when a
@@ -1109,15 +969,6 @@ enum AppearanceTheme: String, Codable, CaseIterable, Equatable {
         return Color(uiColor: .systemBackground)
     }
 
-    /// Card/bar surface, matching LegacySurface except pure black,
-    /// which lifts surfaces just off black so edges stay visible.
-    func surfaceColor(systemScheme: ColorScheme) -> Color {
-        if self == .pureBlack {
-            return Color(red: 0.07, green: 0.07, blue: 0.07)
-        }
-        return LegacySurface.fill
-    }
-
     var localizationKey: String {
         switch self {
         case .system: return "feature_theme_system"
@@ -1128,60 +979,12 @@ enum AppearanceTheme: String, Codable, CaseIterable, Equatable {
     }
 }
 
-/// Typography / layout density. Metrics are points at the default
-/// Dynamic Type size; views multiply their own font sizes by
-/// `fontScale` or read the row metrics directly.
+/// Typography / layout density preference. Persisted and
+/// pickable in Settings; no view consumes metrics from it.
 enum TypographyDensity: String, Codable, CaseIterable, Equatable {
     case compact
     case regular
     case comfortable
-
-    var fontScale: CGFloat {
-        switch self {
-        case .compact: return 0.92
-        case .regular: return 1.0
-        case .comfortable: return 1.08
-        }
-    }
-
-    var rowHeight: CGFloat {
-        switch self {
-        case .compact: return 44
-        case .regular: return 52
-        case .comfortable: return 62
-        }
-    }
-
-    var rowSpacing: CGFloat {
-        switch self {
-        case .compact: return 6
-        case .regular: return 10
-        case .comfortable: return 14
-        }
-    }
-
-    var avatarSize: CGFloat {
-        switch self {
-        case .compact: return 32
-        case .regular: return 40
-        case .comfortable: return 48
-        }
-    }
-
-    var horizontalPadding: CGFloat {
-        switch self {
-        case .compact: return 10
-        case .regular: return 14
-        case .comfortable: return 18
-        }
-    }
-
-    var listRowInsets: EdgeInsets {
-        EdgeInsets(
-            top: rowSpacing / 2, leading: horizontalPadding,
-            bottom: rowSpacing / 2, trailing: horizontalPadding
-        )
-    }
 
     var localizationKey: String {
         switch self {
@@ -1303,9 +1106,6 @@ struct AppearanceSettings: Codable, Equatable {
         return settings
     }
 
-    static func importJSONString(_ string: String) throws -> AppearanceSettings {
-        try importJSON(Data(string.utf8))
-    }
 }
 
 enum AppearanceImportError: Error {
@@ -1406,20 +1206,11 @@ final class AppearanceSettingsStore: ObservableObject {
 
 // MARK: - B4 Environment + view modifier
 
-private struct FeatureDensityKey: EnvironmentKey {
-    static let defaultValue = TypographyDensity.regular
-}
-
 private struct FeatureAccentKey: EnvironmentKey {
     static let defaultValue = Color(hex: AppearanceSettings.defaultAccentHex)
 }
 
 extension EnvironmentValues {
-    var featureDensity: TypographyDensity {
-        get { self[FeatureDensityKey.self] }
-        set { self[FeatureDensityKey.self] = newValue }
-    }
-
     var featureAccent: Color {
         get { self[FeatureAccentKey.self] }
         set { self[FeatureAccentKey.self] = newValue }
@@ -1428,7 +1219,7 @@ extension EnvironmentValues {
 
 extension View {
     /// Apply B4 settings to a root view: colour scheme, tint, and
-    /// the density/accent environment values. Pair with
+    /// the accent environment value. Pair with
     /// `settings.theme.backgroundColor(systemScheme:)` for the
     /// root background so pure black actually reaches the screen.
     func featureAppearance(
@@ -1437,7 +1228,6 @@ extension View {
         self
             .preferredColorScheme(settings.theme.preferredColorScheme)
             .tint(settings.accentColor)
-            .environment(\.featureDensity, settings.density)
             .environment(\.featureAccent, settings.accentColor)
     }
 }
@@ -1568,24 +1358,14 @@ struct FeatureSettingsSection: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(t("feature_accent_color"))
             HStack(spacing: 10) {
-                ForEach(AppearanceSettings.accentPresets, id: \.self) { hex in
-                    Button {
-                        appearanceStore.setAccentColorHex(hex)
-                    } label: {
-                        Circle()
-                            .fill(Color(hex: hex))
-                            .frame(width: 28, height: 28)
-                            .overlay {
-                                if appearanceStore.settings.accentColorHex == hex {
-                                    Circle().strokeBorder(
-                                        Color.primary, lineWidth: 2
-                                    )
-                                }
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(hex)
-                }
+                PaletteColorPicker(
+                    selection: accentHexBinding,
+                    colors: AppearanceSettings.accentPresets,
+                    diameter: 28,
+                    spacing: 10,
+                    selectionStyle: .strokeBorder,
+                    accessibilityLabels: true
+                )
                 Spacer()
                 ColorPicker(
                     t("feature_accent_custom"),
@@ -1611,6 +1391,13 @@ struct FeatureSettingsSection: View {
         Binding(
             get: { appearanceStore.settings.density },
             set: { appearanceStore.setDensity($0) }
+        )
+    }
+
+    private var accentHexBinding: Binding<String> {
+        Binding(
+            get: { appearanceStore.settings.accentColorHex },
+            set: { appearanceStore.setAccentColorHex($0) }
         )
     }
 
@@ -1753,16 +1540,6 @@ actor RequestGovernor {
         )
     }
 
-    struct Statistics: Equatable {
-        var inFlight: Int
-        var queued: Int
-        var trackedKeys: Int
-        var completed: Int
-        var failed: Int
-        var retried: Int
-    }
-
-    static let shared = RequestGovernor()
     /// Dedicated governors so the pageProbe/avatarFetch
     /// configurations actually govern their call sites (a single
     /// shared default instance made those configs dead code).
@@ -1778,10 +1555,6 @@ actor RequestGovernor {
     private var bucketOrder: [String] = []
     private var inFlight = 0
     private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
-    private var completedCount = 0
-    private var failedCount = 0
-    private var retriedCount = 0
-
     private struct Bucket {
         var tokens: Double
         var lastRefill: Date
@@ -1794,17 +1567,6 @@ actor RequestGovernor {
 
     init(configuration: Configuration = .default) {
         self.configuration = configuration
-    }
-
-    func statistics() -> Statistics {
-        Statistics(
-            inFlight: inFlight,
-            queued: waiters.count,
-            trackedKeys: buckets.count,
-            completed: completedCount,
-            failed: failedCount,
-            retried: retriedCount
-        )
     }
 
     /// Run one operation under throttle + concurrency gate.
@@ -1823,11 +1585,9 @@ actor RequestGovernor {
             try Task.checkCancellation()
             let value = try await operation()
             releaseSlot()
-            completedCount += 1
             return value
         } catch {
             releaseSlot()
-            failedCount += 1
             throw error
         }
     }
@@ -1862,7 +1622,6 @@ actor RequestGovernor {
                 guard attempt < attempts, shouldRetry(error) else {
                     throw error
                 }
-                retriedCount += 1
                 let safeBase = baseDelay.isFinite
                     ? min(max(baseDelay, 0), 3600) : 0.5
                 let safeMax = maxDelay.isFinite
@@ -2071,10 +1830,6 @@ enum PendingAccountOpen {
         return id
     }
 
-    static func clear() {
-        UserDefaults.standard.removeObject(forKey: defaultsKey)
-        UserDefaults.standard.removeObject(forKey: stampKey)
-    }
 }
 
 /// Account entity for Shortcuts / Siri. Backed by the B1 snapshot
@@ -2206,9 +1961,11 @@ enum PendingShareInbox {
         }
     }
 
-    private static var suite: UserDefaults? {
+    /// Resolved once: consume() runs on every foreground,
+    /// and UserDefaults(suiteName:) re-resolves the suite
+    /// (and its container) on each call.
+    private static let suite: UserDefaults? =
         UserDefaults(suiteName: appGroupID)
-    }
 
     /// Read-and-clear the pending share, if fresh. Stale or
     /// malformed payloads are dropped, never replayed.

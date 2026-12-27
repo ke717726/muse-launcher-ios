@@ -1,5 +1,5 @@
 #!/bin/sh
-# Static validation for MuseLauncher 1.5.7 (51). No iOS SDK required for
+# Static validation for MuseLauncher 1.5.7 (53). No iOS SDK required for
 # the structured checks; the default mode additionally parses every Swift
 # source with swiftc when available.
 #
@@ -55,7 +55,7 @@ from pathlib import Path
 
 MODE, DEFAULT_ROOT = sys.argv[1], Path(sys.argv[2])
 ARGS = sys.argv[3:]
-VERSION, BUILD, BUNDLE = "1.5.7", "51", "com.misskey24.muselauncher"
+VERSION, BUILD, BUNDLE = "1.5.7", "53", "com.misskey24.muselauncher"
 USAGE_KEYS = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
               "NSPhotoLibraryUsageDescription",
               "NSPhotoLibraryAddUsageDescription"]
@@ -359,11 +359,11 @@ def check_localization(root):
         if f.name == "Localization.swift":
             continue
         body = f.read_text(encoding="utf-8")
-        for m in re.finditer(r'(?:\bt|\.t|L10n\.text|fdText|Feature\w*L10n\.text|fgText)\(\s*"([A-Za-z0-9_]+)"', body):
+        for m in re.finditer(r'(?:\bt|\.t|L10n\.text|fdText|Feature\w*L10n\.text)\(\s*"([A-Za-z0-9_]+)"', body):
             used.setdefault(m.group(1), []).append(f.name)
     missing = sorted(set(used) - set(keys))
     # No duplicate in-file L10n tables: every wrapper (fdText,
-    # Feature*L10n, fgText) resolves against the central table
+    # Feature*L10n) resolves against the central table
     # above, so an Entry(zh:en:) table anywhere else can only
     # drift from it (four such tables were removed in (50)).
     for f in sorted((root / "Sources").glob("*.swift")):

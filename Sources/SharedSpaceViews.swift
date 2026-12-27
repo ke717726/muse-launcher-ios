@@ -368,25 +368,12 @@ struct SharedSpaceCreateView: View {
     }
 
     private var colorPicker: some View {
-        HStack(spacing: 10) {
-            ForEach(AccountPalette.colors, id: \.self) { hex in
-                Button {
-                    colorHex = hex
-                } label: {
-                    Circle()
-                        .fill(Color(hex: hex))
-                        .frame(width: 28, height: 28)
-                        .overlay {
-                            if colorHex == hex {
-                                Image(systemName: "checkmark")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundColor(.white)
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
-            }
-        }
+        PaletteColorPicker(
+            selection: $colorHex,
+            diameter: 28,
+            spacing: 10,
+            selectionStyle: .checkmark
+        )
         .padding(.vertical, 4)
     }
 

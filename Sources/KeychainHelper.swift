@@ -6,6 +6,13 @@ import Security
 /// of the Windows DPAPI pending file).
 enum KeychainHelper {
     static let pendingCookieService = "com.misskey24.muselauncher.pending-cookies"
+    /// Compat (proxy feature removed in 1.5.7 (48)): services
+    /// older builds stored per-account proxy passwords and the
+    /// proxy fingerprint key under. Only ever deleted now.
+    static let legacyProxyPasswordService =
+        "com.misskey24.muselauncher.proxy-passwords"
+    static let legacyFingerprintKeyService =
+        "com.misskey24.muselauncher.fingerprint-key"
 
     static func save(_ data: Data, account: String, service: String = pendingCookieService) -> Bool {
         // Update in place first: delete-then-add is not atomic --
@@ -76,13 +83,6 @@ enum KeychainHelper {
         default:
             return .failed(status)
         }
-    }
-
-    static func load(account: String, service: String = pendingCookieService) -> Data? {
-        if case .found(let data) = loadDetailed(account: account, service: service) {
-            return data
-        }
-        return nil
     }
 
     @discardableResult

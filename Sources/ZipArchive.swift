@@ -686,12 +686,12 @@ enum ZipArchive {
 
     // MARK: Little-endian helpers
 
-    private static func appendUInt16(_ data: inout Data, _ value: UInt16) {
+    static func appendUInt16(_ data: inout Data, _ value: UInt16) {
         data.append(UInt8(value & 0xFF))
         data.append(UInt8((value >> 8) & 0xFF))
     }
 
-    private static func appendUInt32(_ data: inout Data, _ value: UInt32) {
+    static func appendUInt32(_ data: inout Data, _ value: UInt32) {
         data.append(UInt8(value & 0xFF))
         data.append(UInt8((value >> 8) & 0xFF))
         data.append(UInt8((value >> 16) & 0xFF))
@@ -711,5 +711,29 @@ enum ZipArchive {
             | (UInt32(data[base + 1]) << 8)
             | (UInt32(data[base + 2]) << 16)
             | (UInt32(data[base + 3]) << 24)
+    }
+}
+
+/// Housekeeping for `<file>.corrupt-*` archives kept beside a
+/// store file when its contents fail to decode. Shared by
+/// SharedSpaceStore and WorkflowStore (verbatim copies before).
+enum CorruptArchives {
+    /// Keep only the newest `keeping` archives beside `url`;
+    /// repeated corruption must not accumulate unbounded copies.
+    nonisolated static func prune(for url: URL, keeping: Int) {
+        let directory = url.deletingLastPathComponent()
+        let prefix = url.lastPathComponent + ".corrupt-"
+        guard let names = try? FileManager.default
+            .contentsOfDirectory(atPath: directory.path) else {
+            return
+        }
+        let archives = names
+            .filter { $0.hasPrefix(prefix) }
+            .sorted(by: >)
+        for name in archives.dropFirst(max(0, keeping)) {
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent(name)
+            )
+        }
     }
 }

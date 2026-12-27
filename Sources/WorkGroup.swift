@@ -3,7 +3,7 @@ import Foundation
 /// A merged-session work group: several accounts presented as one entry
 /// with a unified conversation list. Phase 2 basic version only —
 /// no quota probing and no automatic account switching.
-struct WorkGroup: Identifiable, Codable, Equatable {
+struct WorkGroup: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
     var name: String
     var memberIDs: [UUID]
@@ -81,7 +81,7 @@ struct WorkGroupDraft {
     }
 }
 
-enum ThreadInvalidReason: String, Codable, Equatable {
+enum ThreadInvalidReason: String, Codable, Equatable, Sendable {
     case memberRemoved = "member_removed"
     case accountDeleted = "account_deleted"
     case accountLoggedOut = "account_logged_out"
@@ -91,7 +91,7 @@ enum ThreadInvalidReason: String, Codable, Equatable {
 /// One conversation discovered in a member account, kept in a registry so
 /// the unified list survives members being removed or accounts deleted.
 /// The account name is snapshotted for exactly that case.
-struct MergedThreadRecord: Identifiable, Codable, Equatable {
+struct MergedThreadRecord: Identifiable, Codable, Equatable, Sendable {
     var id: String
     var groupID: UUID
     var accountID: UUID

@@ -1,83 +1,4 @@
-// FeatureGroup.swift — A7 群聊并发增强 (group-chat concurrency)
-// iOS 17.1.2 / deployment target 17.0. No iOS 18+ API is used.
-//
-// What this adds on top of WorkGroup / WorkGroupViews (which today only
-// merge member conversation lists; there is no group send path and no
-// quota data anywhere in the app):
-//   1. @all / @member mention parsing        — GroupMentionParser (pure)
-//   2. Parallel / Review / A2A scheduling    — GroupDispatchPlanner (pure)
-//   3. FIFO queue, at most 3 steps running   — GroupDispatchCoordinator
-//   4. Quota-aware account picking           — GroupAccountSelector (pure)
-//      Quota data is injected as a closure (GroupQuotaProvider). When the
-//      provider is nil, or returns nil for every candidate, picking
-//      falls back to round-robin. Nothing here probes quota by itself.
-//   5. Embeddable SwiftUI pieces             — GroupMentionComposerView,
-//      GroupDispatchModePicker, GroupDispatchQueueView,
-//      GroupQuotaBadgeView, GroupDispatchPanelView (composer + queue).
-//
-// Integration hooks (no existing file needs to change for this file to
-// compile; the hooks below are where the integrator wires it in):
-//   * Executor: GroupDispatchCoordinator takes a GroupStepExecutor
-//     closure — (step, context) async -> GroupStepOutcome. The app has
-//     no reusable public "send and await reply" API today
-//     (WorkflowEngine.sendAndWait is private; WebViewStore.fillComposer
-//     only fills, never sends), so the integrator supplies that closure,
-//     e.g. activate account -> fill -> send -> await reply text.
-//     context.resolvedPrompt already has {{outputs}} / {{previous}}
-//     substituted. Respect Task cancellation in the closure.
-//   * Quota: pass GroupQuotaProvider, or nil for pure round-robin.
-//     remainingFraction (0...1) is the preferred signal; the provider
-//     should cache — it is awaited once per candidate per submit.
-//   * UI: drop GroupDispatchPanelView(members: store.members(of: group),
-//     coordinator:language: store.languageMode) into
-//     WorkGroupDetailView, or use composer/queue separately. Keep the
-//     coordinator in a @StateObject at the presenting level so the queue
-//     survives sheet dismissal if that is wanted.
-//   * Explicit @mentions always win over quota: quota only decides
-//     (a) who runs when nobody is mentioned, and (b) who reviews in
-//     Review mode when a non-mentioned member is available.
-//
-// Localization keys (zh / en), all in Localization.swift's
-// central table; FeatureGroupL10n below is a thin wrapper.
-//   group_dispatch_title            群聊调度 / Group dispatch
-//   group_dispatch_mode_parallel    并行 / Parallel
-//   group_dispatch_mode_review      审查 / Review
-//   group_dispatch_mode_a2a         接力 (A2A) / Relay (A2A)
-//   group_dispatch_note_parallel    同一消息同时派发给所有目标账号。 /
-//                                   The same message goes to every target at once.
-//   group_dispatch_note_review      目标账号先作答，再由另一账号审查汇总。 /
-//                                   Targets answer first; another account reviews and sums up.
-//   group_dispatch_note_a2a         按 @ 顺序逐个接力，后一位在前一位产出上继续。 /
-//                                   Targets relay in @ order, each building on the previous output.
-//   group_dispatch_placeholder      输入消息，用 @成员 或 @all 指定账号 /
-//                                   Message… use @member or @all to pick accounts
-//   group_dispatch_send             派发 / Dispatch
-//   group_dispatch_all              所有人 / Everyone
-//   group_dispatch_auto_pick        未 @ 成员：将按额度自动选一个账号（无额度数据时轮询）。 /
-//                                   No mention: one account is picked by quota (round-robin without quota data).
-//   group_dispatch_targets          将派发给 / Will dispatch to
-//   group_dispatch_unresolved       未识别的 @ / Unrecognized mentions
-//   group_dispatch_empty_body       @ 后面还没有正文。 / Add a message after the mention.
-//   group_dispatch_queue            派发队列 / Dispatch queue
-//   group_dispatch_running          运行中 / Running
-//   group_dispatch_queued           排队中 / Queued
-//   group_dispatch_succeeded        已完成 / Done
-//   group_dispatch_failed           失败 / Failed
-//   group_dispatch_skipped          已跳过 / Skipped
-//   group_dispatch_cancelled        已取消 / Cancelled
-//   group_dispatch_pause            暂停派发 / Pause dispatch
-//   group_dispatch_resume           继续派发 / Resume dispatch
-//   group_dispatch_cancel_job       取消此任务 / Cancel job
-//   group_dispatch_clear_finished   清除已结束 / Clear finished
-//   group_dispatch_no_jobs          暂无派发任务 / No dispatch jobs yet
-//   group_dispatch_quota_unknown    额度未知 / Quota unknown
-//   group_dispatch_no_account       没有可用账号（额度耗尽或不可用），未派发。 /
-//                                   No account available (quota exhausted or unavailable); nothing dispatched.
-//   group_dispatch_review_degraded  没有可用审查账号，已按并行派发。 /
-//                                   No reviewer available; dispatched in parallel instead.
-//   group_dispatch_role_executor    执行 / Executor
-//   group_dispatch_role_reviewer    审查 / Reviewer
-//   group_dispatch_role_relay       接力 / Relay
+// FeatureGroup.swift — group-chat dispatch (mention parsing, quota picking).
 
 import Foundation
 import SwiftUI
@@ -89,13 +10,6 @@ import SwiftUI
 enum FeatureGroupL10n {
     static func text(_ key: String, language: LanguageMode) -> String {
         L10n.text(key, language: language)
-    }
-}
-
-extension AccountStore {
-    /// FeatureGroup keys, resolved with the store's language.
-    func fgText(_ key: String) -> String {
-        FeatureGroupL10n.text(key, language: languageMode)
     }
 }
 

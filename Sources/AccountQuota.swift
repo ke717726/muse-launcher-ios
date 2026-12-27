@@ -554,28 +554,6 @@ enum AccountQuotaProbe {
         return quotaStore.apply(parsed, for: account.id)
     }
 
-    /// evaluateJavaScript with a 5s timeout race, same pattern as
-    /// TaskBoardStore: a hung WebContent process must not stall
-    /// the refresh loop; the late completion is dropped.
-    @MainActor
-    private final class EvaluationRace {
-        private var resumed = false
-        private let continuation: CheckedContinuation<String?, Never>
-        var timeoutWorkItem: DispatchWorkItem?
-
-        init(_ continuation: CheckedContinuation<String?, Never>) {
-            self.continuation = continuation
-        }
-
-        func resume(_ value: String?) {
-            guard !resumed else { return }
-            resumed = true
-            timeoutWorkItem?.cancel()
-            timeoutWorkItem = nil
-            continuation.resume(returning: value)
-        }
-    }
-
     @MainActor
     private static func evaluateWithTimeout(
         _ script: String, in webView: WKWebView

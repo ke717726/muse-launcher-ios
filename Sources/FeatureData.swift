@@ -1,87 +1,4 @@
-// FeatureData.swift — MuseLauncher 1.5.7 (49) feature pack, data layer.
-// Self-contained: no existing file is modified. iOS 17.0+ (device 17.1.2),
-// Swift 5.0, ObservableObject (no @Observable).
-//
-// Contents:
-//   A4  CookieImportParser   — JSON array / Netscape cookies.txt / raw
-//       Cookie header (incl. Set-Cookie lines) -> [HTTPCookie], plus
-//       CookieImportView and CookieImportTutorialView.
-//   A5  CookieJSONBackup     — plain cookie JSON backup, desktop format:
-//       [{"name","value","domain","path","expires","secure","httpOnly"}]
-//       (expires = unix seconds or null for session cookies), plus
-//       CookieBackupView. CookieToolsView bundles A4+A5+tutorial.
-//   B8  LocalDraft/DraftBoxStore/DraftBoxView — per-account local drafts
-//       in UserDefaults (ml.feature.drafts.v1.<accountUUID>).
-//   C3  Bookmark/BookmarkStore/BookmarkListView/BookmarkButton —
-//       bookmarks in UserDefaults (ml.feature.bookmarks.v1), per-account
-//       or global (accountID == nil), bookmark-current-URL support.
-//
-// Integration hooks (see also the delivery report):
-//   * Cookie import applies through CookieService.setCookie/allCookies
-//     (main-actor, legacy-store aware) and mirrors CredentialService's
-//     pending-session Keychain copy when hatch_sess is imported, so a
-//     session-only login survives relaunch via applyPendingCookies.
-//   * Views take `language: LanguageMode` (pass store.languageMode) and
-//     plain account id/name + callbacks; they do not observe
-//     AccountStore/WebViewStore themselves.
-//   * DraftBoxView.onUse(text) — integrator fills the composer (never
-//     auto-sends). BookmarkListView.onOpen(url) — integrator navigates
-//     the current account. Bookmark current page: pass the web view's
-//     current URL/title (WebViewStore) into BookmarkListView or
-//     BookmarkButton.
-//   * On account deletion call DraftBoxStore.clear(accountID:) and
-//     BookmarkStore.removeAll(accountID:) to drop that account's data.
-//
-// L10n keys (all in Localization.swift's central table):
-//   "fd_cookie_import_title": zh "Cookie 导入" / en "Cookie Import"
-//   "fd_cookie_import_note": zh "粘贴或选择文件，自动识别 JSON 数组、Netscape cookies.txt、原始 Cookie 头。导入到当前账号，覆盖同名 Cookie。" / en "Paste or pick a file; JSON array, Netscape cookies.txt and raw Cookie header are auto-detected. Imports into the current account, replacing same-name cookies."
-//   "fd_cookie_paste_placeholder": zh "在此粘贴 Cookie 文本…" / en "Paste cookie text here…"
-//   "fd_cookie_pick_file": zh "从文件导入" / en "Import from File"
-//   "fd_cookie_paste_clipboard": zh "粘贴剪贴板" / en "Paste from Clipboard"
-//   "fd_cookie_only_muse": zh "仅导入 muse.ai 域名" / en "Only import muse.ai domains"
-//   "fd_cookie_preview_format": zh "识别格式：%@" / en "Detected format: %@"
-//   "fd_cookie_format_json": zh "JSON 数组" / en "JSON array"
-//   "fd_cookie_format_netscape": zh "Netscape cookies.txt" / en "Netscape cookies.txt"
-//   "fd_cookie_format_header": zh "原始 Cookie 头" / en "Raw Cookie header"
-//   "fd_cookie_preview_count": zh "可导入 %d 个，已跳过 %d 个（过期/无效/域名不符）" / en "%d ready to import, %d skipped (expired/invalid/domain)"
-//   "fd_cookie_has_session": zh "含登录会话 Cookie（hatch_sess）" / en "Includes the sign-in session cookie (hatch_sess)"
-//   "fd_cookie_no_session": zh "未发现登录会话 Cookie，导入后可能仍需登录" / en "No sign-in session cookie found; you may still need to sign in after import"
-//   "fd_cookie_import_button": zh "导入到当前账号" / en "Import into Current Account"
-//   "fd_cookie_import_done": zh "已导入 %d 个 Cookie" / en "Imported %d cookies"
-//   "fd_cookie_import_failed": zh "导入失败：没有可导入的 Cookie，或写入未通过校验" / en "Import failed: nothing importable, or the write did not verify"
-//   "fd_cookie_parse_failed": zh "无法识别这段文本，请确认是 JSON 数组、cookies.txt 或 Cookie 头" / en "Could not recognize this text; make sure it is a JSON array, cookies.txt, or a Cookie header"
-//   "fd_cookie_tutorial": zh "导入教程" / en "Import Guide"
-//   "fd_cookie_tutorial_title": zh "如何从电脑导出 Cookie" / en "How to Export Cookies from a Computer"
-//   "fd_cookie_tutorial_body": zh/en multiline steps (see table below)
-//   "fd_cookie_backup_title": zh "Cookie JSON 备份" / en "Cookie JSON Backup"
-//   "fd_cookie_backup_note": zh "纯 Cookie JSON（未加密，含登录凭证，与桌面端同格式）。请像密码一样保管，不要发给他人。" / en "Plain cookie JSON (unencrypted, contains sign-in credentials, same format as desktop). Guard it like a password; do not share it."
-//   "fd_cookie_export": zh "导出当前账号 Cookie" / en "Export Current Account Cookies"
-//   "fd_cookie_export_copy": zh "复制 JSON" / en "Copy JSON"
-//   "fd_cookie_export_share": zh "分享 JSON 文件" / en "Share JSON File"
-//   "fd_cookie_export_done": zh "已生成 %d 个 Cookie 的备份" / en "Backup ready with %d cookies"
-//   "fd_cookie_export_empty": zh "当前账号没有可导出的 Cookie" / en "No cookies to export for this account"
-//   "fd_cookie_import_backup": zh "导入 JSON 备份" / en "Import JSON Backup"
-//   "fd_drafts_title": zh "本地草稿箱" / en "Local Drafts"
-//   "fd_draft_new": zh "新建草稿" / en "New Draft"
-//   "fd_draft_empty": zh "还没有草稿，点右上角新建。草稿只存在本机，按账号隔离。" / en "No drafts yet; tap + to create one. Drafts stay on this device, isolated per account."
-//   "fd_draft_title_placeholder": zh "标题（可选，留空取首行）" / en "Title (optional; blank uses the first line)"
-//   "fd_draft_body_placeholder": zh "在此写草稿…" / en "Write your draft…"
-//   "fd_draft_use": zh "填入输入框" / en "Fill into Composer"
-//   "fd_draft_copy": zh "复制草稿" / en "Copy Draft"
-//   "fd_draft_copied": zh "已复制" / en "Copied"
-//   "fd_draft_saved": zh "已保存" / en "Saved"
-//   "fd_draft_delete_title": zh "删除这条草稿？" / en "Delete this draft?"
-//   "fd_draft_untitled": zh "无标题草稿" / en "Untitled draft"
-//   "fd_draft_chars": zh "%d 字" / en "%d characters"
-//   "fd_bookmarks_title": zh "书签" / en "Bookmarks"
-//   "fd_bookmark_add_current": zh "收藏当前页" / en "Bookmark Current Page"
-//   "fd_bookmark_added": zh "已收藏" / en "Bookmarked"
-//   "fd_bookmark_empty": zh "还没有书签。打开对话页后点「收藏当前页」即可保存，之后一键跳回。" / en "No bookmarks yet. Open a conversation and tap Bookmark Current Page to save it for one-tap return."
-//   "fd_bookmark_search": zh "搜索书签" / en "Search bookmarks"
-//   "fd_bookmark_title_placeholder": zh "书签标题" / en "Bookmark title"
-//   "fd_bookmark_no_current": zh "当前没有可收藏的页面" / en "No page to bookmark right now"
-//   "fd_bookmark_remove": zh "取消收藏" / en "Remove Bookmark"
-//   "fd_common_copy": zh "复制" / en "Copy"
+// FeatureData.swift — cookie import/backup, drafts, bookmarks.
 
 import Foundation
 import SwiftUI
@@ -995,26 +912,6 @@ enum CookieJSONBackup {
         return stem.isEmpty
             ? "muse-cookies-\(formatter.string(from: date)).json"
             : "muse-cookies-\(stem)-\(formatter.string(from: date)).json"
-    }
-}
-
-/// FileDocument wrapper so the backup can go through fileExporter.
-struct CookieJSONDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.json, .text, .data] }
-    static var writableContentTypes: [UTType] { [.json] }
-
-    var data: Data
-
-    init(data: Data) { self.data = data }
-
-    init(configuration: ReadConfiguration) throws {
-        data = configuration.file.regularFileContents ?? Data()
-    }
-
-    func fileWrapper(
-        configuration: WriteConfiguration
-    ) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
     }
 }
 
@@ -2126,8 +2023,7 @@ struct Bookmark: Identifiable, Codable, Equatable {
 }
 
 /// All bookmarks in one UserDefaults array; views filter by account.
-/// Share one instance between BookmarkButton and BookmarkListView
-/// when both are on screen, or rely on reload() on appear.
+/// BookmarkListView owns one instance and reloads on appear.
 @MainActor
 final class BookmarkStore: ObservableObject {
     nonisolated static let defaultsKey = "ml.feature.bookmarks.v1"
@@ -2304,35 +2200,6 @@ final class BookmarkStore: ObservableObject {
         let store = BookmarkStore()
         store.bookmarks.removeAll { $0.accountID == accountID }
         store.persist()
-    }
-}
-
-/// Toolbar star for the current page.
-struct BookmarkButton: View {
-    @ObservedObject var store: BookmarkStore
-    var accountID: UUID?
-    var currentURL: URL?
-    var currentTitle: String = ""
-    var language: LanguageMode = .system
-
-    var body: some View {
-        let active = store.isBookmarked(
-            url: currentURL, accountID: accountID
-        )
-        Button {
-            guard let currentURL else { return }
-            store.toggle(
-                title: currentTitle, url: currentURL,
-                accountID: accountID
-            )
-        } label: {
-            Image(systemName: active ? "star.fill" : "star")
-        }
-        .disabled(!BookmarkStore.isBookmarkable(currentURL))
-        .accessibilityLabel(fdText(
-            active ? "fd_bookmark_remove" : "fd_bookmark_add_current",
-            language
-        ))
     }
 }
 

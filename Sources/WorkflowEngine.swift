@@ -227,15 +227,18 @@ final class WorkflowStore: ObservableObject {
     static let maxReplans = 3
 
     private let fileManager = FileManager.default
-    /// Resolved once; was computed (search-path query +
-    /// createDirectory on every persist/load access).
+    /// Resolved once; was computed (search-path query on
+    /// every persist/load access). Pure path computation: no
+    /// createDirectory syscall here (it ran in init via
+    /// loadAsync) -- performPersistIO creates the parent
+    /// directory before writing, and load tolerates a
+    /// missing file/directory.
     private static var cachedFileURL: URL?
     private var fileURL: URL {
         if let cached = Self.cachedFileURL { return cached }
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         let dir = base.appendingPathComponent("Workflows", isDirectory: true)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("workflows.json")
         Self.cachedFileURL = url
         return url
@@ -777,7 +780,10 @@ final class WorkflowStore: ObservableObject {
     /// or swallow a mutation the load then discards.
     private func loadAsync() {
         let url = fileURL
-        Self.ioQueue.async { [weak self] in
+        // Utility QoS for the load only (see SharedSpaceStore):
+        // first frame / first page load win; writes on the
+        // same serial queue keep userInitiated and ordering.
+        Self.ioQueue.async(qos: .utility) { [weak self] in
             let loaded = Self.loadFromDisk(fileURL: url)
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -849,7 +855,7 @@ final class WorkflowStore: ObservableObject {
             // the backup. Best effort only: main is valid, so a
             // failed quarantine must not block saving; rotation
             // will replace the corrupt backup with the valid main.
-            Self.ioQueue.async {
+            Self.ioQueue.async(qos: .utility) {
                 guard FileManager.default.fileExists(
                     atPath: backupURL.path
                 ), !Self.isValidStoreFile(at: backupURL) else {
@@ -979,29 +985,8 @@ final class WorkflowStore: ObservableObject {
             }
             return true
         }
-        pruneCorruptArchives(for: url, keeping: 3)
+        CorruptArchives.prune(for: url, keeping: 3)
         return true
-    }
-
-    /// Keep only the newest `keeping` `<file>.corrupt-*`
-    /// archives beside `url`; delete older ones.
-    nonisolated static func pruneCorruptArchives(
-        for url: URL, keeping: Int
-    ) {
-        let directory = url.deletingLastPathComponent()
-        let prefix = url.lastPathComponent + ".corrupt-"
-        guard let names = try? FileManager.default
-            .contentsOfDirectory(atPath: directory.path) else {
-            return
-        }
-        let archives = names
-            .filter { $0.hasPrefix(prefix) }
-            .sorted(by: >)
-        for name in archives.dropFirst(max(0, keeping)) {
-            try? FileManager.default.removeItem(
-                at: directory.appendingPathComponent(name)
-            )
-        }
     }
 
     private var committedCache: (size: Int64, modified: Date, data: Data)?
@@ -1424,6 +1409,10 @@ final class WorkflowStore: ObservableObject {
         }
         var lastBackup = backupBefore
         do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
             let committed: Data?
             if let stat = Self.diskStat(fileURL: url),
                let cached = cachedBefore,

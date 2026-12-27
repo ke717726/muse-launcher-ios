@@ -1,81 +1,9 @@
-import Combine
 import Foundation
 import SwiftUI
 import UIKit
 import WebKit
 
-// MARK: - FeatureWeb integration notes
-//
-// Self-contained components for A1 / A9 / B2 / C1 / A8.
-// This file intentionally modifies no existing type; every hook
-// below is opt-in so integration can land one feature at a time.
-//
-// L10n keys (all in Localization.swift's central table):
-//
-//   "feature_desktop_ua"
-//       zh: "桌面版网页（桌面 UA）"
-//       en: "Desktop site (desktop user agent)"
-//   "feature_desktop_ua_note"
-//       zh: "开启后以桌面 Safari 的身份加载页面，布局可能变为桌面版；切换会刷新当前页面。"
-//       en: "Loads pages as desktop Safari; the layout may switch to the desktop version. Toggling reloads the current page."
-//   "feature_find_in_page"
-//       zh: "页内查找"
-//       en: "Find in page"
-//   "feature_download_complete"
-//       zh: "下载完成"
-//       en: "Download complete"
-//   "feature_download_saved"
-//       zh: "已保存到「文件 → 我的 iPhone → Muse Launcher → Downloads」。"
-//       en: "Saved to Files > On My iPhone > Muse Launcher > Downloads."
-//   "feature_download_share"
-//       zh: "分享文件"
-//       en: "Share file"
-//   "feature_download_too_large"
-//       zh: "文件超过 512MB 上限，已取消下载，未保存到本地。"
-//       en: "The file exceeds the 512 MB limit; the download was cancelled and nothing was saved."
-//   "feature_login_title"
-//       zh: "这个账号尚未登录"
-//       en: "This account is not signed in"
-//   "feature_login_message"
-//       zh: "登录后即可继续使用该账号的对话。登录状态只保存在本机，并与其他账号隔离。"
-//       en: "Sign in to continue with this account's conversations. The sign-in state stays on this device and is isolated from other accounts."
-//   "feature_login_continue"
-//       zh: "前往登录"
-//       en: "Go to sign in"
-//   "feature_login_dismiss"
-//       zh: "稍后再说"
-//       en: "Not now"
-//   "feature_login_account"
-//       zh: "账号"
-//       en: "Account"
-//
-// Existing keys reused as-is: "ok", "cancel", "download_failed",
-// "download_missing".
-//
-// Integration hooks (detail in each section):
-//   A1  WebViewStore.makeWebView:
-//       `DesktopUserAgent.apply(to: webView, reload: false)`
-//       (desktop UA off = customUserAgent nil, system UA);
-//       SettingsView: add DesktopUserAgentToggle and, on change,
-//       apply to every live web view (existingWebView(for:)).
-//   A9  WebViewStore: seed resumeURLs / initialURL from
-//       LastChatURLStore.load(accountID:) when no in-memory
-//       resume URL exists; save on navigation-state URL change
-//       (or in handlePageFinished) and clear in forgetAccount.
-//   B2  WebViewStore.installUserScripts: add
-//       ReadingPosition.userScript() there (NOT one-off: that
-//       function removeAllUserScripts() on every theme change
-//       and would wipe a script installed anywhere else).
-//   C1  WebViewStore.makeWebView: FindInPage.enable(on:);
-//       toolbar button: FindInPage.present(on: selectedWebView).
-//   C2  Downloads run through BrowserWebViewDelegate's full
-//       WKDownload -> Documents/Downloads path; the former
-//       standalone FeatureDownloadHandler duplicate (never
-//       adopted) was removed in 1.5.7 (50).
-//   A8  ContentView.webViewArea overlay: show LoginPromptOverlay
-//       when the selected account's login state is .loggedOut
-//       (never .unknown) and the user has not dismissed it for
-//       this account/session.
+// FeatureWeb.swift — desktop UA, last-chat URL, reading position, find-in-page, login prompt.
 
 /// Thin wrapper over the central L10n table; the former
 /// in-file fallback duplicate was removed in 1.5.7 (50).
@@ -297,34 +225,17 @@ enum LastChatURLStore {
 /// scripts. Installing it anywhere else is futile: that
 /// function calls removeAllUserScripts() on every theme change.
 enum ReadingPosition {
+    /// One shared instance: WKUserScript is immutable, and
+    /// installUserScripts re-adds it on every web-view
+    /// creation and theme change.
+    private static let cachedUserScript = WKUserScript(
+        source: scriptSource,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
+
     static func userScript() -> WKUserScript {
-        WKUserScript(
-            source: scriptSource,
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
-        )
-    }
-
-    /// Ask the live page to re-run its restore pass (e.g. after
-    /// the web view is re-shown). No-op when the script is not
-    /// installed in that page.
-    @MainActor
-    static func restoreNow(in webView: WKWebView) {
-        webView.evaluateJavaScript(
-            "window.__mlReadingPosition"
-                + " && window.__mlReadingPosition.restore()",
-            completionHandler: nil
-        )
-    }
-
-    /// Forget the current page's saved position.
-    @MainActor
-    static func clearCurrent(in webView: WKWebView) {
-        webView.evaluateJavaScript(
-            "window.__mlReadingPosition"
-                + " && window.__mlReadingPosition.clear()",
-            completionHandler: nil
-        )
+        cachedUserScript
     }
 
     // The script is deliberately dependency-free and defensive:
@@ -632,11 +543,6 @@ enum ReadingPosition {
 /// web view. The navigator attaches to the web view, so the
 /// web view must be the visible one when presented.
 enum FindInPage {
-    static var isSupported: Bool {
-        if #available(iOS 16, *) { return true }
-        return false
-    }
-
     @MainActor
     static func enable(on webView: WKWebView) {
         if #available(iOS 16, *) {
@@ -653,30 +559,6 @@ enum FindInPage {
         webView.isFindInteractionEnabled = true
         webView.findInteraction?.presentFindNavigator(showingReplace: false)
         return true
-    }
-
-    @MainActor
-    static func dismiss(on webView: WKWebView) {
-        if #available(iOS 16, *) {
-            webView.findInteraction?.dismissFindNavigator()
-        }
-    }
-}
-
-/// Toolbar-ready find button; the action supplies the web view
-/// because ContentView owns which account is selected.
-struct FindInPageButton: View {
-    var language: LanguageMode
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "magnifyingglass")
-                .frame(width: 20, height: 20)
-        }
-        .accessibilityLabel(FeatureWebL10n.text(
-            "feature_find_in_page", language: language
-        ))
     }
 }
 
@@ -767,33 +649,6 @@ struct LoginPromptOverlay: View {
             .accessibilityElement(children: .contain)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-extension View {
-    /// Convenience: attach the login prompt as a full-screen
-    /// overlay driven by a Bool binding. Dismissing through
-    /// the overlay (button or backdrop) flips the binding;
-    /// onContinue is responsible for hiding it too if the
-    /// sign-in page should be revealed.
-    func loginPromptOverlay(
-        isPresented: Binding<Bool>,
-        language: LanguageMode,
-        accountName: String?,
-        onContinue: @escaping () -> Void
-    ) -> some View {
-        overlay {
-            if isPresented.wrappedValue {
-                LoginPromptOverlay(
-                    language: language,
-                    accountName: accountName,
-                    onContinue: onContinue,
-                    onDismiss: { isPresented.wrappedValue = false }
-                )
-                .transition(.opacity)
-            }
-        }
-        .animation(.easeInOut(duration: 0.2), value: isPresented.wrappedValue)
     }
 }
 

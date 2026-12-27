@@ -134,20 +134,9 @@ extension View {
         ))
     }
 
-    /// Glass circle surface (icon buttons, badges).
-    func glassCircle(
-        tint: Color? = nil,
-        interactive: Bool = false
-    ) -> some View {
-        modifier(GlassSurfaceModifier(
-            shape: .circle,
-            tint: tint,
-            interactive: interactive
-        ))
-    }
 }
 
-// MARK: - Container + morph identity
+// MARK: - Container
 
 /// Wraps a group of glass elements so nearby shapes blend and
 /// morph into each other (iOS 26 `GlassEffectContainer`). On the
@@ -171,31 +160,6 @@ struct GlassContainer<Content: View>: View {
         } else {
             content
         }
-    }
-}
-
-private struct GlassIDModifier: ViewModifier {
-    @Environment(\.liquidGlassEnabled) private var glassEnabled
-
-    var id: String
-    var namespace: Namespace.ID
-
-    func body(content: Content) -> some View {
-        if glassEnabled, #available(iOS 26, *) {
-            content.glassEffectID(id, in: namespace)
-        } else {
-            content
-        }
-    }
-}
-
-extension View {
-    /// Morph identity for a glass element inside a `GlassContainer`.
-    /// Moving the same ID to another element animates the glass
-    /// shape between the two positions. No-op on the fallback path
-    /// (pair with `matchedGeometryEffect` there if needed).
-    func glassID(_ id: String, in namespace: Namespace.ID) -> some View {
-        modifier(GlassIDModifier(id: id, namespace: namespace))
     }
 }
 
@@ -293,12 +257,6 @@ extension View {
     /// `.borderedProminent` otherwise.
     func glassProminentButton() -> some View {
         modifier(GlassButtonModifier(prominent: true))
-    }
-
-    /// Secondary action button: `.glass` on iOS 26,
-    /// `.bordered` otherwise.
-    func glassButton() -> some View {
-        modifier(GlassButtonModifier(prominent: false))
     }
 
     /// Circular icon button for toolbars: glass circle on iOS 26,

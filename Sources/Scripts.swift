@@ -52,7 +52,11 @@ enum InjectedScripts {
     /// that error body as the file would be silent
     /// corruption, so !ok (and any fetch rejection) is
     /// retried once, then reported to native code, which
-    /// shows a failure alert with a Retry button. Retry
+    /// shows a failure alert with a Retry button. The whole
+    /// read (both attempts, body included) is bounded by a
+    /// 30 s AbortController deadline: a fetch that never
+    /// settles otherwise left the page spinner turning with
+    /// no native alert ever. Retry
     /// re-runs the retained href/name exactly once via
     /// window.__mlRetryFailedDownload (cleared on use and
     /// after 2 minutes); it is the same user-initiated
@@ -110,13 +114,32 @@ enum InjectedScripts {
       }
       async function fetchBlob(href) {
         var lastError = null;
+        // 30 s total deadline across both attempts, body read
+        // included: blob:/data: reads are local and settle in
+        // well under a second when healthy, so a fetch still
+        // pending at 30 s is hung, not slow. Aborting turns
+        // the infinite spinner into the native failure alert
+        // (code "timeout", with Retry).
+        var deadline = Date.now() + 30 * 1000;
         // Initial attempt plus one retry: a transient read
         // failure should not lose the download, but a revoked
         // blob / bad data: URL fails deterministically and
         // must surface instead of looping.
         for (var attempt = 0; attempt < 2; attempt++) {
+          var remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          var controller = null;
+          var timer = null;
           try {
-            var response = await fetch(href);
+            var options = {};
+            if (typeof AbortController !== "undefined") {
+              controller = new AbortController();
+              options.signal = controller.signal;
+              timer = setTimeout(function () {
+                try { controller.abort(); } catch (e) {}
+              }, remaining);
+            }
+            var response = await fetch(href, options);
             if (!response.ok) {
               var httpError = new Error(
                 "HTTP " + response.status);
@@ -132,13 +155,25 @@ enum InjectedScripts {
             return blob;
           } catch (e) {
             if (e && e.code === "tooLarge") throw e;
+            if (controller && controller.signal.aborted) {
+              var timeoutError = new Error("timeout");
+              timeoutError.code = "timeout";
+              throw timeoutError;
+            }
             lastError = e;
-            if (attempt === 0) {
+            if (attempt === 0 && Date.now() < deadline) {
               await new Promise(function (resolve) {
                 setTimeout(resolve, 600);
               });
             }
+          } finally {
+            if (timer !== null) clearTimeout(timer);
           }
+        }
+        if (Date.now() >= deadline && !lastError) {
+          var deadlineError = new Error("timeout");
+          deadlineError.code = "timeout";
+          throw deadlineError;
         }
         throw lastError || new Error("fetchFailed");
       }

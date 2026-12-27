@@ -208,9 +208,17 @@ enum CookieService {
     /// Drops the per-account network-cache purge record older
     /// builds kept alongside the rotated store; nothing reads
     /// it any more.
+    /// Defaults key of the per-account network-cache purge
+    /// record older builds kept alongside the rotated store.
+    private static func legacyCacheRecordKey(
+        for accountID: UUID
+    ) -> String {
+        "ml.networkCacheClearedFingerprint.\(accountID.uuidString)"
+    }
+
     private static func clearLegacyCacheRecord(for accountID: UUID) {
         UserDefaults.standard.removeObject(
-            forKey: "ml.networkCacheClearedFingerprint.\(accountID.uuidString)"
+            forKey: legacyCacheRecordKey(for: accountID)
         )
     }
 
@@ -227,11 +235,6 @@ enum CookieService {
     ) async -> UUID {
         _ = await migrateLegacyStoreIfNeeded(for: accountID)
         return accountID
-    }
-
-    @MainActor
-    static func dataStore(for accountID: UUID) -> WKWebsiteDataStore {
-        WKWebsiteDataStore(forIdentifier: accountID)
     }
 
     /// Resume-once race box for cookie-store timeouts. The
@@ -646,17 +649,6 @@ enum CookieService {
     }
 
     // MARK: - Identity from cookies (native, no page needed)
-
-    /// First identity source tried: muse.ai cookies themselves.
-    /// Session cookies are often JWTs whose payload carries the
-    /// account email/phone; some sites also keep a plain identity
-    /// cookie. Only the extracted identity string leaves this
-    /// function — cookie values are never logged or persisted.
-    @MainActor
-    static func identityFromCookies(for accountID: UUID) async -> String? {
-        let cookies = await allCookies(for: accountID)
-        return identity(from: cookies)
-    }
 
     static func identity(from cookies: [HTTPCookie]) -> String? {
         let museCookies = cookies.filter { isMuseCookieDomain($0.domain) }

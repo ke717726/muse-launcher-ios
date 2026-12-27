@@ -114,23 +114,21 @@ final class AccountStore: ObservableObject {
         ]
     }
 
-    /// Hard cap on stored accounts. Loading truncates beyond this and
-    /// flags the load as incomplete; committing beyond it is refused
-    /// outright so the app never writes a file it would truncate on
-    /// the next launch.
-    private static let maxStoredAccounts = 500
+    /// Hard cap on stored accounts (AccountLimits). Loading
+    /// truncates beyond this and flags the load as incomplete;
+    /// committing beyond it is refused outright so the app never
+    /// writes a file it would truncate on the next launch.
     /// Seq ceiling (default-name index); far above any real
     /// account count, far below Int64 overflow.
     private static let maxSeq: Int64 = 1_000_000_000
 
-    /// Hard cap on accounts.json itself, enforced on both sides:
-    /// loading refuses anything larger, and commit() refuses to
-    /// write anything larger (dropping list_corrupt, then
-    /// list_prev, first). Without the write side the file could
-    /// grow past the load cap -- list + list_prev + list_corrupt
-    /// triple the account data -- and lock the app out of its own
-    /// data on the next launch.
-    private static let maxAccountsFileSize = 16 * 1024 * 1024
+    /// Hard cap on accounts.json itself (AccountLimits),
+    /// enforced on both sides: loading refuses anything larger,
+    /// and commit() refuses to write anything larger (dropping
+    /// list_corrupt, then list_prev, first). Without the write
+    /// side the file could grow past the load cap -- list +
+    /// list_prev + list_corrupt triple the account data -- and
+    /// lock the app out of its own data on the next launch.
 
     /// File size without loading the file; nil when unknown.
     private func fileSize(at url: URL) -> Int? {
@@ -193,6 +191,7 @@ final class AccountStore: ObservableObject {
         // with the empty placeholder. That data-safety risk
         // outweighs shaving a bounded one-off parse at launch.
         load()
+        scheduleDeferredMergedThreadsDecode()
         // Compat cleanup (proxy feature removed in 1.5.7 (48)):
         // delete the per-account proxy passwords and the proxy
         // fingerprint key an older build stored in the Keychain,
@@ -202,19 +201,61 @@ final class AccountStore: ObservableObject {
         // next launch, and account deletion clears its own item
         // too. Old accounts.json proxy fields are ignored on
         // read and dropped on the next write.
-        UserDefaults.standard.removeObject(forKey: "ml.proxyHealth.v1")
+        //
+        // Completion markers keep this from re-running (one
+        // Keychain delete per account) on every launch forever:
+        // cleared account ids are recorded, so only accounts
+        // never cleared here (new, restored from an old backup,
+        // or a delete that failed) are retried; the fingerprint
+        // key and health records get a one-shot flag.
+        let defaults = UserDefaults.standard
+        let clearedKey = "ml.proxyKeychainClearedAccountIDs.v1"
+        let fingerprintClearedKey =
+            "ml.proxyFingerprintKeyCleared.v1"
+        let alreadyCleared = Set(
+            (defaults.stringArray(forKey: clearedKey) ?? [])
+                .compactMap(UUID.init(uuidString:))
+        )
         let loadedAccountIDs = accounts.map(\.id)
-        Task.detached(priority: .utility) {
-            for accountID in loadedAccountIDs {
-                KeychainHelper.delete(
-                    account: accountID.uuidString,
-                    service: "com.misskey24.muselauncher.proxy-passwords"
+        let pendingIDs = loadedAccountIDs.filter {
+            !alreadyCleared.contains($0)
+        }
+        let fingerprintPending =
+            !defaults.bool(forKey: fingerprintClearedKey)
+        if fingerprintPending {
+            defaults.removeObject(forKey: "ml.proxyHealth.v1")
+        }
+        if !pendingIDs.isEmpty || fingerprintPending {
+            Task.detached(priority: .utility) {
+                var cleared = alreadyCleared.intersection(
+                    loadedAccountIDs
                 )
+                for accountID in pendingIDs {
+                    if KeychainHelper.delete(
+                        account: accountID.uuidString,
+                        service: KeychainHelper
+                            .legacyProxyPasswordService
+                    ) {
+                        cleared.insert(accountID)
+                    }
+                }
+                if cleared != alreadyCleared {
+                    UserDefaults.standard.set(
+                        cleared.map(\.uuidString).sorted(),
+                        forKey: clearedKey
+                    )
+                }
+                if fingerprintPending,
+                   KeychainHelper.delete(
+                       account: "v1",
+                       service: KeychainHelper
+                           .legacyFingerprintKeyService
+                   ) {
+                    UserDefaults.standard.set(
+                        true, forKey: fingerprintClearedKey
+                    )
+                }
             }
-            KeychainHelper.delete(
-                account: "v1",
-                service: "com.misskey24.muselauncher.fingerprint-key"
-            )
         }
         // B1/C5: refresh the cold-start snapshot from the
         // just-loaded state (also the upgrade path: the App
@@ -260,12 +301,12 @@ final class AccountStore: ObservableObject {
             ? Self.systemLanguage : languageMode) == .zh
         if let importing {
             return isChinese
-                ? "账号数量已达上限：现有 \(accounts.count) 个，本次导入 \(importing) 个，超过最多 \(Self.maxStoredAccounts) 个的限制，未导入任何账号。请先删除一些账号再重试。"
-                : "Account limit reached: you have \(accounts.count) accounts and this import adds \(importing), over the maximum of \(Self.maxStoredAccounts). Nothing was imported; delete some accounts and retry."
+                ? "账号数量已达上限：现有 \(accounts.count) 个，本次导入 \(importing) 个，超过最多 \(AccountLimits.maxStoredAccounts) 个的限制，未导入任何账号。请先删除一些账号再重试。"
+                : "Account limit reached: you have \(accounts.count) accounts and this import adds \(importing), over the maximum of \(AccountLimits.maxStoredAccounts). Nothing was imported; delete some accounts and retry."
         }
         return isChinese
-            ? "账号数量已达上限（最多 \(Self.maxStoredAccounts) 个），修改未生效。请先删除一些账号再重试。"
-            : "Account limit reached (maximum \(Self.maxStoredAccounts)); changes were not applied. Delete some accounts and retry."
+            ? "账号数量已达上限（最多 \(AccountLimits.maxStoredAccounts) 个），修改未生效。请先删除一些账号再重试。"
+            : "Account limit reached (maximum \(AccountLimits.maxStoredAccounts)); changes were not applied. Delete some accounts and retry."
     }
 
     // MARK: - Loading
@@ -305,6 +346,9 @@ final class AccountStore: ObservableObject {
         var mergedThreads: [MergedThreadRecord]
         var workGroupsRawFallback: String?
         var mergedThreadsRawFallback: String?
+        /// Stored mergedThreads payload not yet decoded (cold
+        /// start defers it; see deferredMergedThreadsRaw).
+        var deferredMergedThreadsRaw: String?
         var taskBoardEnabled: Bool
         var liquidGlassEnabled: Bool
     }
@@ -445,14 +489,14 @@ final class AccountStore: ObservableObject {
         for url in backupFileURLs
         where fileManager.fileExists(atPath: url.path)
             && !state.missingAccountIDs.isEmpty
-            && state.accounts.count < Self.maxStoredAccounts {
+            && state.accounts.count < AccountLimits.maxStoredAccounts {
             guard let candidate = try? readState(from: url) else {
                 continue
             }
             for account in candidate.accounts
             where state.missingAccountIDs.contains(account.id)
                 && !state.accounts.contains(where: { $0.id == account.id }) {
-                guard state.accounts.count < Self.maxStoredAccounts else {
+                guard state.accounts.count < AccountLimits.maxStoredAccounts else {
                     break
                 }
                 state.accounts.append(account)
@@ -548,6 +592,7 @@ final class AccountStore: ObservableObject {
         mergedThreads = state.mergedThreads
         pendingWorkGroupsRaw = state.workGroupsRawFallback
         pendingMergedThreadsRaw = state.mergedThreadsRawFallback
+        deferredMergedThreadsRaw = state.deferredMergedThreadsRaw
         taskBoardEnabled = state.taskBoardEnabled
         liquidGlassEnabled = state.liquidGlassEnabled
     }
@@ -559,13 +604,55 @@ final class AccountStore: ObservableObject {
     /// an explicit candidate, so partial decode never overwrites.
     private var pendingWorkGroupsRaw: String?
     private var pendingMergedThreadsRaw: String?
+    /// mergedThreads payload awaiting its deferred decode.
+    /// While set, mergedThreads is empty and
+    /// pendingMergedThreadsRaw holds the same raw string, so
+    /// commits re-emit it verbatim; every reader that needs
+    /// the records calls ensureMergedThreadsDecoded() first,
+    /// and an explicit threads candidate supersedes (clears)
+    /// it so the async decode can never resurrect old records
+    /// over a newer candidate.
+    private var deferredMergedThreadsRaw: String?
+
+    /// Decode the deferred mergedThreads payload now, on the
+    /// main actor. No-op once decoded/superseded. Called by
+    /// every path that reads mergedThreads to display or to
+    /// derive a candidate; the background decode scheduled at
+    /// init normally lands first, making this free.
+    private func ensureMergedThreadsDecoded() {
+        guard let raw = deferredMergedThreadsRaw else { return }
+        deferredMergedThreadsRaw = nil
+        let decoded = Self.decodeMergedThreads(raw)
+        mergedThreads = decoded.threads
+        pendingMergedThreadsRaw = decoded.rawFallback
+    }
+
+    /// Background half of the deferred decode: parse off the
+    /// main actor at utility priority, publish on the main
+    /// actor only if the same payload is still deferred (a
+    /// gated synchronous decode or an explicit candidate in
+    /// the meantime wins and this result is dropped).
+    private func scheduleDeferredMergedThreadsDecode() {
+        guard let raw = deferredMergedThreadsRaw else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            let decoded = Self.decodeMergedThreads(raw)
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.deferredMergedThreadsRaw == raw
+                else { return }
+                self.deferredMergedThreadsRaw = nil
+                self.mergedThreads = decoded.threads
+                self.pendingMergedThreadsRaw = decoded.rawFallback
+            }
+        }
+    }
 
     private func readState(from url: URL) throws -> LoadedState {
-        if let size = fileSize(at: url), size > Self.maxAccountsFileSize {
+        if let size = fileSize(at: url), size > AccountLimits.maxAccountsFileSize {
             throw CocoaError(.fileReadCorruptFile)
         }
         let data = try Data(contentsOf: url)
-        guard data.count <= Self.maxAccountsFileSize,
+        guard data.count <= AccountLimits.maxAccountsFileSize,
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let listString = root["list"] as? String else {
             throw CocoaError(.fileReadCorruptFile)
@@ -593,7 +680,7 @@ final class AccountStore: ObservableObject {
                 for account in prevParsed.accounts
                 where parsed.missingAccountIDs.contains(account.id)
                     && !parsed.accounts.contains(where: { $0.id == account.id }) {
-                    guard parsed.accounts.count < Self.maxStoredAccounts else {
+                    guard parsed.accounts.count < AccountLimits.maxStoredAccounts else {
                         break
                     }
                     parsed.accounts.append(account)
@@ -660,9 +747,14 @@ final class AccountStore: ObservableObject {
         let decodedGroups = Self.decodeWorkGroups(
             root["workGroups"] as? String
         )
-        let decodedThreads = Self.decodeMergedThreads(
-            root["mergedThreads"] as? String
-        )
+        // mergedThreads (up to 1000 records / 8MB) is NOT
+        // decoded on the cold-start path: nothing on the first
+        // frame reads it. The raw payload rides along as both
+        // the deferred-decode input and the raw fallback, so
+        // any commit before the decode lands re-emits it
+        // verbatim instead of overwriting it with the empty
+        // in-memory list (the existing raw-fallback gate).
+        let rawThreads = root["mergedThreads"] as? String
         return LoadedState(
             accounts: loadedAccounts,
             selectedAccountID: selected,
@@ -682,9 +774,10 @@ final class AccountStore: ObservableObject {
             hasUnrecoverableMissing: hasUnrecoverableMissing,
             recoveredMissingAccounts: recoveredMissingAccounts,
             workGroups: decodedGroups.groups,
-            mergedThreads: decodedThreads.threads,
+            mergedThreads: [],
             workGroupsRawFallback: decodedGroups.rawFallback,
-            mergedThreadsRawFallback: decodedThreads.rawFallback,
+            mergedThreadsRawFallback: rawThreads,
+            deferredMergedThreadsRaw: rawThreads,
             taskBoardEnabled: root["taskBoardEnabled"] as? Bool ?? false,
             liquidGlassEnabled: root["liquidGlassEnabled"] as? Bool ?? true
         )
@@ -720,7 +813,7 @@ final class AccountStore: ObservableObject {
         // launch. Truncation is an incomplete load, exactly like
         // a skipped entry: flag it so the user is told and the
         // complete backups stay frozen, not rotated away.
-        if rawArray.count > Self.maxStoredAccounts {
+        if rawArray.count > AccountLimits.maxStoredAccounts {
             parsed.skippedEntries = true
         }
         for (index, entry) in rawArray.enumerated() {
@@ -730,7 +823,7 @@ final class AccountStore: ObservableObject {
             // Accounts are only constructed within the cap;
             // entries past it are still accounted for by ID so
             // they can be merged back if room frees up.
-            if index < Self.maxStoredAccounts,
+            if index < AccountLimits.maxStoredAccounts,
                let object,
                let id = entryID,
                adoptedRawByID[id] == nil,
@@ -811,7 +904,7 @@ final class AccountStore: ObservableObject {
     /// re-emit it verbatim instead of overwriting stored data
     /// with the partial decode; an explicit groups/threads
     /// candidate clears the raw fallback.
-    private static func decodeWorkGroups(
+    private nonisolated static func decodeWorkGroups(
         _ raw: String?
     ) -> (groups: [WorkGroup], rawFallback: String?) {
         guard let raw else { return ([], nil) }
@@ -822,17 +915,36 @@ final class AccountStore: ObservableObject {
               ) as? [Any] else {
             return ([], raw)
         }
+        // Fast path: decode the whole array in one pass. The
+        // per-entry re-serialize + fresh JSONDecoder per group
+        // was pure overhead on the common (undamaged) payload.
+        // Only within the cap, so a hostile oversized array
+        // still pays only for the first 100 entries; any
+        // whole-array failure falls back to the tolerant
+        // per-entry decode below, preserving skip semantics.
+        let wholeDecoded: [WorkGroup]? = array.count <= 100
+            ? try? JSONDecoder().decode([WorkGroup].self, from: data)
+            : nil
         var groups: [WorkGroup] = []
         var seenIDs = Set<UUID>()
         var skipped = array.count > 100
-        for entry in array.prefix(100) {
-            guard let entryData = try? JSONSerialization.data(
-                      withJSONObject: entry
-                  ),
-                  var group = try? JSONDecoder().decode(
-                      WorkGroup.self, from: entryData
-                  ),
-                  seenIDs.insert(group.id).inserted else {
+        let fallbackDecoder = JSONDecoder()
+        for (index, entry) in array.prefix(100).enumerated() {
+            var group: WorkGroup
+            if let wholeDecoded {
+                group = wholeDecoded[index]
+            } else if let entryData = try? JSONSerialization.data(
+                          withJSONObject: entry
+                      ),
+                      let decoded = try? fallbackDecoder.decode(
+                          WorkGroup.self, from: entryData
+                      ) {
+                group = decoded
+            } else {
+                skipped = true
+                continue
+            }
+            guard seenIDs.insert(group.id).inserted else {
                 skipped = true
                 continue
             }
@@ -849,7 +961,7 @@ final class AccountStore: ObservableObject {
         return (groups, skipped ? raw : nil)
     }
 
-    private static func decodeMergedThreads(
+    private nonisolated static func decodeMergedThreads(
         _ raw: String?
     ) -> (threads: [MergedThreadRecord], rawFallback: String?) {
         guard let raw else { return ([], nil) }
@@ -862,17 +974,35 @@ final class AccountStore: ObservableObject {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+        // Whole-array fast path, same contract as
+        // decodeWorkGroups: within-cap undamaged payloads
+        // decode in one pass; anything else falls back to
+        // tolerant per-entry decoding.
+        let wholeDecoded: [MergedThreadRecord]? =
+            array.count <= 1000
+            ? try? decoder.decode(
+                  [MergedThreadRecord].self, from: data
+              )
+            : nil
         var threads: [MergedThreadRecord] = []
         var seenIDs = Set<String>()
         var skipped = array.count > 1000
-        for entry in array.prefix(1000) {
-            guard let entryData = try? JSONSerialization.data(
-                      withJSONObject: entry
-                  ),
-                  var record = try? decoder.decode(
-                      MergedThreadRecord.self, from: entryData
-                  ),
-                  seenIDs.insert(record.id).inserted else {
+        for (index, entry) in array.prefix(1000).enumerated() {
+            var record: MergedThreadRecord
+            if let wholeDecoded {
+                record = wholeDecoded[index]
+            } else if let entryData = try? JSONSerialization.data(
+                          withJSONObject: entry
+                      ),
+                      let decoded = try? decoder.decode(
+                          MergedThreadRecord.self, from: entryData
+                      ) {
+                record = decoded
+            } else {
+                skipped = true
+                continue
+            }
+            guard seenIDs.insert(record.id).inserted else {
                 skipped = true
                 continue
             }
@@ -909,8 +1039,8 @@ final class AccountStore: ObservableObject {
         }
         var result: [LegacyAccount] = []
         var seenIDs = Set<UUID>()
-        var complete = array.count <= Self.maxStoredAccounts
-        for entry in array.prefix(Self.maxStoredAccounts) {
+        var complete = array.count <= AccountLimits.maxStoredAccounts
+        for entry in array.prefix(AccountLimits.maxStoredAccounts) {
             guard let entryData = try? JSONSerialization.data(
                       withJSONObject: entry
                   ),
@@ -1199,7 +1329,7 @@ final class AccountStore: ObservableObject {
             input, listPrev: listPrev
         )
         if let current = serialized,
-           current.data.count > Self.maxAccountsFileSize {
+           current.data.count > AccountLimits.maxAccountsFileSize {
             droppedListCorrupt = true
             serialized = Self.serializeState(
                 input, listPrev: listPrev,
@@ -1207,7 +1337,7 @@ final class AccountStore: ObservableObject {
             )
         }
         if let current = serialized,
-           current.data.count > Self.maxAccountsFileSize {
+           current.data.count > AccountLimits.maxAccountsFileSize {
             droppedListPrev = true
             serialized = Self.serializeState(
                 input, listPrev: listPrev,
@@ -1216,7 +1346,7 @@ final class AccountStore: ObservableObject {
             )
         }
         guard let serialized,
-              serialized.data.count <= Self.maxAccountsFileSize
+              serialized.data.count <= AccountLimits.maxAccountsFileSize
         else {
             return CommitOutcome(
                 success: false, serializedData: nil,
@@ -1318,7 +1448,7 @@ final class AccountStore: ObservableObject {
 
     private func flushAutoCommit() {
         guard loadFailure == nil,
-              accounts.count <= Self.maxStoredAccounts else {
+              accounts.count <= AccountLimits.maxStoredAccounts else {
             return
         }
         let frozen = backupRotationFrozen
@@ -1493,7 +1623,7 @@ final class AccountStore: ObservableObject {
         }
         // Strict write validation. The count cap mirrors the load cap:
         // writing more would silently truncate on the next launch.
-        guard candidateAccounts.count <= Self.maxStoredAccounts else {
+        guard candidateAccounts.count <= AccountLimits.maxStoredAccounts else {
             saveError = accountLimitMessage()
             return false
         }
@@ -1569,6 +1699,7 @@ final class AccountStore: ObservableObject {
         }
         if candidateThreads != nil {
             pendingMergedThreadsRaw = nil
+            deferredMergedThreadsRaw = nil
         }
         // Publish only real changes: a settings-only persist used
         // to fire objectWillChange half a dozen times with equal
@@ -1629,22 +1760,26 @@ final class AccountStore: ObservableObject {
     private var coldSnapshotWorkItem: DispatchWorkItem?
 
     /// B1: persist the account-list snapshot for cold start /
-    /// App Intents. Never synchronous in commit: encoding +
-    /// atomic write happen off the main actor after a 500ms
-    /// quiet window, and bursts (multi-delete, thread scans,
-    /// settings) collapse into one write of the latest state.
+    /// App Intents. Never synchronous in commit: snapshot
+    /// construction, encoding and the atomic write all happen
+    /// off the main actor after a 500ms quiet window, and
+    /// bursts (multi-delete, thread scans, settings) collapse
+    /// into one write of the latest state. Only the account
+    /// array (a COW reference) and the selected id are
+    /// captured on the main actor.
     func scheduleColdStartSnapshot(
         accounts snapshotAccounts: [Account]? = nil,
         selectedID: UUID?? = nil
     ) {
-        let snapshot = AccountListSnapshot(
-            accounts: snapshotAccounts ?? accounts,
-            selectedAccountID: selectedID ?? selectedAccountID
-        )
+        let capturedAccounts = snapshotAccounts ?? accounts
+        let capturedSelectedID = selectedID ?? selectedAccountID
         coldSnapshotWorkItem?.cancel()
         let work = DispatchWorkItem {
             Task.detached(priority: .utility) {
-                ColdStartCache.save(snapshot: snapshot)
+                ColdStartCache.save(snapshot: AccountListSnapshot(
+                    accounts: capturedAccounts,
+                    selectedAccountID: capturedSelectedID
+                ))
             }
         }
         coldSnapshotWorkItem = work
@@ -1691,7 +1826,7 @@ final class AccountStore: ObservableObject {
         cache: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
     ) {
         let stat = diskMainStat(mainFileURL: mainFileURL)
-        if let stat, stat.size > maxAccountsFileSize {
+        if let stat, stat.size > AccountLimits.maxAccountsFileSize {
             return (nil, cached)
         }
         if let stat, let cached,
@@ -1699,7 +1834,7 @@ final class AccountStore: ObservableObject {
             return (cached.snapshot, cached)
         }
         guard let data = try? Data(contentsOf: mainFileURL),
-              data.count <= maxAccountsFileSize,
+              data.count <= AccountLimits.maxAccountsFileSize,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = root["list"] as? String else {
             return (nil, nil)
@@ -1723,7 +1858,7 @@ final class AccountStore: ObservableObject {
     private nonisolated static func accountListIsComplete(_ listString: String) -> Bool {
         guard let data = listString.data(using: .utf8),
               let rawArray = try? JSONSerialization.jsonObject(with: data) as? [Any],
-              rawArray.count <= maxStoredAccounts else {
+              rawArray.count <= AccountLimits.maxStoredAccounts else {
             return false
         }
         var seenIDs = Set<UUID>()
@@ -1948,6 +2083,7 @@ final class AccountStore: ObservableObject {
     /// bookmarks/quota would already be gone.
     @discardableResult
     func deleteAccount(id: UUID) -> Bool {
+        ensureMergedThreadsDecoded()
         guard let index = accounts.firstIndex(where: { $0.id == id }) else {
             return false
         }
@@ -2001,7 +2137,7 @@ final class AccountStore: ObservableObject {
         }
         let legacyCleared = KeychainHelper.delete(
             account: id.uuidString,
-            service: "com.misskey24.muselauncher.proxy-passwords"
+            service: KeychainHelper.legacyProxyPasswordService
         )
         if !legacyCleared {
             saveError = t("save_failed")
@@ -2097,7 +2233,7 @@ final class AccountStore: ObservableObject {
         // the 500-account limit. All-or-nothing, as before.
         let effectiveImportCount = min(imported.count, 200)
         guard accounts.count + effectiveImportCount
-                <= Self.maxStoredAccounts else {
+                <= AccountLimits.maxStoredAccounts else {
             saveError = accountLimitMessage(importing: effectiveImportCount)
             return []
         }
@@ -2211,6 +2347,7 @@ final class AccountStore: ObservableObject {
 
     @discardableResult
     func updateGroup(draft: WorkGroupDraft) -> Bool {
+        ensureMergedThreadsDecoded()
         guard let groupID = draft.id,
               let index = workGroups.firstIndex(where: { $0.id == groupID }),
               draft.isValid(isNew: false) else {
@@ -2256,6 +2393,7 @@ final class AccountStore: ObservableObject {
     }
 
     func deleteGroup(id: UUID) {
+        ensureMergedThreadsDecoded()
         commit(
             accounts: accounts,
             selectedID: selectedAccountID,
@@ -2281,7 +2419,8 @@ final class AccountStore: ObservableObject {
     // MARK: - Merged thread registry
 
     func threads(for groupID: UUID) -> [MergedThreadRecord] {
-        mergedThreads
+        ensureMergedThreadsDecoded()
+        return mergedThreads
             .filter { $0.groupID == groupID }
             .sorted { $0.lastSeenAt > $1.lastSeenAt }
     }
@@ -2341,6 +2480,7 @@ final class AccountStore: ObservableObject {
         currentURLString: String?
     ) {
         guard workGroups.contains(where: { $0.id == groupID }) else { return }
+        ensureMergedThreadsDecoded()
         var candidate = mergedThreads
         let now = Date()
         for item in scanned.prefix(25) {
@@ -2433,6 +2573,7 @@ final class AccountStore: ObservableObject {
     }
 
     func removeThread(id: String) {
+        ensureMergedThreadsDecoded()
         commit(
             accounts: accounts,
             selectedID: selectedAccountID,
@@ -2442,6 +2583,7 @@ final class AccountStore: ObservableObject {
     }
 
     func clearThreadInvalid(id: String) {
+        ensureMergedThreadsDecoded()
         let candidate = mergedThreads.map { record -> MergedThreadRecord in
             guard record.id == id else { return record }
             var updated = record
