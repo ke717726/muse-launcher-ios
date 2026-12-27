@@ -109,7 +109,7 @@ workflows:
           # Pinned Xcode 26.4 (environment.xcode above), verified: fail
           # explicitly rather than building with whatever the image
           # default moved to.
-          XCODE_VERSION=$(xcodebuild -version | head -1)
+          XCODE_VERSION=$(xcodebuild -version | sed -n '1p')
           echo "$XCODE_VERSION"
           case "$XCODE_VERSION" in
             "Xcode 26.4"|"Xcode 26.4.1") ;;
