@@ -387,20 +387,20 @@ final class WebViewStore: ObservableObject {
         return makeWebView(for: account, initialURL: resumeURL ?? Self.homeURL)
     }
 
-    /// Per-process salt for rotated data-store identifiers:
-    /// a proxied account gets a virgin store every launch
-    /// (cookies migrated in makeWebView's initial-load
-    /// task), so proxyConfigurations is always set before
-    /// the store is first used in this process, on a fresh
-    /// connection pool.
-    private static let dataStoreLaunchSalt = UUID().uuidString
-
+    /// Stable data-store identifier for a proxied account:
+    /// derived only from account + proxy fingerprint, with no
+    /// per-launch salt. The forwarder's loopback port is
+    /// likewise fingerprint-stable, so the ProxyConfiguration
+    /// is identical across launches and the same persistent
+    /// store (cookies, localStorage, IndexedDB) is reused --
+    /// no re-login per launch. Only a fingerprint change
+    /// yields a new identifier, and makeWebView's initial-load
+    /// task migrates cookies from the previous store then.
     private func dataStoreIdentifier(
         for account: Account, fingerprint: String
     ) -> UUID {
         guard account.proxySettings != nil else { return account.id }
         let material = account.id.uuidString + "|" + fingerprint
-            + "|" + Self.dataStoreLaunchSalt
         var bytes = Array(SHA256.hash(data: Data(material.utf8)).prefix(16))
         bytes[6] = (bytes[6] & 0x0F) | 0x40
         bytes[8] = (bytes[8] & 0x3F) | 0x80

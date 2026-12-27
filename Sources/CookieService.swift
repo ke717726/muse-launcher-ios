@@ -13,15 +13,14 @@ enum CookieService {
     static let sessionCookieName = "hatch_sess"
 
     /// Persisted data-store identifier per account. Accounts
-    /// with a proxy run on a rotated identifier (see
-    /// WebViewStore.makeWebView): a persistent store that was
-    /// already instantiated in this process (e.g. by the
-    /// launch-time login-state check) keeps its old network
-    /// configuration, so the page never picks up the new
-    /// proxy. A virgin identifier per launch guarantees
-    /// proxyConfigurations is set before first use. Every
-    /// cookie reader/writer must resolve through this mapping
-    /// or it would talk to the wrong store.
+    /// with a proxy run on a fingerprint-derived identifier
+    /// (see WebViewStore.makeWebView): stable across launches
+    /// while the proxy configuration is unchanged -- the
+    /// forwarder port is fingerprint-stable too -- and rotated
+    /// only when the proxy fingerprint changes, with cookies
+    /// migrated from the previous store. Every cookie
+    /// reader/writer must resolve through this mapping or it
+    /// would talk to the wrong store.
     private static func identifierKey(for accountID: UUID) -> String {
         "ml.dataStoreID.\(accountID.uuidString)"
     }
