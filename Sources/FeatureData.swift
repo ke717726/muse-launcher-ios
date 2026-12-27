@@ -967,7 +967,7 @@ enum CookieJSONBackup {
                 expires = number
             } else if let text = try? container.decodeIfPresent(
                 String.self, forKey: .expires
-            ), let text {
+            ) {
                 expires = CookieImportParser.parseExpiry(text)?
                     .timeIntervalSince1970
             } else {
