@@ -1,4 +1,4 @@
-// FeatureData.swift — MuseLauncher 1.5.7 (47) feature pack, data layer.
+// FeatureData.swift — MuseLauncher 1.5.7 (49) feature pack, data layer.
 // Self-contained: no existing file is modified. iOS 17.0+ (device 17.1.2),
 // Swift 5.0, ObservableObject (no @Observable).
 //
@@ -32,9 +32,7 @@
 //   * On account deletion call DraftBoxStore.clear(accountID:) and
 //     BookmarkStore.removeAll(accountID:) to drop that account's data.
 //
-// New L10n keys (add to Localization.swift table; until then fdText()
-// below falls back to the identical in-file table, so the UI is never
-// showing raw keys):
+// L10n keys (all in Localization.swift's central table):
 //   "fd_cookie_import_title": zh "Cookie 导入" / en "Cookie Import"
 //   "fd_cookie_import_note": zh "粘贴或选择文件，自动识别 JSON 数组、Netscape cookies.txt、原始 Cookie 头。导入到当前账号，覆盖同名 Cookie。" / en "Paste or pick a file; JSON array, Netscape cookies.txt and raw Cookie header are auto-detected. Imports into the current account, replacing same-name cookies."
 //   "fd_cookie_paste_placeholder": zh "在此粘贴 Cookie 文本…" / en "Paste cookie text here…"
@@ -90,118 +88,13 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// MARK: - Localized text (central table first, in-file fallback)
+// MARK: - Localized text
 
-private struct FDEntry {
-    let zh: String
-    let en: String
-}
-
-private let fdTable: [String: FDEntry] = [
-    "fd_cookie_import_title": FDEntry(zh: "Cookie 导入", en: "Cookie Import"),
-    "fd_cookie_import_note": FDEntry(
-        zh: "粘贴或选择文件，自动识别 JSON 数组、Netscape cookies.txt、原始 Cookie 头。导入到当前账号，覆盖同名 Cookie。",
-        en: "Paste or pick a file; JSON array, Netscape cookies.txt and raw Cookie header are auto-detected. Imports into the current account, replacing same-name cookies."
-    ),
-    "fd_cookie_paste_placeholder": FDEntry(zh: "在此粘贴 Cookie 文本…", en: "Paste cookie text here…"),
-    "fd_cookie_pick_file": FDEntry(zh: "从文件导入", en: "Import from File"),
-    "fd_cookie_paste_clipboard": FDEntry(zh: "粘贴剪贴板", en: "Paste from Clipboard"),
-    "fd_cookie_only_muse": FDEntry(zh: "仅导入 muse.ai 域名", en: "Only import muse.ai domains"),
-    "fd_cookie_preview_format": FDEntry(zh: "识别格式：%@", en: "Detected format: %@"),
-    "fd_cookie_format_json": FDEntry(zh: "JSON 数组", en: "JSON array"),
-    "fd_cookie_format_netscape": FDEntry(zh: "Netscape cookies.txt 格式", en: "Netscape cookies.txt"),
-    "fd_cookie_format_header": FDEntry(zh: "原始 Cookie 头", en: "Raw Cookie header"),
-    "fd_cookie_preview_count": FDEntry(
-        zh: "可导入 %d 个，已跳过 %d 个（过期/无效/域名不符）",
-        en: "%d ready to import, %d skipped (expired/invalid/domain)"
-    ),
-    "fd_cookie_has_session": FDEntry(
-        zh: "含登录会话 Cookie（hatch_sess）",
-        en: "Includes the sign-in session cookie (hatch_sess)"
-    ),
-    "fd_cookie_no_session": FDEntry(
-        zh: "未发现登录会话 Cookie，导入后可能仍需登录",
-        en: "No sign-in session cookie found; you may still need to sign in after import"
-    ),
-    "fd_cookie_import_button": FDEntry(zh: "导入到当前账号", en: "Import into Current Account"),
-    "fd_cookie_import_done": FDEntry(zh: "已导入 %d 个 Cookie", en: "Imported %d cookies"),
-    "fd_cookie_import_failed": FDEntry(
-        zh: "导入失败：没有可导入的 Cookie，或写入未通过校验",
-        en: "Import failed: nothing importable, or the write did not verify"
-    ),
-    "fd_cookie_parse_failed": FDEntry(
-        zh: "无法识别这段文本，请确认是 JSON 数组、cookies.txt 或 Cookie 头",
-        en: "Could not recognize this text; make sure it is a JSON array, cookies.txt, or a Cookie header"
-    ),
-    "fd_cookie_tutorial": FDEntry(zh: "导入教程", en: "Import Guide"),
-    "fd_cookie_tutorial_title": FDEntry(zh: "如何从电脑导出 Cookie", en: "How to Export Cookies from a Computer"),
-    "fd_cookie_tutorial_body": FDEntry(
-        zh: """
-        1. 在电脑浏览器登录 muse.ai，确认已进入对话页。
-        2. 用浏览器扩展导出该站 Cookie（如 Cookie-Editor / EditThisCookie 的 Export），选 JSON 格式；或导出 Netscape cookies.txt。也可以在开发者工具的网络请求里复制 Cookie 请求头。
-        3. 把导出的文件传到手机（隔空投送、文件 App、微信文件等），或把文本复制过来。
-        4. 回到本页：点「从文件导入」选文件，或粘贴文本。先看预览：格式识别正确、可导入数量合理，并提示「含登录会话 Cookie」。
-        5. 点「导入到当前账号」，然后打开该账号页面确认已登录。
-
-        注意：Cookie 等同登录凭证，不要发给他人；导出后请删除电脑和聊天记录里的副本。原始 Cookie 头没有域名信息，会按 muse.ai 导入。
-        """,
-        en: """
-        1. Sign in to muse.ai in a desktop browser and open a conversation.
-        2. Export the site's cookies with a browser extension (e.g. Cookie-Editor / EditThisCookie Export) as JSON, or as a Netscape cookies.txt. Copying the Cookie request header from DevTools also works.
-        3. Transfer the file to this phone (AirDrop, Files, etc.) or copy the text over.
-        4. Back here, tap Import from File or paste the text. Check the preview first: format detected, a sensible count, and "includes the sign-in session cookie".
-        5. Tap Import into Current Account, then open the account page to confirm you are signed in.
-
-        Note: cookies are sign-in credentials — never share them, and delete the copies on your computer and in chats afterwards. A raw Cookie header carries no domain, so it is imported as muse.ai.
-        """
-    ),
-    "fd_cookie_backup_title": FDEntry(zh: "Cookie JSON 备份", en: "Cookie JSON Backup"),
-    "fd_cookie_backup_note": FDEntry(
-        zh: "纯 Cookie JSON（未加密，含登录凭证，与桌面端同格式）。请像密码一样保管，不要发给他人。",
-        en: "Plain cookie JSON (unencrypted, contains sign-in credentials, same format as desktop). Guard it like a password; do not share it."
-    ),
-    "fd_cookie_export": FDEntry(zh: "导出当前账号 Cookie", en: "Export Current Account Cookies"),
-    "fd_cookie_export_copy": FDEntry(zh: "复制 JSON", en: "Copy JSON"),
-    "fd_cookie_export_share": FDEntry(zh: "分享 JSON 文件", en: "Share JSON File"),
-    "fd_cookie_export_done": FDEntry(zh: "已生成 %d 个 Cookie 的备份", en: "Backup ready with %d cookies"),
-    "fd_cookie_export_empty": FDEntry(zh: "当前账号没有可导出的 Cookie", en: "No cookies to export for this account"),
-    "fd_cookie_import_backup": FDEntry(zh: "导入 JSON 备份", en: "Import JSON Backup"),
-    "fd_drafts_title": FDEntry(zh: "本地草稿箱", en: "Local Drafts"),
-    "fd_draft_new": FDEntry(zh: "新建草稿", en: "New Draft"),
-    "fd_draft_empty": FDEntry(
-        zh: "还没有草稿，点右上角新建。草稿只存在本机，按账号隔离。",
-        en: "No drafts yet; tap + to create one. Drafts stay on this device, isolated per account."
-    ),
-    "fd_draft_title_placeholder": FDEntry(zh: "标题（可选，留空取首行）", en: "Title (optional; blank uses the first line)"),
-    "fd_draft_body_placeholder": FDEntry(zh: "在此写草稿…", en: "Write your draft…"),
-    "fd_draft_use": FDEntry(zh: "填入输入框", en: "Fill into Composer"),
-    "fd_draft_copy": FDEntry(zh: "复制草稿", en: "Copy Draft"),
-    "fd_draft_copied": FDEntry(zh: "已复制", en: "Copied"),
-    "fd_draft_saved": FDEntry(zh: "已保存", en: "Saved"),
-    "fd_draft_delete_title": FDEntry(zh: "删除这条草稿？", en: "Delete this draft?"),
-    "fd_draft_untitled": FDEntry(zh: "无标题草稿", en: "Untitled draft"),
-    "fd_draft_chars": FDEntry(zh: "%d 字", en: "%d characters"),
-    "fd_bookmarks_title": FDEntry(zh: "书签", en: "Bookmarks"),
-    "fd_bookmark_add_current": FDEntry(zh: "收藏当前页", en: "Bookmark Current Page"),
-    "fd_bookmark_added": FDEntry(zh: "已收藏", en: "Bookmarked"),
-    "fd_bookmark_empty": FDEntry(
-        zh: "还没有书签。打开对话页后点「收藏当前页」即可保存，之后一键跳回。",
-        en: "No bookmarks yet. Open a conversation and tap Bookmark Current Page to save it for one-tap return."
-    ),
-    "fd_bookmark_search": FDEntry(zh: "搜索书签", en: "Search bookmarks"),
-    "fd_bookmark_title_placeholder": FDEntry(zh: "书签标题", en: "Bookmark title"),
-    "fd_bookmark_no_current": FDEntry(zh: "当前没有可收藏的页面", en: "No page to bookmark right now"),
-    "fd_bookmark_remove": FDEntry(zh: "取消收藏", en: "Remove Bookmark"),
-    "fd_common_copy": FDEntry(zh: "复制", en: "Copy"),
-]
-
-/// Central L10n wins once the keys above are added there (L10n.text
-/// returns the key itself when missing); otherwise the in-file table.
+/// All fd_* keys live in the central L10n table
+/// (Localization.swift); the former in-file duplicate table
+/// was removed in 1.5.7 (50) -- it could only drift.
 func fdText(_ key: String, _ language: LanguageMode) -> String {
-    let central = L10n.text(key, language: language)
-    if central != key { return central }
-    guard let entry = fdTable[key] else { return key }
-    return L10n.resolvedLanguage(language) == .zh ? entry.zh : entry.en
+    L10n.text(key, language: language)
 }
 
 // MARK: - A4: Cookie multi-format import parser
@@ -244,6 +137,12 @@ enum CookieImportParser {
         var dropExpired: Bool = true
         /// Matches the credential importer's per-account cap.
         var maxCookies: Int = 1000
+        /// Raw-record cap applied DURING record extraction, not
+        /// after: a 4MB input can encode ~100k tiny records,
+        /// and materializing/validating all of them to keep
+        /// 1000 was the parse-time hang. Excess counts as
+        /// skipped.
+        var maxRawRecords: Int = 5000
         /// Input size cap; a cookie export is never legitimately bigger.
         var maxInputBytes: Int = 4 * 1024 * 1024
     }
@@ -282,20 +181,29 @@ enum CookieImportParser {
         guard !trimmed.isEmpty else { throw ParseError.empty }
 
         let format: Format
-        let records: [RawRecord]
+        let extracted: (records: [RawRecord], overflow: Int)
         if trimmed.hasPrefix("[") || trimmed.hasPrefix("{") {
             format = .jsonArray
-            records = try parseJSONRecords(trimmed)
+            extracted = try parseJSONRecords(
+                trimmed, maxRecords: options.maxRawRecords
+            )
         } else if looksLikeNetscape(trimmed) {
             format = .netscape
-            records = parseNetscapeRecords(trimmed)
+            extracted = parseNetscapeRecords(
+                trimmed, maxRecords: options.maxRawRecords
+            )
         } else {
             format = .cookieHeader
-            records = parseHeaderRecords(trimmed)
+            extracted = parseHeaderRecords(
+                trimmed, maxRecords: options.maxRawRecords
+            )
         }
-        guard !records.isEmpty else { throw ParseError.unrecognized }
+        guard !extracted.records.isEmpty else {
+            throw ParseError.unrecognized
+        }
         let result = build(
-            records: records, format: format, options: options
+            records: extracted.records, overflow: extracted.overflow,
+            format: format, options: options
         )
         guard !result.cookies.isEmpty else {
             throw ParseError.noValidCookies(skipped: result.skipped)
@@ -330,10 +238,11 @@ enum CookieImportParser {
     }
 
     private static func build(
-        records: [RawRecord], format: Format, options: Options
+        records: [RawRecord], overflow: Int = 0,
+        format: Format, options: Options
     ) -> Result {
         let now = Date()
-        var skipped = 0
+        var skipped = overflow
         var order: [String] = []
         var byIdentity: [String: HTTPCookie] = [:]
         for record in records {
@@ -525,8 +434,8 @@ enum CookieImportParser {
     // MARK: JSON array
 
     private static func parseJSONRecords(
-        _ text: String
-    ) throws -> [RawRecord] {
+        _ text: String, maxRecords: Int
+    ) throws -> (records: [RawRecord], overflow: Int) {
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data)
         else { throw ParseError.unrecognized }
@@ -542,7 +451,8 @@ enum CookieImportParser {
         } else {
             throw ParseError.unrecognized
         }
-        return entries.compactMap { entry in
+        let overflow = max(0, entries.count - maxRecords)
+        let records = entries.prefix(maxRecords).compactMap { entry in
             guard let dict = entry as? [String: Any],
                   let name = stringValue(dict["name"]) else { return nil }
             // Value may legitimately be empty or numeric in exports.
@@ -571,6 +481,7 @@ enum CookieImportParser {
                     ?? stringValue(dict["same_site"])
             )
         }
+        return (records, overflow)
     }
 
     private static func stringValue(_ raw: Any?) -> String? {
@@ -615,11 +526,16 @@ enum CookieImportParser {
     }
 
     private static func parseNetscapeRecords(
-        _ text: String
-    ) -> [RawRecord] {
+        _ text: String, maxRecords: Int
+    ) -> (records: [RawRecord], overflow: Int) {
         var records: [RawRecord] = []
+        var overflow = 0
         for rawLine in text.split(separator: "\n",
                                   omittingEmptySubsequences: false) {
+            if records.count >= maxRecords {
+                overflow += 1
+                continue
+            }
             var line = String(rawLine)
             if line.hasSuffix("\r") { line.removeLast() }
             var httpOnly = false
@@ -662,17 +578,22 @@ enum CookieImportParser {
                 sameSite: nil
             ))
         }
-        return records
+        return (records, overflow)
     }
 
     // MARK: Raw Cookie / Set-Cookie header
 
     private static func parseHeaderRecords(
-        _ text: String
-    ) -> [RawRecord] {
+        _ text: String, maxRecords: Int
+    ) -> (records: [RawRecord], overflow: Int) {
         var records: [RawRecord] = []
+        var overflow = 0
         for rawLine in text.split(separator: "\n",
                                   omittingEmptySubsequences: false) {
+            if records.count >= maxRecords {
+                overflow += 1
+                continue
+            }
             var line = String(rawLine)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
@@ -686,8 +607,14 @@ enum CookieImportParser {
                 line = String(line.dropFirst("cookie:".count))
                     .trimmingCharacters(in: .whitespaces)
             }
-            let parts = line.split(separator: ";",
-                                   omittingEmptySubsequences: false)
+            // maxSplits bounds materialization of a single
+            // giant header line; anything past the cap is
+            // overflow, not records.
+            let parts = line.split(
+                separator: ";",
+                maxSplits: maxRecords + 64,
+                omittingEmptySubsequences: false
+            )
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
             guard !parts.isEmpty else { continue }
@@ -709,6 +636,10 @@ enum CookieImportParser {
                 }
             } else {
                 for part in parts {
+                    if records.count >= maxRecords {
+                        overflow += 1
+                        continue
+                    }
                     guard let pair = splitPair(part) else { continue }
                     records.append(RawRecord(
                         name: pair.name, value: pair.value,
@@ -723,7 +654,7 @@ enum CookieImportParser {
                 }
             }
         }
-        return records
+        return (records, overflow)
     }
 
     private static func splitPair(
@@ -800,14 +731,15 @@ enum CookieImportService {
     /// account serialize instead of interleaving setCookie /
     /// pending writes.
     @MainActor
-    private static var chains: [UUID: Task<ApplyResult, Never>] = [:]
+    private static var chains: [UUID: (token: UUID, task: Task<ApplyResult, Never>)] = [:]
 
     @MainActor
     static func apply(
         _ cookies: [HTTPCookie], to accountID: UUID,
-        accountExists: @escaping @MainActor () -> Bool = { true }
+        accountExists: @MainActor () -> Bool = { true }
     ) async -> ApplyResult {
-        let previous = chains[accountID]
+        let previous = chains[accountID]?.task
+        let token = UUID()
         let task = Task { @MainActor in
             _ = await previous?.value
             return await applySerialized(
@@ -815,9 +747,12 @@ enum CookieImportService {
                 accountExists: accountExists
             )
         }
-        chains[accountID] = task
+        chains[accountID] = (token: token, task: task)
         let result = await task.value
-        if chains[accountID] == task {
+        // Task is not Equatable; the UUID token identifies our
+        // registration so a superseded chain link finishing late
+        // cannot unregister the newer one.
+        if chains[accountID]?.token == token {
             chains.removeValue(forKey: accountID)
         }
         return result
@@ -826,7 +761,7 @@ enum CookieImportService {
     @MainActor
     private static func applySerialized(
         _ cookies: [HTTPCookie], to accountID: UUID,
-        accountExists: @escaping @MainActor () -> Bool
+        accountExists: @MainActor () -> Bool
     ) async -> ApplyResult {
         // Account deleted while queued: never write cookies or
         // pending for a ghost account.
@@ -868,20 +803,15 @@ enum CookieImportService {
             let sessionArchive = cookies
                 .filter { $0.expiresDate == nil }
                 .compactMap(CredentialService.archiveCookie(from:))
-            pendingSaved = await Task.detached(
-                priority: .userInitiated
-            ) { () -> Bool in
-                if sessionArchive.isEmpty {
-                    return KeychainHelper.delete(
-                        account: accountID.uuidString
-                    )
-                }
-                guard let data = try? JSONEncoder()
-                    .encode(sessionArchive) else { return false }
-                return KeychainHelper.save(
-                    data, account: accountID.uuidString
+            // Serialized with applyPending/restore on
+            // CredentialService's per-account chain: a direct
+            // Keychain write here could interleave with an
+            // in-flight apply deleting the old copy.
+            pendingSaved = await CredentialService
+                .replacePendingCookies(
+                    sessionArchive.isEmpty ? nil : sessionArchive,
+                    for: accountID
                 )
-            }.value
         }
         return ApplyResult(
             attempted: cookies.count, verified: verified,
@@ -967,7 +897,7 @@ enum CookieJSONBackup {
                 expires = number
             } else if let text = try? container.decodeIfPresent(
                 String.self, forKey: .expires
-            ) {
+            ), let text {
                 expires = CookieImportParser.parseExpiry(text)?
                     .timeIntervalSince1970
             } else {
@@ -1186,6 +1116,20 @@ struct CookieImportView: View {
     @State private var working = false
     @State private var showingFileImporter = false
     @State private var showingTutorial = false
+    /// Debounced background preview parse; generation guards
+    /// against a slow parse of old text landing after a newer
+    /// edit, and previewStale disables import while the shown
+    /// preview does not match the current text/options (the
+    /// old synchronous parse made staleness impossible, at
+    /// the cost of re-parsing up to 4MB on every keystroke).
+    @State private var previewTask: Task<Void, Never>?
+    @State private var previewGeneration = 0
+    @State private var previewStale = false
+    /// Set when the success path clears the plaintext itself:
+    /// the resulting onChange(of: text) must not run
+    /// refreshPreview(), whose status=nil wiped the
+    /// "imported N cookies" confirmation before it was seen.
+    @State private var suppressNextPreviewRefresh = false
 
     var body: some View {
         NavigationStack {
@@ -1272,7 +1216,8 @@ struct CookieImportView: View {
                         importPreview()
                     }
                     .disabled(
-                        working || (preview?.cookies.isEmpty ?? true)
+                        working || previewStale
+                            || (preview?.cookies.isEmpty ?? true)
                     )
                     Button(fdText("fd_cookie_tutorial", language)) {
                         showingTutorial = true
@@ -1291,8 +1236,24 @@ struct CookieImportView: View {
                     }
                 }
             }
-            .onChange(of: text) { _, _ in refreshPreview() }
+            .onChange(of: text) { _, _ in
+                if suppressNextPreviewRefresh {
+                    suppressNextPreviewRefresh = false
+                    return
+                }
+                refreshPreview()
+            }
             .onChange(of: onlyMuseDomain) { _, _ in refreshPreview() }
+            .onDisappear {
+                // Plaintext session cookies do not outlive the
+                // sheet in view state.
+                previewTask?.cancel()
+                previewTask = nil
+                text = ""
+                preview = nil
+                parseFailed = false
+                status = nil
+            }
             .fileImporter(
                 isPresented: $showingFileImporter,
                 allowedContentTypes: fdCookieFileTypes
@@ -1324,22 +1285,41 @@ struct CookieImportView: View {
 
     private func refreshPreview() {
         status = nil
-        let trimmed = text.trimmingCharacters(
+        previewTask?.cancel()
+        previewGeneration += 1
+        let generation = previewGeneration
+        let snapshot = text
+        let trimmed = snapshot.trimmingCharacters(
             in: .whitespacesAndNewlines
         )
         guard !trimmed.isEmpty else {
             preview = nil
             parseFailed = false
+            previewStale = false
             return
         }
+        previewStale = true
         var options = CookieImportParser.Options()
         options.restrictToMuseDomain = onlyMuseDomain
-        do {
-            preview = try CookieImportParser.parse(text, options: options)
-            parseFailed = false
-        } catch {
-            preview = nil
-            parseFailed = true
+        previewTask = Task { @MainActor in
+            // 300ms debounce, then parse detached: typing or
+            // pasting a large export no longer re-parses the
+            // whole input synchronously per keystroke.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled,
+                  generation == previewGeneration else { return }
+            let parsed = await Task.detached(
+                priority: .userInitiated
+            ) { () -> CookieImportParser.Result? in
+                try? CookieImportParser.parse(
+                    snapshot, options: options
+                )
+            }.value
+            guard !Task.isCancelled,
+                  generation == previewGeneration else { return }
+            preview = parsed
+            parseFailed = parsed == nil
+            previewStale = false
         }
     }
 
@@ -1356,6 +1336,16 @@ struct CookieImportView: View {
             )
             working = false
             if result.succeeded {
+                // Clear the plaintext immediately on success;
+                // it has done its job and must not sit in the
+                // editor (or a state snapshot) afterwards.
+                previewTask?.cancel()
+                previewTask = nil
+                suppressNextPreviewRefresh = true
+                text = ""
+                preview = nil
+                parseFailed = false
+                previewStale = false
                 status = String(
                     format: fdText("fd_cookie_import_done", language),
                     result.verified
@@ -1434,6 +1424,8 @@ struct CookieBackupView: View {
                 }
                 exportFileURL = nil
                 exportData = nil
+                pendingImport = nil
+                status = nil
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1537,12 +1529,22 @@ struct CookieBackupView: View {
                     )
                 try FileManager.default.createDirectory(
                     at: directory,
-                    withIntermediateDirectories: true
+                    withIntermediateDirectories: true,
+                    attributes: [
+                        .protectionKey:
+                            FileProtectionType.complete
+                    ]
                 )
                 let url = directory.appendingPathComponent(
                     CookieJSONBackup.fileName(accountName: name)
                 )
-                try data.write(to: url, options: .atomic)
+                // Plaintext session cookies on disk, even
+                // briefly: complete file protection, not just
+                // atomicity.
+                try data.write(
+                    to: url,
+                    options: [.atomic, .completeFileProtection]
+                )
                 exportData = data
                 exportFileURL = url
                 status = String(

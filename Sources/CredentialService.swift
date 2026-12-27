@@ -23,7 +23,7 @@ enum CredentialService {
         // Preflight against the importer's own limits (see
         // CredentialArchive.validatePayloadJSON): an export the
         // importer would reject -- too many accounts, oversized
-        // proxy/tags/cookies, plaintext over the file cap -- must
+        // tags/cookies, plaintext over the file cap -- must
         // fail here with a clear error, not produce a file that
         // only fails later on the other device.
         guard accounts.count <= 200 else {
@@ -99,23 +99,12 @@ enum CredentialService {
                 }
             }
 
-            let proxyURL = account.proxySettings?.exportURLString(
-                password: ProxyCredentialStore.password(for: account.id)
-            ) ?? ""
-            guard proxyURL.count <= 8192 else {
-                throw CredentialArchive.ArchiveError.tooLarge
-            }
             archiveAccounts.append(CredentialArchive.ArchiveAccount(
                 // Archive name cap is 16 chars: never the full
                 // email. Custom name as-is; auto accounts export
                 // the email local part / phone truncated.
                 name: account.credentialExportName,
                 avatar: String(account.avatarText.prefix(2)),
-                // Full proxy URL including credentials,
-                // recombined from the sanitized endpoint +
-                // Keychain password for export.
-                proxy: proxyURL,
-                forceProxy: account.forceProxy,
                 tags: Array(account.tags.prefix(100)).map {
                     String($0.prefix(256))
                 },
@@ -200,6 +189,98 @@ enum CredentialService {
         }.value
     }
 
+    /// Entry-point validation for archive cookies, applied
+    /// wherever they enter (restore, pending replay) rather
+    /// than trusting that every caller arrived via the
+    /// archive validator: muse domain only, RFC 6265 token
+    /// name, bounded value without separators/controls, and
+    /// a sane absolute path. A cookie failing this is never
+    /// injected into an account store.
+    static func isValidArchiveCookie(
+        _ cookie: CredentialArchive.ArchiveCookie
+    ) -> Bool {
+        guard CookieService.isMuseCookieDomain(cookie.domain),
+              !cookie.name.isEmpty, cookie.name.count <= 256,
+              cookie.name.allSatisfy({
+                  $0.isASCII && ($0.isLetter || $0.isNumber
+                      || "!#$%&'*+-.^_`|~".contains($0))
+              }),
+              cookie.value.count <= 16384,
+              !cookie.value.contains(";"),
+              !cookie.value.unicodeScalars.contains(where: {
+                  CharacterSet.controlCharacters.contains($0)
+              }),
+              cookie.path.hasPrefix("/"),
+              cookie.path.count <= 2048,
+              !cookie.path.contains(";"),
+              !cookie.path.unicodeScalars.contains(where: {
+                  CharacterSet.controlCharacters.contains($0)
+                      || $0 == " "
+              }),
+              ["Strict", "Lax", "None"].contains(cookie.sameSite)
+        else { return false }
+        return true
+    }
+
+    /// Per-account pending-cookie chain: applyPending,
+    /// restore and pending replacement for one account
+    /// serialize instead of interleaving Keychain reads/
+    /// writes with cookie-store injection (a restore saving
+    /// a fresh pending copy while an apply was deleting the
+    /// old one could lose the new login, or resurrect the
+    /// old one over it).
+    @MainActor
+    private static var pendingChains:
+        [UUID: (token: UUID, task: Task<Bool, Never>)] = [:]
+
+    @MainActor
+    private static func enqueuePending(
+        accountID: UUID,
+        _ work: @escaping @MainActor () async -> Bool
+    ) async -> Bool {
+        let previous = pendingChains[accountID]?.task
+        let token = UUID()
+        let task = Task { @MainActor in
+            _ = await previous?.value
+            return await work()
+        }
+        pendingChains[accountID] = (token: token, task: task)
+        let result = await task.value
+        if pendingChains[accountID]?.token == token {
+            pendingChains.removeValue(forKey: accountID)
+        }
+        return result
+    }
+
+    /// Replaces (or, with nil/empty, clears) the pending
+    /// session copy on the per-account chain. Used by the
+    /// plain-cookie import path so its Keychain write cannot
+    /// race an in-flight applyPending/restore.
+    @MainActor
+    static func replacePendingCookies(
+        _ sessionCookies: [CredentialArchive.ArchiveCookie]?,
+        for accountID: UUID
+    ) async -> Bool {
+        await enqueuePending(accountID: accountID) {
+            await Task.detached(priority: .userInitiated) {
+                () -> Bool in
+                guard let sessionCookies,
+                      !sessionCookies.isEmpty else {
+                    return KeychainHelper.delete(
+                        account: accountID.uuidString
+                    )
+                }
+                guard let data = try? JSONEncoder()
+                    .encode(sessionCookies) else {
+                    return false
+                }
+                return KeychainHelper.save(
+                    data, account: accountID.uuidString
+                )
+            }.value
+        }
+    }
+
     /// Injects imported cookies into the account's data store and verifies
     /// by reading back. Returns true only when an unexpired session cookie
     /// is present after injection. Session cookies are also kept in the
@@ -212,11 +293,32 @@ enum CredentialService {
         _ archiveCookies: [CredentialArchive.ArchiveCookie],
         for accountID: UUID
     ) async -> Bool {
+        await enqueuePending(accountID: accountID) {
+            await restoreCookiesSerialized(
+                archiveCookies, for: accountID
+            )
+        }
+    }
+
+    @MainActor
+    private static func restoreCookiesSerialized(
+        _ archiveCookies: [CredentialArchive.ArchiveCookie],
+        for accountID: UUID
+    ) async -> Bool {
+        guard !CookieService.isAccountDeleted(accountID) else {
+            return false
+        }
         let now = Date()
         let usable = archiveCookies.filter { cookie in
             if cookie.isSession { return true }
             guard let expires = cookie.expiresUnixSeconds else { return false }
             return Date(timeIntervalSince1970: expires) > now
+        }
+        // Entry validation: one invalid cookie fails the
+        // whole restore rather than silently importing a
+        // subset the caller believes landed complete.
+        guard usable.allSatisfy(isValidArchiveCookie) else {
+            return false
         }
         guard usable.contains(where: { $0.name == CookieService.sessionCookieName }) else {
             return false
@@ -273,6 +375,7 @@ enum CredentialService {
     }
 
     static func httpCookie(from archive: CredentialArchive.ArchiveCookie) -> HTTPCookie? {
+        guard isValidArchiveCookie(archive) else { return nil }
         // Attributes are restored as archived; only hatch_sess
         // is forced Secure+HttpOnly so a weakened archive entry
         // cannot downgrade the session cookie.
@@ -317,28 +420,51 @@ enum CredentialService {
     /// @MainActor for the same WebKit threading reason as restoreCookies.
     @MainActor
     static func applyPendingCookies(for accountID: UUID) async -> Bool {
+        await enqueuePending(accountID: accountID) {
+            await applyPendingCookiesSerialized(for: accountID)
+        }
+    }
+
+    @MainActor
+    private static func applyPendingCookiesSerialized(
+        for accountID: UUID
+    ) async -> Bool {
+        guard !CookieService.isAccountDeleted(accountID) else {
+            return false
+        }
         // Keychain read + decode off the main actor: this runs
         // on every account's first navigation, and a slow
         // Keychain used to hitch the page swap. Only the
         // cookie-store work below needs the main actor.
         enum PendingLoad {
             case absent
-            case undecodable
+            case unreadable
             case decoded([CredentialArchive.ArchiveCookie])
         }
         let load = await Task.detached(priority: .userInitiated) {
             () -> PendingLoad in
-            guard let data = KeychainHelper.load(
+            // loadDetailed, not load: a Keychain read FAILURE
+            // (locked device, transient error) is not proof
+            // no pending copy exists. The old load() collapsed
+            // both to nil, so a failed read reported "absent",
+            // navigation proceeded, and the pending login was
+            // silently never replayed.
+            switch KeychainHelper.loadDetailed(
                 account: accountID.uuidString
-            ) else {
+            ) {
+            case .notFound:
                 return .absent
+            case .failed:
+                return .unreadable
+            case .found(let data):
+                guard let decoded = try? JSONDecoder().decode(
+                    [CredentialArchive.ArchiveCookie].self,
+                    from: data
+                ) else {
+                    return .unreadable
+                }
+                return .decoded(decoded)
             }
-            guard let decoded = try? JSONDecoder().decode(
-                [CredentialArchive.ArchiveCookie].self, from: data
-            ) else {
-                return .undecodable
-            }
-            return .decoded(decoded)
         }.value
         let decoded: [CredentialArchive.ArchiveCookie]
         switch load {
@@ -346,10 +472,12 @@ enum CredentialService {
             return true
         case .decoded(let cookies):
             decoded = cookies
-        case .undecodable:
-            // Undecodable is not proof the login is gone: a
-            // future build may read what this one cannot. Keep
-            // the only copy and stay blocked rather than delete.
+        case .unreadable:
+            // Undecodable/unreadable is not proof the login is
+            // gone: a future build may read what this one
+            // cannot, and a transient Keychain failure may
+            // clear. Keep the only copy and stay blocked
+            // rather than delete or navigate past it.
             return false
         }
         // Replay only what pending storage is for: unexpired
@@ -360,7 +488,7 @@ enum CredentialService {
         let now = Date()
         let filtered = decoded.filter { cookie in
             cookie.isSession
-                && CookieService.isMuseCookieDomain(cookie.domain)
+                && isValidArchiveCookie(cookie)
                 && (cookie.expiresUnixSeconds.map {
                     Date(timeIntervalSince1970: $0) > now
                 } ?? true)
@@ -454,15 +582,40 @@ enum CredentialService {
         accountID: UUID
     ) async -> Bool {
         await Task.detached(priority: .userInitiated) {
-            KeychainHelper.delete(account: accountID.uuidString)
+            // Delete, then re-check: SecItemDelete reporting
+            // success (or not-found) is not proof the item is
+            // gone if a racing writer re-added it; only a
+            // verified notFound lets the caller proceed as if
+            // no pending session copy remains. A read failure
+            // is likewise not proof of absence.
+            guard KeychainHelper.delete(
+                account: accountID.uuidString
+            ) else {
+                return false
+            }
+            if case .notFound = KeychainHelper.loadDetailed(
+                account: accountID.uuidString
+            ) {
+                return true
+            }
+            return false
         }.value
     }
 
     /// Returns false when the pending copy could not be removed
     /// (callers deleting an account must surface that instead of
     /// leaving session cookies behind in the Keychain silently).
+    /// Runs on the per-account pending chain: a synchronous
+    /// delete could land before an in-flight restore/apply
+    /// re-saved the pending copy, resurrecting session cookies
+    /// for a deleted account after the clear reported success.
+    @MainActor
     @discardableResult
-    static func clearPendingCookies(for accountID: UUID) -> Bool {
-        KeychainHelper.delete(account: accountID.uuidString)
+    static func clearPendingCookies(
+        for accountID: UUID
+    ) async -> Bool {
+        await enqueuePending(accountID: accountID) {
+            await deletePendingOffMain(accountID: accountID)
+        }
     }
 }

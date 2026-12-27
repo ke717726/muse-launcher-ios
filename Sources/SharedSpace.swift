@@ -143,8 +143,8 @@ final class SharedSpaceStore: ObservableObject {
     nonisolated static let maxFileSize: Int64 = 256 * 1024 * 1024
     /// In-page JS feed cap (base64 through evaluateJavaScript).
     nonisolated static let maxFeedSize: Int64 = 10 * 1024 * 1024
-    static let maxSpaces = 100
-    static let maxEntriesPerSpace = 500
+    nonisolated static let maxSpaces = 100
+    nonisolated static let maxEntriesPerSpace = 500
     /// Mobile archive cap: total file bytes in one space
     /// export/import bundle (manifest counted separately).
     /// Lowered from 512MB: staging + commit copies multiply
@@ -197,8 +197,20 @@ final class SharedSpaceStore: ObservableObject {
             .appendingPathComponent((entry.storedFileName as NSString).lastPathComponent)
     }
 
+    /// Serial queue for index/manifest IO: load reads (index
+    /// + up to 100 manifests) and writeJSON encode/verify/
+    /// rotation/fsync run here, never on the main actor.
+    private static let ioQueue = DispatchQueue(
+        label: "muselauncher.sharedspace.io", qos: .userInitiated
+    )
+    /// False until the async load publishes. Persists are
+    /// refused before then (callers roll back), so a mutation
+    /// in the load window can never overwrite the on-disk
+    /// index/manifests with the empty initial state.
+    private var isLoaded = false
+
     init() {
-        load()
+        loadAsync()
         // Staged feed/export copies live in Documents (visible in
         // Files) for manual picking; they are not an archive.
         // Prune stale ones at launch so sensitive file copies do
@@ -218,19 +230,19 @@ final class SharedSpaceStore: ObservableObject {
 
     // MARK: Loading
 
-    private struct IndexFile: Codable {
+    private struct IndexFile: Codable, Sendable {
         var version: Int
         var enabled: Bool
         var spaces: [SharedSpace]
     }
 
-    private struct ManifestFile: Codable {
+    private struct ManifestFile: Codable, Sendable {
         var version: Int
         var spaceID: UUID
         var entries: [SharedFileEntry]
     }
 
-    private static func jsonEncoder() -> JSONEncoder {
+    private nonisolated static func jsonEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         // Compact: manifests are rewritten on the main actor per
@@ -240,44 +252,96 @@ final class SharedSpaceStore: ObservableObject {
         return encoder
     }
 
-    private static func jsonDecoder() -> JSONDecoder {
+    private nonisolated static func jsonDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
     }
 
-    private func load() {
-        let index = readJSON(IndexFile.self, from: indexFileURL)
-            ?? readJSON(IndexFile.self, from: indexFileURL.appendingPathExtension("bak"))
-        guard let index else { return }
-        isEnabled = index.enabled
-        spaces = Array(index.spaces.prefix(Self.maxSpaces))
-        for space in spaces {
-            if let manifest = readJSON(ManifestFile.self, from: manifestFileURL(space.id))
-                ?? readJSON(ManifestFile.self,
-                            from: manifestFileURL(space.id).appendingPathExtension("bak")) {
-                entriesBySpace[space.id] = Array(
-                    manifest.entries.prefix(Self.maxEntriesPerSpace)
-                ).map { entry in
-                    var entry = entry
-                    entry.size = min(
-                        max(entry.size, 0), Self.maxFileSize
-                    )
-                    return entry
+    /// Load on the serial IO queue, publish on the main
+    /// actor: index + up to 100 manifest reads/decodes used
+    /// to block first frame in init. Spaces appear a beat
+    /// after launch; persists are refused until published
+    /// (isLoaded), so nothing can overwrite disk state from
+    /// the empty initial memory.
+    private func loadAsync() {
+        let root = rootDirectory
+        Self.ioQueue.async { [weak self] in
+            let indexURL = root.appendingPathComponent(
+                "workspaces.json"
+            )
+            let index = Self.readJSON(
+                IndexFile.self, from: indexURL
+            ) ?? Self.readJSON(
+                IndexFile.self,
+                from: indexURL.appendingPathExtension("bak")
+            )
+            var loadedSpaces: [SharedSpace] = []
+            var loadedEntries: [UUID: [SharedFileEntry]] = [:]
+            var loadedDegraded: Set<UUID> = []
+            var loadedEnabled = true
+            if let index {
+                loadedEnabled = index.enabled
+                loadedSpaces = Array(
+                    index.spaces.prefix(Self.maxSpaces)
+                )
+                for space in loadedSpaces {
+                    let manifestURL = root
+                        .appendingPathComponent(
+                            space.id.uuidString,
+                            isDirectory: true
+                        )
+                        .appendingPathComponent("manifest.json")
+                    if let manifest = Self.readJSON(
+                           ManifestFile.self, from: manifestURL
+                       ) ?? Self.readJSON(
+                           ManifestFile.self,
+                           from: manifestURL
+                               .appendingPathExtension("bak")
+                       ) {
+                        loadedEntries[space.id] = Array(
+                            manifest.entries.prefix(
+                                Self.maxEntriesPerSpace
+                            )
+                        ).map { entry in
+                            var entry = entry
+                            entry.size = min(
+                                max(entry.size, 0),
+                                Self.maxFileSize
+                            )
+                            return entry
+                        }
+                    } else if FileManager.default.fileExists(
+                        atPath: manifestURL.path
+                    ) {
+                        // Manifest present but unreadable: keep
+                        // the space and its files, flag it,
+                        // never wipe anything at launch.
+                        loadedEntries[space.id] = []
+                        loadedDegraded.insert(space.id)
+                    } else {
+                        loadedEntries[space.id] = []
+                    }
                 }
-            } else if fileManager.fileExists(atPath: manifestFileURL(space.id).path) {
-                // Manifest present but unreadable: keep the space and
-                // its files, flag it, never wipe anything at launch.
-                entriesBySpace[space.id] = []
-                degradedSpaceIDs.insert(space.id)
-            } else {
-                entriesBySpace[space.id] = []
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                MainActor.assumeIsolated {
+                    self.isEnabled = loadedEnabled
+                    self.spaces = loadedSpaces
+                    self.entriesBySpace = loadedEntries
+                    self.degradedSpaceIDs = loadedDegraded
+                    self.isLoaded = true
+                }
             }
         }
     }
 
-    private func readJSON<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
-        let attributes = try? fileManager.attributesOfItem(atPath: url.path)
+    private nonisolated static func readJSON<T: Decodable>(
+        _ type: T.Type, from url: URL
+    ) -> T? {
+        let attributes = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
         if let size = attributes?[.size] as? NSNumber,
            // int64Value: intValue truncates past 2GB and could
            // wrap a huge file under this cap, reading it whole.
@@ -310,8 +374,11 @@ final class SharedSpaceStore: ObservableObject {
     /// Bytes last rotated into each file's `.bak` this launch.
     private var lastBackupData: [URL: Data] = [:]
 
-    private func stat(of url: URL) -> (size: Int64, modified: Date)? {
-        let attributes = try? fileManager.attributesOfItem(atPath: url.path)
+    private nonisolated static func stat(
+        of url: URL
+    ) -> (size: Int64, modified: Date)? {
+        let attributes = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
         guard let size = (attributes?[.size] as? NSNumber)?.int64Value,
               let modified = attributes?[.modificationDate] as? Date else {
             return nil
@@ -319,27 +386,73 @@ final class SharedSpaceStore: ObservableObject {
         return (size: size, modified: modified)
     }
 
-    private func writeJSON<T: Codable>(_ value: T, to url: URL) -> Bool {
-        guard let data = try? Self.jsonEncoder().encode(value) else { return false }
+    /// Synchronous Bool contract preserved (callers roll
+    /// back on false), but encode + verify-read + rotation +
+    /// fsync run on the serial IO queue; the main actor only
+    /// waits and applies the returned cache updates.
+    private func writeJSON<T: Codable & Sendable>(
+        _ value: T, to url: URL
+    ) -> Bool {
+        let cachedBefore = committedCache[url]
+        let backupBefore = lastBackupData[url]
+        let outcome: WriteOutcome = Self.ioQueue.sync {
+            Self.performWriteJSON(
+                value, to: url,
+                cachedBefore: cachedBefore,
+                backupBefore: backupBefore
+            )
+        }
+        if outcome.success {
+            committedCache[url] = outcome.cache
+            if let lastBackup = outcome.lastBackup {
+                lastBackupData[url] = lastBackup
+            }
+        }
+        return outcome.success
+    }
+
+    private struct WriteOutcome {
+        var success: Bool
+        var cache: (size: Int64, modified: Date, data: Data)?
+        var lastBackup: Data?
+    }
+
+    private nonisolated static func performWriteJSON<
+        T: Codable & Sendable
+    >(
+        _ value: T, to url: URL,
+        cachedBefore: (size: Int64, modified: Date, data: Data)?,
+        backupBefore: Data?
+    ) -> WriteOutcome {
+        guard let data = try? Self.jsonEncoder().encode(value) else {
+            return WriteOutcome(
+                success: false, cache: cachedBefore,
+                lastBackup: backupBefore
+            )
+        }
         // Write dedupe: identical bytes already committed (stat
         // proves the disk file is still that write) skip the
         // .bak rotation and both fsyncs. Rename-to-same-name and
         // other no-op mutations used to pay full price.
         if let stat = stat(of: url),
-           let cached = committedCache[url],
+           let cached = cachedBefore,
            cached.size == stat.size, cached.modified == stat.modified,
            cached.data == data {
-            return true
+            return WriteOutcome(
+                success: true, cache: cachedBefore,
+                lastBackup: backupBefore
+            )
         }
+        var lastBackup = backupBefore
         do {
-            try fileManager.createDirectory(
+            try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            if fileManager.fileExists(atPath: url.path) {
+            if FileManager.default.fileExists(atPath: url.path) {
                 let cachedCommitted: Data? = {
                     guard let stat = stat(of: url),
-                          let cached = committedCache[url],
+                          let cached = cachedBefore,
                           cached.size == stat.size,
                           cached.modified == stat.modified else {
                         return nil
@@ -351,8 +464,8 @@ final class SharedSpaceStore: ObservableObject {
                         ? try? Data(contentsOf: url) : nil) {
                     // Skip re-writing a .bak that already holds
                     // exactly these bytes.
-                    if lastBackupData[url] != committed
-                        || !fileManager.fileExists(
+                    if backupBefore != committed
+                        || !FileManager.default.fileExists(
                             atPath: url.appendingPathExtension("bak").path
                         ) {
                         // `committed` is exactly the bytes currently
@@ -378,25 +491,33 @@ final class SharedSpaceStore: ObservableObject {
                                 to: url.appendingPathExtension("bak")
                             )
                         }
-                        lastBackupData[url] = committed
+                        lastBackup = committed
                     }
                 } else {
                     let stamp = Int(Date().timeIntervalSince1970)
                     let archive = url.appendingPathExtension(
                         "corrupt-\(stamp)-\(UUID().uuidString.prefix(8))"
                     )
-                    try fileManager.copyItem(at: url, to: archive)
+                    try FileManager.default.copyItem(at: url, to: archive)
                 }
             }
             try atomicWrite(data, to: url)
-            if let stat = stat(of: url), stat.size == Int64(data.count) {
-                committedCache[url] = (size: stat.size, modified: stat.modified, data: data)
-            } else {
-                committedCache[url] = nil
+            var cache: (size: Int64, modified: Date, data: Data)?
+            if let stat = stat(of: url),
+               stat.size == Int64(data.count) {
+                cache = (
+                    size: stat.size, modified: stat.modified,
+                    data: data
+                )
             }
-            return true
+            return WriteOutcome(
+                success: true, cache: cache, lastBackup: lastBackup
+            )
         } catch {
-            return false
+            return WriteOutcome(
+                success: false, cache: cachedBefore,
+                lastBackup: lastBackup
+            )
         }
     }
 
@@ -410,10 +531,10 @@ final class SharedSpaceStore: ObservableObject {
     /// has already landed, so failing the write here would report
     /// failure for a file that is in fact committed and desync
     /// callers' rollback logic from disk.
-    private func atomicWrite(_ data: Data, to url: URL) throws {
+    private nonisolated static func atomicWrite(_ data: Data, to url: URL) throws {
         let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
         do {
-            guard fileManager.createFile(atPath: tmp.path, contents: nil) else {
+            guard FileManager.default.createFile(atPath: tmp.path, contents: nil) else {
                 throw CocoaError(.fileWriteUnknown)
             }
             let handle = try FileHandle(forWritingTo: tmp)
@@ -427,13 +548,13 @@ final class SharedSpaceStore: ObservableObject {
                 try? handle.close()
                 throw error
             }
-            if fileManager.fileExists(atPath: url.path) {
-                _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
             } else {
-                try fileManager.moveItem(at: tmp, to: url)
+                try FileManager.default.moveItem(at: tmp, to: url)
             }
         } catch {
-            try? fileManager.removeItem(at: tmp)
+            try? FileManager.default.removeItem(at: tmp)
             throw error
         }
         syncDirectory(url.deletingLastPathComponent())
@@ -444,17 +565,17 @@ final class SharedSpaceStore: ObservableObject {
     /// `url` and fsyncs the directory. The source bytes were
     /// fsynced when `source` itself landed, so no data copy or
     /// data fsync is needed for the backup to be durable.
-    private func atomicLinkBackup(from source: URL, to url: URL) throws {
+    private nonisolated static func atomicLinkBackup(from source: URL, to url: URL) throws {
         let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
         do {
-            try fileManager.linkItem(at: source, to: tmp)
-            if fileManager.fileExists(atPath: url.path) {
-                _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
+            try FileManager.default.linkItem(at: source, to: tmp)
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
             } else {
-                try fileManager.moveItem(at: tmp, to: url)
+                try FileManager.default.moveItem(at: tmp, to: url)
             }
         } catch {
-            try? fileManager.removeItem(at: tmp)
+            try? FileManager.default.removeItem(at: tmp)
             throw error
         }
         syncDirectory(url.deletingLastPathComponent())
@@ -463,7 +584,7 @@ final class SharedSpaceStore: ObservableObject {
     /// Best-effort fsync of a directory so a rename inside it
     /// survives a crash. See `atomicWrite` for why failures are
     /// not propagated.
-    private func syncDirectory(_ directory: URL) {
+    private nonisolated static func syncDirectory(_ directory: URL) {
         guard let handle = try? FileHandle(forReadingFrom: directory) else {
             return
         }
@@ -473,6 +594,7 @@ final class SharedSpaceStore: ObservableObject {
 
     @discardableResult
     private func persistIndex() -> Bool {
+        guard isLoaded else { return false }
         let ok = writeJSON(
             IndexFile(version: 1, enabled: isEnabled, spaces: spaces),
             to: indexFileURL
@@ -483,6 +605,7 @@ final class SharedSpaceStore: ObservableObject {
 
     @discardableResult
     private func persistManifest(spaceID: UUID) -> Bool {
+        guard isLoaded else { return false }
         let ok = writeJSON(
             ManifestFile(
                 version: 1,
@@ -496,7 +619,7 @@ final class SharedSpaceStore: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool) {
-        guard isEnabled != enabled else { return }
+        guard isLoaded, isEnabled != enabled else { return }
         isEnabled = enabled
         persistIndex()
     }

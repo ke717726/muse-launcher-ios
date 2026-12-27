@@ -104,38 +104,60 @@ final class ShareViewController: UIViewController {
             }
         }
 
-        group.notify(queue: .main) { [weak self] in
-            guard let self, !self.didSave else { return }
-            self.didSave = true
-            let text = String(
-                sharedText.prefix(Self.maxCharacters)
-            )
-            guard !text.isEmpty || sharedURL != nil,
-                  let suite = UserDefaults(
-                      suiteName: Self.appGroupID
-                  ) else {
-                self.finish(
-                    message: "没有可保存的内容。\n"
-                        + "Nothing to save."
-                )
-                return
-            }
-            var payload: [String: Any] = [
-                "text": text,
-                "at": Date().timeIntervalSince1970,
-            ]
-            if let sharedURL {
-                payload["url"] = sharedURL
-            }
-            suite.set(payload, forKey: Self.defaultsKey)
-            self.finish(
-                message: "已保存，打开 Muse Launcher 后会填入"
-                    + "当前账号输入框（不会自动发送）。\n"
-                    + "Saved. It will fill the current "
-                    + "account's composer when you open "
-                    + "Muse Launcher (never auto-sent)."
+        // Timeout: a provider that never calls back (wedged
+        // host app) must not leave the extension hanging on
+        // "Saving…" forever; after 8s save whatever arrived.
+        // didSave makes the late group completion a no-op.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            [weak self] in
+            self?.saveSharedContent(
+                text: { lock.lock(); defer { lock.unlock() }
+                        return sharedText }(),
+                url: { lock.lock(); defer { lock.unlock() }
+                       return sharedURL }()
             )
         }
+        group.notify(queue: .main) { [weak self] in
+            lock.lock()
+            let textSnapshot = sharedText
+            let urlSnapshot = sharedURL
+            lock.unlock()
+            self?.saveSharedContent(
+                text: textSnapshot, url: urlSnapshot
+            )
+        }
+    }
+
+    private func saveSharedContent(
+        text sharedText: String, url sharedURL: String?
+    ) {
+        guard !didSave else { return }
+        didSave = true
+        let text = String(sharedText.prefix(Self.maxCharacters))
+        guard !text.isEmpty || sharedURL != nil,
+              let suite = UserDefaults(suiteName: Self.appGroupID)
+        else {
+            finish(
+                message: "没有可保存的内容。\n"
+                    + "Nothing to save."
+            )
+            return
+        }
+        var payload: [String: Any] = [
+            "text": text,
+            "at": Date().timeIntervalSince1970,
+        ]
+        if let sharedURL {
+            payload["url"] = sharedURL
+        }
+        suite.set(payload, forKey: Self.defaultsKey)
+        finish(
+            message: "已保存，打开 Muse Launcher 后会填入"
+                + "当前账号输入框（不会自动发送）。\n"
+                + "Saved. It will fill the current "
+                + "account's composer when you open "
+                + "Muse Launcher (never auto-sent)."
+        )
     }
 
     private func finish(message: String) {

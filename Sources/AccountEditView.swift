@@ -12,28 +12,12 @@ struct AccountEditView: View {
     @State private var draft: AccountDraft
     @State private var photoItem: PhotosPickerItem?
     @State private var pickedImage: UIImage?
-    @State private var proxyTestMessage: String?
-    @State private var proxyLinkText: String = ""
-    @State private var proxyImportMessage: String?
-    @State private var isTestingProxy = false
-    @State private var proxyTestTask: Task<Void, Never>?
     @State private var isRedetectingIdentity = false
     @State private var identityProbeMessage: String?
     @State private var isRunningDiagnostic = false
     @State private var diagnosticReport: String?
     @State private var showingDiagnostic = false
     @State private var diagnosticCopied = false
-    /// Existing-account proxy password loads off the main thread
-    /// (Keychain reads can stall sheet presentation). Save and
-    /// proxy test stay disabled until it lands, so an untouched
-    /// form can never persist an empty password over the stored
-    /// one; a password the user types/imports first is never
-    /// overwritten by the late load.
-    @State private var proxyPasswordLoaded: Bool
-    @State private var proxyHealthText: String?
-    @State private var proxyPasswordEdited = false
-    @State private var applyingLoadedProxyPassword = false
-
     private let isNew: Bool
     private let accountID: UUID?
 
@@ -64,15 +48,9 @@ struct AccountEditView: View {
         self.webViewStore = webViewStore
         accountID = account?.id
         if let account {
-            // No synchronous Keychain read here: init runs on the
-            // presenting tap, and a slow Keychain froze the sheet
-            // before it appeared. The password is loaded in .task
-            // below; proxyPasswordLoaded gates save/test meanwhile.
             _draft = State(initialValue: AccountDraft(account: account))
-            _proxyPasswordLoaded = State(initialValue: false)
             isNew = false
         } else {
-            _proxyPasswordLoaded = State(initialValue: true)
             var fresh = AccountDraft()
             fresh.colorHex = AccountPalette.colors[
                 store.accounts.count % AccountPalette.colors.count
@@ -228,89 +206,6 @@ struct AccountEditView: View {
                     .padding(.vertical, 4)
                 }
 
-                Section {
-                    Toggle(store.t("proxy_enabled"), isOn: $draft.proxyEnabled)
-                    if draft.proxyEnabled {
-                        TextField(store.t("proxy_link_placeholder"), text: $proxyLinkText)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                        Button(store.t("proxy_import_link")) { importProxyLink() }
-                            .disabled(proxyLinkText.trimmingCharacters(in: .whitespaces).isEmpty)
-                        if let proxyImportMessage {
-                            Text(proxyImportMessage).font(.footnote).foregroundColor(.secondary)
-                        }
-                        Picker(store.t("proxy_scheme"), selection: $draft.proxyScheme) {
-                            Text("HTTP").tag(ProxySettings.Scheme.http)
-                            Text("HTTPS").tag(ProxySettings.Scheme.https)
-                            Text("SOCKS5").tag(ProxySettings.Scheme.socks5)
-                        }
-                        TextField(store.t("proxy_host"), text: $draft.proxyHost)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .keyboardType(.URL)
-                        TextField(
-                            "\(store.t("proxy_port")) (\(draft.proxyScheme.defaultPort))",
-                            text: $draft.proxyPortText
-                        )
-                        .keyboardType(.numberPad)
-                        TextField(store.t("proxy_username"), text: $draft.proxyUsername)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                        SecureField(store.t("proxy_password"), text: $draft.proxyPassword)
-                            .textContentType(.password)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                        if !draft.proxyPassword.isEmpty {
-                            // SecureField bullets do not always render
-                            // for a programmatically loaded password;
-                            // show the filled length so "is it saved?"
-                            // is answerable at a glance.
-                            Text(String(
-                                format: store.t("proxy_password_filled"),
-                                "\(draft.proxyPassword.count)"
-                            ))
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                        }
-                        if let issue = draft.socksCredentialIssue {
-                            Text(store.t(issue.localizationKey))
-                                .font(.footnote)
-                                .foregroundColor(.red)
-                        } else if !draft.proxyIsValid {
-                            Text(store.t("proxy_invalid"))
-                                .font(.footnote)
-                                .foregroundColor(.red)
-                        }
-                        if let proxyHealthText {
-                            Text(proxyHealthText)
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
-                        }
-                        Button {
-                            testProxy()
-                        } label: {
-                            HStack {
-                                Text(store.t("proxy_test"))
-                                Spacer()
-                                if isTestingProxy {
-                                    ProgressView()
-                                }
-                            }
-                        }
-                        .disabled(isTestingProxy || !draft.proxyIsValid || !proxyPasswordLoaded)
-                        if let proxyTestMessage {
-                            Text(proxyTestMessage)
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    Toggle(store.t("force_proxy"), isOn: $draft.forceProxy)
-                    Text(store.t("proxy_note"))
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } header: {
-                    Text(store.t("proxy"))
-                }
             }
             .navigationTitle(isNew ? store.t("add_account") : store.t("edit_account"))
             .navigationBarTitleDisplayMode(.inline)
@@ -320,7 +215,7 @@ struct AccountEditView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(store.t("save")) { save() }
-                        .disabled(!draft.isValid || !proxyPasswordLoaded)
+                        .disabled(!draft.isValid)
                 }
             }
             .onChange(of: photoItem) { _, newItem in
@@ -348,28 +243,6 @@ struct AccountEditView: View {
             }
             .sheet(isPresented: $showingDiagnostic) {
                 diagnosticSheet
-            }
-            .onDisappear {
-                proxyTestTask?.cancel()
-                proxyTestTask = nil
-            }
-            .task {
-                refreshProxyHealthText()
-                guard let accountID, !proxyPasswordLoaded else { return }
-                let password = await Task.detached(priority: .userInitiated) {
-                    ProxyCredentialStore.password(for: accountID)
-                }.value
-                if !proxyPasswordEdited {
-                    applyingLoadedProxyPassword = true
-                    draft.proxyPassword = password
-                    applyingLoadedProxyPassword = false
-                }
-                proxyPasswordLoaded = true
-            }
-            .onChange(of: draft.proxyPassword) { _, _ in
-                if !applyingLoadedProxyPassword {
-                    proxyPasswordEdited = true
-                }
             }
         }
     }
@@ -554,116 +427,7 @@ struct AccountEditView: View {
         }
     }
 
-    private func testProxy() {
-        isTestingProxy = true
-        proxyTestMessage = nil
-        let settings = draft.draftProxySettings
-        let password = draft.proxyPassword
-        let language = store.languageMode
-        let testedAccountID = accountID
-        proxyTestTask?.cancel()
-        proxyTestTask = Task {
-            // Fully async: every stage awaits network/WebView
-            // work off the UI path; the sheet stays scrollable
-            // and save stays enabled while it runs.
-            let (message, outcome) = await ProxyTester
-                .testStagesDetailed(
-                    settings: settings, password: password,
-                    language: language
-                )
-            if !Task.isCancelled {
-                // Record health against the tested endpoint
-                // (existing accounts only; a cancelled test
-                // records nothing). The overlay suggestion and
-                // prewarm ranking read this record.
-                if let testedAccountID, let settings {
-                    ProxyHealthStore.record(
-                        accountID: testedAccountID,
-                        settings: settings,
-                        succeeded: outcome.succeeded,
-                        latencyMs: outcome.latencyMs,
-                        failureKind: outcome.failureKind
-                    )
-                }
-                var text = message
-                if !outcome.succeeded,
-                   let kind = outcome.failureKind {
-                    text += "\n" + store.t(
-                        kind.suggestionLocalizationKey
-                    )
-                }
-                proxyTestMessage = text
-                refreshProxyHealthText()
-                isTestingProxy = false
-            }
-        }
-    }
-
-    /// One-line health summary for the saved endpoint
-    /// (success rate, EWMA latency, consecutive failures).
-    private func refreshProxyHealthText() {
-        guard let account = existingAccount,
-              let record = ProxyHealthStore.record(for: account),
-              record.attempts > 0 else {
-            proxyHealthText = nil
-            return
-        }
-        let rate = record.successRate.map {
-            "\(Int(($0 * 100).rounded()))%"
-        } ?? "-"
-        let latency = record.latencyEWMAms.map {
-            "\(Int($0.rounded()))"
-        } ?? "-"
-        proxyHealthText = String(
-            format: store.t("proxy_health_summary"),
-            rate, record.successes, record.attempts, latency,
-            record.consecutiveFailures
-        )
-    }
-
-    private func importProxyLink() {
-        let parsed: ProxySettings.Parsed
-        switch ProxySettings.parseDetailed(proxyLinkText) {
-        case .success(let value):
-            parsed = value
-        case .failure(let error):
-            // Say exactly what is wrong. A credential-bearing link is
-            // cleared even on failure so the password does not sit in
-            // the text field; a link without "@" stays for correction.
-            if proxyLinkText.contains("@") {
-                proxyLinkText = ""
-            }
-            if case .unsupportedScheme(let scheme) = error {
-                proxyImportMessage = String(
-                    format: store.t(error.localizationKey), scheme
-                )
-            } else {
-                proxyImportMessage = store.t(error.localizationKey)
-            }
-            return
-        }
-        guard let settings = parsed.settings else {
-            proxyImportMessage = store.t("proxy_link_error_empty")
-            return
-        }
-        draft.proxyScheme = settings.scheme
-        draft.proxyHost = settings.host
-        draft.proxyPortText = String(settings.port)
-        draft.proxyUsername = settings.username
-        draft.proxyPassword = parsed.password
-        proxyLinkText = ""
-        let hostPart = settings.host.contains(":") ? "[\(settings.host)]" : settings.host
-        proxyImportMessage = String(
-            format: store.t("proxy_link_imported"),
-            "\(settings.scheme.rawValue)://\(hostPart):\(settings.port)"
-        )
-    }
-
     private func save() {
-        // Belt and braces with the disabled button: never persist
-        // before the stored password has loaded (it would read as
-        // an intentional clear).
-        guard proxyPasswordLoaded else { return }
         if isNew {
             if store.addAccount(draft: draft) != nil {
                 dismiss()

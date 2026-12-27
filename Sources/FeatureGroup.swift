@@ -37,11 +37,8 @@
 //     (a) who runs when nobody is mentioned, and (b) who reviews in
 //     Review mode when a non-mentioned member is available.
 //
-// New localization keys (zh / en). They are also carried in
-// FeatureGroupL10n below so this file works before the keys are merged
-// into Localization.swift; after merging, FeatureGroupL10n can be
-// deleted and callers switched to store.t(...). Keep both in sync
-// until then.
+// Localization keys (zh / en), all in Localization.swift's
+// central table; FeatureGroupL10n below is a thin wrapper.
 //   group_dispatch_title            群聊调度 / Group dispatch
 //   group_dispatch_mode_parallel    并行 / Parallel
 //   group_dispatch_mode_review      审查 / Review
@@ -85,84 +82,18 @@
 import Foundation
 import SwiftUI
 
-// MARK: - Localization (local copy of the keys listed in the header)
+// MARK: - Localization
 
+/// Thin wrapper over the central L10n table; the former
+/// in-file duplicate table was removed in 1.5.7 (50).
 enum FeatureGroupL10n {
     static func text(_ key: String, language: LanguageMode) -> String {
-        let central = L10n.text(key, language: language)
-        if central != key { return central }
-        guard let entry = table[key] else { return key }
-        return L10n.resolvedLanguage(language) == .zh ? entry.zh : entry.en
+        L10n.text(key, language: language)
     }
-
-    private struct Entry {
-        let zh: String
-        let en: String
-    }
-
-    private static let table: [String: Entry] = [
-        "group_dispatch_title": Entry(zh: "群聊调度", en: "Group dispatch"),
-        "group_dispatch_mode_parallel": Entry(zh: "并行", en: "Parallel"),
-        "group_dispatch_mode_review": Entry(zh: "审查", en: "Review"),
-        "group_dispatch_mode_a2a": Entry(zh: "接力 (A2A)", en: "Relay (A2A)"),
-        "group_dispatch_note_parallel": Entry(
-            zh: "同一消息同时派发给所有目标账号。",
-            en: "The same message goes to every target at once."
-        ),
-        "group_dispatch_note_review": Entry(
-            zh: "目标账号先作答，再由另一账号审查汇总。",
-            en: "Targets answer first; another account reviews and sums up."
-        ),
-        "group_dispatch_note_a2a": Entry(
-            zh: "按 @ 顺序逐个接力，后一位在前一位产出上继续。",
-            en: "Targets relay in @ order, each building on the previous output."
-        ),
-        "group_dispatch_placeholder": Entry(
-            zh: "输入消息，用 @成员 或 @all 指定账号",
-            en: "Message… use @member or @all to pick accounts"
-        ),
-        "group_dispatch_send": Entry(zh: "派发", en: "Dispatch"),
-        "group_dispatch_all": Entry(zh: "所有人", en: "Everyone"),
-        "group_dispatch_auto_pick": Entry(
-            zh: "未 @ 成员：将按额度自动选一个账号（无额度数据时轮询）。",
-            en: "No mention: one account is picked by quota (round-robin without quota data)."
-        ),
-        "group_dispatch_targets": Entry(zh: "将派发给", en: "Will dispatch to"),
-        "group_dispatch_unresolved": Entry(zh: "未识别的 @", en: "Unrecognized mentions"),
-        "group_dispatch_empty_body": Entry(
-            zh: "@ 后面还没有正文。",
-            en: "Add a message after the mention."
-        ),
-        "group_dispatch_queue": Entry(zh: "派发队列", en: "Dispatch queue"),
-        "group_dispatch_running": Entry(zh: "运行中", en: "Running"),
-        "group_dispatch_queued": Entry(zh: "排队中", en: "Queued"),
-        "group_dispatch_succeeded": Entry(zh: "已完成", en: "Done"),
-        "group_dispatch_failed": Entry(zh: "失败", en: "Failed"),
-        "group_dispatch_skipped": Entry(zh: "已跳过", en: "Skipped"),
-        "group_dispatch_cancelled": Entry(zh: "已取消", en: "Cancelled"),
-        "group_dispatch_pause": Entry(zh: "暂停派发", en: "Pause dispatch"),
-        "group_dispatch_resume": Entry(zh: "继续派发", en: "Resume dispatch"),
-        "group_dispatch_cancel_job": Entry(zh: "取消此任务", en: "Cancel job"),
-        "group_dispatch_clear_finished": Entry(zh: "清除已结束", en: "Clear finished"),
-        "group_dispatch_no_jobs": Entry(zh: "暂无派发任务", en: "No dispatch jobs yet"),
-        "group_dispatch_quota_unknown": Entry(zh: "额度未知", en: "Quota unknown"),
-        "group_dispatch_no_account": Entry(
-            zh: "没有可用账号（额度耗尽或不可用），未派发。",
-            en: "No account available (quota exhausted or unavailable); nothing dispatched."
-        ),
-        "group_dispatch_review_degraded": Entry(
-            zh: "没有可用审查账号，已按并行派发。",
-            en: "No reviewer available; dispatched in parallel instead."
-        ),
-        "group_dispatch_role_executor": Entry(zh: "执行", en: "Executor"),
-        "group_dispatch_role_reviewer": Entry(zh: "审查", en: "Reviewer"),
-        "group_dispatch_role_relay": Entry(zh: "接力", en: "Relay"),
-    ]
 }
 
 extension AccountStore {
-    /// FeatureGroup keys, resolved with the store's language. Equivalent
-    /// to t(_:) once the keys are merged into Localization.swift.
+    /// FeatureGroup keys, resolved with the store's language.
     func fgText(_ key: String) -> String {
         FeatureGroupL10n.text(key, language: languageMode)
     }

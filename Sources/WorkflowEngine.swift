@@ -685,7 +685,7 @@ final class WorkflowStore: ObservableObject {
     /// Whether `url` holds a decodable store file within the size
     /// ceiling. Stats first so an oversized file is rejected
     /// without being read into memory.
-    private func isValidStoreFile(at url: URL) -> Bool {
+    private nonisolated static func isValidStoreFile(at url: URL) -> Bool {
         guard let size = Self.fileSize(at: url), size <= Int64(Self.maxStoreFileBytes),
               let data = try? Data(contentsOf: url) else {
             return false
@@ -719,13 +719,28 @@ final class WorkflowStore: ObservableObject {
         if main != nil {
             // Main is authoritative; still quarantine a corrupt
             // backup so it is preserved instead of being silently
-            // overwritten by the next rotation.
-            if fileManager.fileExists(atPath: backupURL.path),
-               !isValidStoreFile(at: backupURL) {
-                // Best effort only: main is valid, so a failed
-                // quarantine must not block saving; rotation will
-                // replace the corrupt backup with the valid main.
-                quarantineCorruptFile(backupURL, blockOnFailure: false)
+            // overwritten by the next rotation. The validation
+            // (stat + full read + JSON decode of up to 32MB) runs
+            // on the serial IO queue, not the main actor at
+            // launch: every persist write/rotation also goes
+            // through ioQueue, so this check -- enqueued first --
+            // still completes before any rotation can overwrite
+            // the backup. Best effort only: main is valid, so a
+            // failed quarantine must not block saving; rotation
+            // will replace the corrupt backup with the valid main.
+            Self.ioQueue.async {
+                guard FileManager.default.fileExists(
+                    atPath: backupURL.path
+                ), !Self.isValidStoreFile(at: backupURL) else {
+                    return
+                }
+                let stamp = Int(Date().timeIntervalSince1970)
+                let destination = backupURL.appendingPathExtension(
+                    "corrupt-\(stamp)-\(UUID().uuidString.prefix(8))"
+                )
+                try? FileManager.default.moveItem(
+                    at: backupURL, to: destination
+                )
             }
         }
         guard let file = main ?? backup else {
@@ -1088,78 +1103,15 @@ final class WorkflowStore: ObservableObject {
             data = slimmed
         }
         // Dedupe + rotation + write on the serial IO queue.
-        let url = fileURL
-        let cachedBefore = committedCache
-        let backupBefore = lastBackupData
-        struct PersistOutcome {
-            var success: Bool
-            var cache: (size: Int64, modified: Date, data: Data)?
-            var lastBackup: Data?
-        }
+        persistGeneration += 1
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
         let outcome: PersistOutcome = Self.ioQueue.sync {
-            if let stat = Self.diskStat(fileURL: url),
-               let cached = cachedBefore,
-               cached.size == stat.size,
-               cached.modified == stat.modified,
-               cached.data == data {
-                return PersistOutcome(
-                    success: true, cache: cachedBefore,
-                    lastBackup: backupBefore
-                )
-            }
-            var lastBackup = backupBefore
-            do {
-                let committed: Data?
-                if let stat = Self.diskStat(fileURL: url),
-                   let cached = cachedBefore,
-                   cached.size == stat.size,
-                   cached.modified == stat.modified {
-                    committed = cached.data
-                } else if let size = Self.fileSize(at: url),
-                          size <= Int64(Self.maxStoreFileBytes),
-                          let onDisk = try? Data(contentsOf: url),
-                          Self.decodeStoreFile(onDisk) != nil {
-                    committed = onDisk
-                } else {
-                    committed = nil
-                }
-                if let committed,
-                   lastBackup != committed
-                    || !FileManager.default.fileExists(
-                        atPath: url.appendingPathExtension("bak").path
-                    ) {
-                    do {
-                        try Self.atomicLinkBackup(
-                            from: url,
-                            to: url.appendingPathExtension("bak")
-                        )
-                    } catch {
-                        try Self.atomicWrite(
-                            committed,
-                            to: url.appendingPathExtension("bak")
-                        )
-                    }
-                    lastBackup = committed
-                }
-                try Self.atomicWrite(data, to: url)
-                var cache: (size: Int64, modified: Date, data: Data)?
-                if let stat = Self.diskStat(fileURL: url),
-                   stat.size == Int64(data.count) {
-                    cache = (
-                        size: stat.size, modified: stat.modified,
-                        data: data
-                    )
-                }
-                return PersistOutcome(
-                    success: true, cache: cache,
-                    lastBackup: lastBackup
-                )
-            } catch {
-                return PersistOutcome(
-                    success: false, cache: cachedBefore,
-                    lastBackup: lastBackup
-                )
-            }
+            Self.performPersistIO(
+                data: data, url: fileURL,
+                cachedBefore: committedCache,
+                backupBefore: lastBackupData
+            )
         }
         committedCache = outcome.cache
         lastBackupData = outcome.lastBackup
@@ -1169,6 +1121,191 @@ final class WorkflowStore: ObservableObject {
         }
         saveError = "save_failed"
         return false
+    }
+
+    struct PersistOutcome {
+        var success: Bool
+        var cache: (size: Int64, modified: Date, data: Data)?
+        var lastBackup: Data?
+    }
+
+    /// Bumped by every persist (sync or async flush); a
+    /// superseded async outcome publishes nothing.
+    private var persistGeneration = 0
+    private var pendingPersistTask: Task<Void, Never>?
+
+    /// Coalesced async persist for non-critical mutations
+    /// (unchecked mutateRun progress/status transitions).
+    /// Checked paths (mutateNode / mutateRunChecked -- attempt
+    /// markers, baselines, anything preceding an irreversible
+    /// send) and manual create/delete/template paths keep the
+    /// synchronous persist() durability contract. The flush
+    /// captures memory at fire time; a sync persist in the
+    /// meantime writes the same state and cancels this.
+    /// Trade-off: killing the app inside the 600ms window
+    /// loses the last non-critical transition (e.g. a pause
+    /// flag), which the next checked persist would have
+    /// carried anyway.
+    private func schedulePersistAsync() {
+        pendingPersistTask?.cancel()
+        pendingPersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingPersistTask = nil
+            self.flushPersistAsync()
+        }
+    }
+
+    private func flushPersistAsync(slimPass: Int = 0) {
+        guard !persistenceBlocked else {
+            saveError = "save_failed"
+            return
+        }
+        persistGeneration += 1
+        let generation = persistGeneration
+        let templates = templates
+        let runs = runs
+        let breakers = breakers
+        let url = fileURL
+        let cachedBefore = committedCache
+        let backupBefore = lastBackupData
+        Self.ioQueue.async { [weak self] in
+            guard let data = Self.encodeStore(
+                templates: templates, runs: runs,
+                breakers: breakers
+            ) else {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    MainActor.assumeIsolated {
+                        if generation == self.persistGeneration {
+                            self.saveError = "save_failed"
+                        }
+                    }
+                }
+                return
+            }
+            if data.count > Self.maxStoreFileBytes {
+                // Slimming mutates in-memory state; do it on
+                // the main actor only if still current, then
+                // re-flush the slimmed state.
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    MainActor.assumeIsolated {
+                        guard generation
+                            == self.persistGeneration else {
+                            return
+                        }
+                        var stage = slimPass
+                        guard slimPass < 12,
+                              self.slimStoreForPersist(
+                                  excessBytes: data.count
+                                      - Self.maxStoreFileBytes,
+                                  stage: &stage
+                              ) else {
+                            self.saveError = "save_failed"
+                            return
+                        }
+                        self.flushPersistAsync(
+                            slimPass: slimPass + 1
+                        )
+                    }
+                }
+                return
+            }
+            let outcome = Self.performPersistIO(
+                data: data, url: url,
+                cachedBefore: cachedBefore,
+                backupBefore: backupBefore
+            )
+            DispatchQueue.main.async {
+                guard let self else { return }
+                MainActor.assumeIsolated {
+                    guard generation == self.persistGeneration
+                    else { return }
+                    self.committedCache = outcome.cache
+                    self.lastBackupData = outcome.lastBackup
+                    if outcome.success {
+                        if self.saveError != nil {
+                            self.saveError = nil
+                        }
+                    } else {
+                        self.saveError = "save_failed"
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dedupe + backup rotation + atomic write. Runs on
+    /// ioQueue (sync caller waits; async caller does not).
+    private nonisolated static func performPersistIO(
+        data: Data, url: URL,
+        cachedBefore: (size: Int64, modified: Date, data: Data)?,
+        backupBefore: Data?
+    ) -> PersistOutcome {
+        if let stat = Self.diskStat(fileURL: url),
+           let cached = cachedBefore,
+           cached.size == stat.size,
+           cached.modified == stat.modified,
+           cached.data == data {
+            return PersistOutcome(
+                success: true, cache: cachedBefore,
+                lastBackup: backupBefore
+            )
+        }
+        var lastBackup = backupBefore
+        do {
+            let committed: Data?
+            if let stat = Self.diskStat(fileURL: url),
+               let cached = cachedBefore,
+               cached.size == stat.size,
+               cached.modified == stat.modified {
+                committed = cached.data
+            } else if let size = Self.fileSize(at: url),
+                      size <= Int64(Self.maxStoreFileBytes),
+                      let onDisk = try? Data(contentsOf: url),
+                      Self.decodeStoreFile(onDisk) != nil {
+                committed = onDisk
+            } else {
+                committed = nil
+            }
+            if let committed,
+               lastBackup != committed
+                || !FileManager.default.fileExists(
+                    atPath: url.appendingPathExtension("bak").path
+                ) {
+                do {
+                    try Self.atomicLinkBackup(
+                        from: url,
+                        to: url.appendingPathExtension("bak")
+                    )
+                } catch {
+                    try Self.atomicWrite(
+                        committed,
+                        to: url.appendingPathExtension("bak")
+                    )
+                }
+                lastBackup = committed
+            }
+            try Self.atomicWrite(data, to: url)
+            var cache: (size: Int64, modified: Date, data: Data)?
+            if let stat = Self.diskStat(fileURL: url),
+               stat.size == Int64(data.count) {
+                cache = (
+                    size: stat.size, modified: stat.modified,
+                    data: data
+                )
+            }
+            return PersistOutcome(
+                success: true, cache: cache,
+                lastBackup: lastBackup
+            )
+        } catch {
+            return PersistOutcome(
+                success: false, cache: cachedBefore,
+                lastBackup: lastBackup
+            )
+        }
     }
 
     /// Atomically points `url` at the same inode as `source`
@@ -1273,7 +1410,14 @@ final class WorkflowStore: ObservableObject {
         // Unchecked no-op: skip persist entirely (old behaviour).
         // Checked no-op: still verify durability via persist().
         guard changed || forcePersist else { return (run, true) }
-        return (run, persist())
+        if forcePersist {
+            return (run, persist())
+        }
+        // Non-critical transition: coalesced async persist
+        // instead of blocking the main actor on encode +
+        // rotation + fsync per progress tick.
+        schedulePersistAsync()
+        return (run, true)
     }
 
     /// Returns whether the mutation is durably persisted (false

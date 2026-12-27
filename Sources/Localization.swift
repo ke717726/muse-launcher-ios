@@ -85,10 +85,6 @@ enum L10n {
             zh: "页面加载失败",
             en: "Page failed to load"
         ),
-        "load_blocked_proxy": Entry(
-            zh: "代理不可用，已阻止加载（不会改走直连）",
-            en: "Proxy unavailable; loading blocked (no direct fallback)"
-        ),
         "load_blocked_cookie": Entry(
             zh: "Cookie 未就绪，已阻止加载",
             en: "Cookies are not ready; loading blocked"
@@ -100,8 +96,8 @@ enum L10n {
         // Downloads
         "download_failed": Entry(zh: "下载失败", en: "Download failed"),
         "download_blocked": Entry(
-            zh: "当前账号加载被阻止（代理不可用或 Cookie 未就绪），已取消下载，不会改走直连。",
-            en: "This account's loading is blocked (proxy unavailable or cookies not ready); the download was cancelled instead of going direct."
+            zh: "当前账号加载被阻止（Cookie 未就绪），已取消下载。",
+            en: "This account's loading is blocked (cookies not ready); the download was cancelled."
         ),
         "download_too_large": Entry(
             zh: "文件超过 32MB，无法通过此方式保存到本地。",
@@ -269,79 +265,6 @@ enum L10n {
         "export_saved": Entry(zh: "已保存到文件。", en: "Saved to Files."),
         "export_save_failed": Entry(zh: "保存失败，文件未保存。请重试或用下方分享按钮。", en: "Save failed; the file was not saved. Retry or use the share button below."),
         "password_too_long": Entry(zh: "密码过长，最多 1024 个字符", en: "Password is too long (max 1024 characters)"),
-        "proxy": Entry(zh: "每账号代理", en: "Per-account proxy"),
-        "force_proxy": Entry(zh: "强制代理（无代理时阻止加载）", en: "Force proxy (block loading without one)"),
-        // Per-account proxy
-        "proxy_enabled": Entry(zh: "启用代理", en: "Use proxy"),
-        "proxy_scheme": Entry(zh: "协议", en: "Protocol"),
-        "proxy_host": Entry(zh: "主机", en: "Host"),
-        "proxy_port": Entry(zh: "端口", en: "Port"),
-        "proxy_username": Entry(zh: "用户名", en: "Username"),
-        "proxy_password": Entry(zh: "密码", en: "Password"),
-        "proxy_password_filled": Entry(zh: "密码已填（%@ 位）", en: "Password filled (%@ characters)"),
-        "proxy_invalid": Entry(zh: "代理配置无效，请检查主机和端口", en: "Invalid proxy configuration; check host and port"),
-        "proxy_test": Entry(zh: "测试代理", en: "Test proxy"),
-        "proxy_note": Entry(
-            zh: "代理只对这个账号生效，保存后该账号页面会重建。密码保存在系统钥匙串，不写入账号文件；导出加密凭证时会包含代理账密。代理不可用时不会自动改走直连。HTTPS 指与代理服务器之间使用 TLS。开启强制代理后，无可用代理时页面会被阻止、绝不直连。",
-            en: "The proxy applies to this account only; saving rebuilds its page. The password is kept in the Keychain, not the account file, and is included in encrypted credential exports. If the proxy is unreachable the app will not silently go direct. HTTPS means TLS to the proxy server. With force proxy on, the page is blocked when no usable proxy is configured and never goes direct."
-        ),
-        "proxy_password_save_failed": Entry(zh: "代理密码保存到钥匙串失败，请重试", en: "Failed to save the proxy password to the Keychain; please retry"),
-        "proxy_invalid_imported": Entry(zh: "导入文件中有无效的代理配置，该账号已按强制代理阻止加载（不会直连），请编辑代理后重试", en: "The import contained an invalid proxy configuration; that account is blocked under force proxy (no direct fallback). Edit its proxy and retry"),
-        "proxy_on": Entry(zh: "代理开", en: "Proxy on"),
-        "proxy_off": Entry(zh: "代理关", en: "Proxy off"),
-        "edit_proxy": Entry(zh: "编辑代理", en: "Edit proxy"),
-        "proxy_link_placeholder": Entry(
-            zh: "粘贴代理链接 socks5://user:pass@host:port",
-            en: "Paste a proxy link: socks5://user:pass@host:port"
-        ),
-        "proxy_import_link": Entry(zh: "从链接导入", en: "Import from link"),
-        "proxy_link_error_empty": Entry(zh: "链接为空，先粘贴代理链接", en: "The link is empty; paste a proxy link first"),
-        "proxy_link_error_too_long": Entry(zh: "链接太长，不是有效的代理链接", en: "The link is too long to be a proxy link"),
-        "proxy_link_error_whitespace": Entry(zh: "链接里有空格或换行，删掉后再导入", en: "The link contains spaces or line breaks; remove them and retry"),
-        "proxy_link_error_scheme": Entry(
-            zh: "协议 %@ 不支持，只支持 http / https / socks5",
-            en: "Protocol %@ is not supported; use http, https, or socks5"
-        ),
-        "proxy_link_error_missing_host": Entry(zh: "链接里缺少主机地址", en: "The link is missing the host address"),
-        "proxy_link_error_invalid_host": Entry(
-            zh: "主机地址无效，检查域名或 IP（IPv6 要用 [ ] 包住）",
-            en: "Invalid host; check the domain or IP (wrap IPv6 in [ ])"
-        ),
-        "proxy_link_error_invalid_port": Entry(zh: "端口不是数字，检查冒号后的端口", en: "The port is not a number; check the part after the colon"),
-        "proxy_link_error_port_range": Entry(zh: "端口超出范围，应在 1–65535 之间", en: "The port is out of range; it must be 1-65535"),
-        "proxy_link_error_username_encoding": Entry(
-            zh: "用户名里的 % 编码无效，检查转义写法",
-            en: "Invalid % encoding in the username; check the escapes"
-        ),
-        "proxy_link_error_password_encoding": Entry(
-            zh: "密码里的 % 编码无效，检查转义写法",
-            en: "Invalid % encoding in the password; check the escapes"
-        ),
-        "proxy_link_error_path": Entry(
-            zh: "链接不能带路径、参数或 # 片段，只保留到端口为止",
-            en: "The link must not contain a path, query, or # fragment; keep only up to the port"
-        ),
-        "proxy_link_imported": Entry(
-            zh: "已导入 %@，点测试验证",
-            en: "Imported %@; tap Test to verify"
-        ),
-        "proxy_stage_tcp_ok": Entry(zh: "① 代理端口连通 ✓", en: "① Proxy port reachable ✓"),
-        "proxy_stage_tcp_failed": Entry(zh: "① 代理端口不通 ✗", en: "① Proxy port unreachable ✗"),
-        "proxy_stage_direct": Entry(zh: "① 直连（无代理）", en: "① Direct (no proxy)"),
-        "proxy_stage_exit_ip": Entry(zh: "② 出口 IP %@ · %@ ms ✓", en: "② Exit IP %@ · %@ ms ✓"),
-        "proxy_stage_exit_ip_failed": Entry(zh: "② 出口 IP 失败（%@）✗", en: "② Exit IP failed (%@) ✗"),
-        "proxy_stage_muse_ok": Entry(zh: "③ muse.ai 可达 ✓", en: "③ muse.ai reachable ✓"),
-        "proxy_stage_muse_failed": Entry(zh: "③ muse.ai 不可达 ✗", en: "③ muse.ai unreachable ✗"),
-        "proxy_stage_webview_exit_ip": Entry(zh: "④ WebView 出口 IP %@ ✓", en: "④ WebView exit IP %@ ✓"),
-        "proxy_stage_webview_exit_ip_failed": Entry(zh: "④ WebView 出口 IP 失败（%@）✗", en: "④ WebView exit IP failed (%@) ✗"),
-        "proxy_socks_credential_too_long": Entry(zh: "SOCKS5 用户名/密码超过 255 字节，无法保存，请缩短后重试", en: "SOCKS5 username/password exceeds 255 bytes and cannot be saved; shorten it and retry"),
-        "proxy_socks_username_required": Entry(zh: "SOCKS5 填了密码就必须填用户名，无法保存", en: "SOCKS5 requires a username when a password is set; cannot save"),
-        "proxy_health_summary": Entry(zh: "代理健康：成功率 %@（%d/%d），平均延迟 %@ ms，连续失败 %d 次", en: "Proxy health: %@ success (%d/%d), avg latency %@ ms, %d consecutive failures"),
-        "proxy_health_suggest_https": Entry(zh: "建议：SOCKS 域名 CONNECT 超时，疑似路径丢弃明文域名流量；改用 HTTPS CONNECT 入口，或把 SOCKS 主机填为 IP。不会自动改走直连。", en: "Suggestion: SOCKS domain CONNECT timed out; the path may drop clear-text-domain flows. Use an HTTPS CONNECT entry or an IP-literal SOCKS host. No direct fallback is used."),
-        "proxy_health_suggest_auth": Entry(zh: "建议：代理认证失败，检查用户名/密码是否与服务商一致。不会自动改走直连。", en: "Suggestion: proxy authentication failed; check the username/password. No direct fallback is used."),
-        "proxy_health_suggest_tcp": Entry(zh: "建议：代理端口不通，检查主机/端口与当前网络是否可达该入口。不会自动改走直连。", en: "Suggestion: the proxy port is unreachable; check host/port and network reachability. No direct fallback is used."),
-        "proxy_health_suggest_webview": Entry(zh: "建议：系统出口正常但 WebView 出口失败，重试或重建页面；仍失败请换代理协议入口。不会自动改走直连。", en: "Suggestion: system egress works but the WebView path failed; retry/rebuild, or switch proxy protocol entry. No direct fallback is used."),
-        "proxy_health_suggest_generic": Entry(zh: "建议：在编辑代理里重新测试，按阶段结果换协议入口（HTTPS CONNECT 通常更稳）。不会自动改走直连。", en: "Suggestion: re-test in Edit Proxy and switch protocol entry per the stage results (HTTPS CONNECT is usually steadier). No direct fallback is used."),
         // Task board
         "task_board": Entry(zh: "任务面板", en: "Task board"),
         "task_board_enabled": Entry(zh: "启用任务面板", en: "Enable task board"),
@@ -653,7 +576,7 @@ enum L10n {
         "workflow_capability_code": Entry(zh: "代码", en: "Code"),
         "workflow_capability_image_gen": Entry(zh: "生图", en: "Image gen"),
         "workflow_capability_video_gen": Entry(zh: "生视频", en: "Video gen"),
-        // MARK: - 1.5.7 (47) feature pack (A1-A9/B1-B8/C1-C5)
+        // MARK: - 1.5.7 (49) feature pack (A1-A9/B1-B8/C1-C5)
         // FeatureWeb
         "feature_desktop_ua": Entry(zh: "桌面版网页（桌面 UA）", en: "Desktop site (desktop user agent)"),
         "feature_desktop_ua_note": Entry(zh: "开启后以桌面 Safari 的身份加载页面，布局可能变为桌面版；切换会刷新当前页面。", en: "Loads pages as desktop Safari; the layout may switch to the desktop version. Toggling reloads the current page."),

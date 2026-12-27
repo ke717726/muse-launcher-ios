@@ -60,7 +60,8 @@ final class TaskBoardStore: ObservableObject {
     func refresh(accounts: [Account], activatedIDs: Set<UUID>,
                  webViewStore: WebViewStore, showSpinner: Bool = false) async {
         guard !refreshInFlight else { return }
-        if KeyboardActivityCenter.shared.isVisible, !showSpinner { return }
+        if KeyboardActivityCenter.shared.isBusyForPageWork,
+           !showSpinner { return }
         refreshInFlight = true
         if showSpinner, !isRefreshing { isRefreshing = true }
         defer {
@@ -102,7 +103,23 @@ final class TaskBoardStore: ObservableObject {
                 }
                 continue
             }
-            let snapshot = await Self.probe(webView: webView, account: account)
+            // Re-check inside the loop: the keyboard can rise
+            // while an earlier account's probe is awaited, and
+            // probing the remaining accounts (DOM snapshot JS
+            // per account) then competes with typing. Stop
+            // here; unprobed accounts keep their previous
+            // snapshot in nextSnapshots, and the next poll
+            // after the keyboard hides picks them up. A manual
+            // refresh (showSpinner) is the user explicitly
+            // asking, so it runs through.
+            if !showSpinner,
+               KeyboardActivityCenter.shared.isBusyForPageWork {
+                break
+            }
+            let snapshot = await Self.probe(
+                webView: webView, account: account,
+                allowDuringKeyboard: showSpinner
+            )
             if let item = recordTransition(snapshot) {
                 newHistoryItems.append(item)
             }
@@ -210,7 +227,10 @@ final class TaskBoardStore: ObservableObject {
         }
     }
 
-    private static func probe(webView: WKWebView, account: Account) async -> AccountTaskSnapshot {
+    private static func probe(
+        webView: WKWebView, account: Account,
+        allowDuringKeyboard: Bool = false
+    ) async -> AccountTaskSnapshot {
         func unknown() -> AccountTaskSnapshot {
             AccountTaskSnapshot(
                 accountID: account.id,
@@ -246,7 +266,12 @@ final class TaskBoardStore: ObservableObject {
         // first snapshot after installation may still be
         // approximate, as before.
         var object = await readSnapshot()
-        if object == nil {
+        // Keyboard rose during the snapshot read: do not
+        // evaluate the large probe start script under typing;
+        // the next poll installs it.
+        if object == nil,
+           allowDuringKeyboard
+               || !KeyboardActivityCenter.shared.isBusyForPageWork {
             _ = await Self.evaluateStringWithTimeout(
                 InjectedScripts.taskProbeStartScript, in: webView
             )

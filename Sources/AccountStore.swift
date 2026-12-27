@@ -37,17 +37,19 @@ final class AccountStore: ObservableObject {
     /// keep-alive, which iOS does not allow for web views.
     @Published private(set) var autoApproveLevel: Int = 0
     @Published private(set) var loginStates: [UUID: LoginState] = [:]
+    /// Latest login-state probe token per account. A probe
+    /// result is applied only while its token is still the
+    /// account's current one, so a slow sweep/refresh started
+    /// before an account switch (or before pending cookies
+    /// landed) cannot overwrite a newer result with a stale
+    /// loggedOut and flash the A8 prompt.
+    private var loginStateProbeTokens: [UUID: UUID] = [:]
     @Published private(set) var workGroups: [WorkGroup] = []
     @Published private(set) var mergedThreads: [MergedThreadRecord] = []
     @Published private(set) var taskBoardEnabled: Bool = false
     /// Liquid Glass styling (iOS 26+). Default on; turning it off
     /// falls back to material surfaces everywhere.
     @Published private(set) var liquidGlassEnabled: Bool = true
-    /// Bumped whenever a proxy endpoint, password or forceProxy
-    /// flag changes, so the UI can tear down live web views built
-    /// with the old configuration. A forceProxy-only toggle must
-    /// still tear down a live direct page (fail closed).
-    @Published private(set) var proxyRevision: Int = 0
     @Published var recoveryNotice: String?
     @Published private(set) var loadFailure: String?
     @Published var saveError: String?
@@ -76,6 +78,11 @@ final class AccountStore: ObservableObject {
     /// (onAppear + import + list-open could all fire together).
     private var loginStatesRefreshInFlight = false
     private var loginStatesRefreshQueued = false
+    private var loginStatesRefreshQueuedForce = false
+    /// Last probe time per account, for refreshLoginStates
+    /// throttling: a full cookie-store sweep of every account
+    /// on every list-open/foreground was the expensive path.
+    private var lastLoginProbeAt: [UUID: Date] = [:]
 
     private let fileManager = FileManager.default
     /// Resolved once: this was a computed property, so every
@@ -186,6 +193,29 @@ final class AccountStore: ObservableObject {
         // with the empty placeholder. That data-safety risk
         // outweighs shaving a bounded one-off parse at launch.
         load()
+        // Compat cleanup (proxy feature removed in 1.5.7 (48)):
+        // delete the per-account proxy passwords and the proxy
+        // fingerprint key an older build stored in the Keychain,
+        // and drop its health records, so no proxy secret or
+        // state lingers until uninstall. Off the main actor
+        // (Keychain can stall launch); a failure simply retries
+        // next launch, and account deletion clears its own item
+        // too. Old accounts.json proxy fields are ignored on
+        // read and dropped on the next write.
+        UserDefaults.standard.removeObject(forKey: "ml.proxyHealth.v1")
+        let loadedAccountIDs = accounts.map(\.id)
+        Task.detached(priority: .utility) {
+            for accountID in loadedAccountIDs {
+                KeychainHelper.delete(
+                    account: accountID.uuidString,
+                    service: "com.misskey24.muselauncher.proxy-passwords"
+                )
+            }
+            KeychainHelper.delete(
+                account: "v1",
+                service: "com.misskey24.muselauncher.fingerprint-key"
+            )
+        }
         // B1/C5: refresh the cold-start snapshot from the
         // just-loaded state (also the upgrade path: the App
         // Intent entity query reads only this snapshot).
@@ -277,12 +307,6 @@ final class AccountStore: ObservableObject {
         var mergedThreadsRawFallback: String?
         var taskBoardEnabled: Bool
         var liquidGlassEnabled: Bool
-        /// Legacy embedded proxy passwords for accounts in this
-        /// state, migrated to the Keychain only in apply() --
-        /// parsing a backup/list_prev must never write
-        /// credentials for accounts that are not finally
-        /// adopted (deleted accounts, main record wins, ...).
-        var legacyProxyPasswords: [UUID: String] = [:]
     }
 
     private func persistLightweightCurrentID(_ id: UUID?) {
@@ -432,9 +456,6 @@ final class AccountStore: ObservableObject {
                     break
                 }
                 state.accounts.append(account)
-                if let password = candidate.legacyProxyPasswords[account.id] {
-                    state.legacyProxyPasswords[account.id] = password
-                }
                 state.missingAccountIDs.remove(account.id)
                 merged += 1
             }
@@ -518,9 +539,6 @@ final class AccountStore: ObservableObject {
         nextSeq = state.nextSeq
         themeMode = state.themeMode
         languageMode = state.languageMode
-        // After languageMode lands, so a failure message is in
-        // the stored language.
-        migrateLegacyProxyPasswords(state.legacyProxyPasswords)
         autoApproveLevel = state.autoApproveLevel
         lastUpdateCheckAt = state.lastUpdateCheckAt
         pendingListPrev = state.listPrev
@@ -560,10 +578,8 @@ final class AccountStore: ObservableObject {
         var hasUnrecoverableMissing = false
         var recoveredMissingAccounts = false
         var loadedAccounts: [Account]
-        var legacyProxyPasswords: [UUID: String] = [:]
 
         if var parsed = parseAccountList(listString) {
-            legacyProxyPasswords = parsed.legacyProxyPasswords
             skipped = parsed.skippedEntries
             // Incomplete main list: merge back only the accounts
             // provably missing from it (IDs in the raw list that
@@ -581,10 +597,6 @@ final class AccountStore: ObservableObject {
                         break
                     }
                     parsed.accounts.append(account)
-                    if let password = prevParsed
-                        .legacyProxyPasswords[account.id] {
-                        legacyProxyPasswords[account.id] = password
-                    }
                     parsed.missingAccountIDs.remove(account.id)
                     recoveredMissingAccounts = true
                 }
@@ -600,7 +612,6 @@ final class AccountStore: ObservableObject {
             // rollback is safe). Its own incompleteness, if any,
             // still freezes rotation via the flags below.
             loadedAccounts = recovered.accounts
-            legacyProxyPasswords = recovered.legacyProxyPasswords
             missingAccountIDs = recovered.missingAccountIDs
             hasUnrecoverableMissing = recovered.hasUnrecoverableMissing
             listCorrupt = listString
@@ -675,20 +686,12 @@ final class AccountStore: ObservableObject {
             workGroupsRawFallback: decodedGroups.rawFallback,
             mergedThreadsRawFallback: decodedThreads.rawFallback,
             taskBoardEnabled: root["taskBoardEnabled"] as? Bool ?? false,
-            liquidGlassEnabled: root["liquidGlassEnabled"] as? Bool ?? true,
-            legacyProxyPasswords: legacyProxyPasswords.filter {
-                id, _ in loadedAccounts.contains { $0.id == id }
-            }
+            liquidGlassEnabled: root["liquidGlassEnabled"] as? Bool ?? true
         )
     }
 
     private struct ParsedAccountList {
         var accounts: [Account] = []
-        /// Legacy embedded passwords for the adopted entries in
-        /// this parse only; the caller decides which of these
-        /// accounts are finally adopted before any Keychain
-        /// write happens (see apply()).
-        var legacyProxyPasswords: [UUID: String] = [:]
         var skippedEntries = false
         /// Raw IDs that were not adopted (invalid entry or past
         /// the cap); recoverable by ID from a backup.
@@ -734,11 +737,6 @@ final class AccountStore: ObservableObject {
                let name = object["name"] as? String,
                !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 adoptedRawByID[id] = object
-                let decodedProxy = Self.decodeStoredProxy(object)
-                if !decodedProxy.legacyPassword.isEmpty {
-                    parsed.legacyProxyPasswords[id] =
-                        decodedProxy.legacyPassword
-                }
                 if parsed.missingAccountIDs.remove(id) != nil {
                     // An earlier invalid copy of this account was
                     // dropped; its content is unrecoverable even
@@ -774,10 +772,12 @@ final class AccountStore: ObservableObject {
                         (object["colorHex"] as? String ?? AccountPalette.colors[0])
                             .prefix(16)
                     ),
+                    // Unknown keys in legacy records (fields
+                    // of removed features, e.g. proxy) are
+                    // simply not read here and drop out on the
+                    // next write.
                     tags: Array((object["tags"] as? [String] ?? [])
-                        .prefix(20).map { String($0.prefix(32)) }),
-                    proxySettings: decodedProxy.settings,
-                    forceProxy: decodedProxy.forceProxy
+                        .prefix(20).map { String($0.prefix(32)) })
                 ))
                 continue
             }
@@ -802,95 +802,6 @@ final class AccountStore: ObservableObject {
             }
         }
         return parsed
-    }
-
-    /// Strictly-typed stored-proxy decode for one raw account
-    /// object, funnelling into the shared verdict
-    /// (ProxySettings.decodeStored) so this path and Account's
-    /// Codable init cannot drift. Type checks are exact: a
-    /// JSON true is not a port, a JSON 1 is not forceProxy, a
-    /// non-integral number is not a port, null is corruption,
-    /// not absence. Pure: no Keychain writes here (legacy
-    /// password migration happens in apply(), adopted only).
-    private static func decodeStoredProxy(
-        _ object: [String: Any]
-    ) -> StoredProxyDecoding {
-        func stringField(_ key: String) -> StoredProxyField<String> {
-            guard let raw = object[key] else { return .absent }
-            if let value = raw as? String { return .value(value) }
-            return .corrupt
-        }
-        func boolField(_ key: String) -> StoredProxyField<Bool> {
-            guard let raw = object[key] else { return .absent }
-            // NSNumber bridges both JSON booleans and numbers;
-            // only a real CFBoolean counts as a Bool.
-            guard CFGetTypeID(raw as CFTypeRef)
-                    == CFBooleanGetTypeID(),
-                  let number = raw as? NSNumber else {
-                return .corrupt
-            }
-            return .value(number.boolValue)
-        }
-        func intField(_ key: String) -> StoredProxyField<Int> {
-            guard let raw = object[key] else { return .absent }
-            guard CFGetTypeID(raw as CFTypeRef)
-                    != CFBooleanGetTypeID(),
-                  let number = raw as? NSNumber else {
-                return .corrupt
-            }
-            let double = number.doubleValue
-            guard double.isFinite, double == double.rounded(),
-                  double >= Double(Int.min),
-                  double <= Double(Int.max) else {
-                return .corrupt
-            }
-            return .value(number.intValue)
-        }
-        return ProxySettings.decodeStored(StoredProxyFields(
-            legacy: stringField("proxy"),
-            scheme: stringField("proxyScheme"),
-            host: stringField("proxyHost"),
-            port: intField("proxyPort"),
-            username: stringField("proxyUsername"),
-            forceProxy: boolField("forceProxy")
-        ))
-    }
-
-    /// Moves legacy embedded proxy passwords into the Keychain
-    /// for finally-adopted accounts only, and only into an
-    /// empty slot (a backup/list_prev password must never
-    /// overwrite a newer one). A failed write -- or an
-    /// unreadable slot we therefore cannot safely overwrite --
-    /// fails the account closed (forceProxy) with a visible
-    /// error instead of silently running without its
-    /// credential or going direct.
-    private func migrateLegacyProxyPasswords(
-        _ passwords: [UUID: String]
-    ) {
-        guard !passwords.isEmpty else { return }
-        var failed = false
-        for index in accounts.indices {
-            let id = accounts[index].id
-            guard let password = passwords[id], !password.isEmpty,
-                  accounts[index].proxySettings != nil else {
-                continue
-            }
-            switch ProxyCredentialStore.passwordState(for: id) {
-            case .present:
-                continue // newer Keychain value wins
-            case .absent:
-                if !ProxyCredentialStore.setPassword(password, for: id) {
-                    accounts[index].forceProxy = true
-                    failed = true
-                }
-            case .unreadable:
-                accounts[index].forceProxy = true
-                failed = true
-            }
-        }
-        if failed {
-            saveError = t("proxy_password_save_failed")
-        }
     }
 
     /// Tolerant per-entry decoders: one damaged group/thread
@@ -1115,7 +1026,7 @@ final class AccountStore: ObservableObject {
         includeListCorrupt: Bool = true
     ) -> (data: Data, list: String)? {
         let inner: [[String: Any]] = input.accounts.map { account in
-            var entry: [String: Any] = [
+            let entry: [String: Any] = [
                 "id": account.id.uuidString,
                 "seq": NSNumber(value: account.seq),
                 "name": account.name,
@@ -1126,17 +1037,8 @@ final class AccountStore: ObservableObject {
                 "avatarImageSource": account.avatarImageSource.rawValue,
                 "autoAvatarURLHash": account.autoAvatarURLHash ?? "",
                 "colorHex": account.colorHex,
-                // Sanitized URL only; password is in the Keychain.
-                "proxy": account.proxy,
-                "forceProxy": account.forceProxy,
                 "tags": account.tags
             ]
-            if let settings = account.proxySettings {
-                entry["proxyScheme"] = settings.scheme.rawValue
-                entry["proxyHost"] = settings.host
-                entry["proxyPort"] = NSNumber(value: settings.port)
-                entry["proxyUsername"] = settings.username
-            }
             return entry
         }
         guard let innerData = try? JSONSerialization.data(withJSONObject: inner),
@@ -1236,6 +1138,304 @@ final class AccountStore: ObservableObject {
         }
     }
 
+    struct CommitOutcome {
+        var success: Bool
+        var serializedData: Data?
+        var serializedList: String?
+        var droppedListCorrupt: Bool
+        var droppedListPrev: Bool
+        var updatedListPrev: String??
+        var cache: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
+        var lastRotated: Data?
+    }
+
+    /// The commit IO core (disk snapshot read + serialize +
+    /// backup rotation + atomic write), callable synchronously
+    /// (manual paths: publish-on-success confirmation) or
+    /// asynchronously on ioQueue (automatic paths: identity /
+    /// avatar / settings / thread-scan, where blocking the
+    /// main actor on fsync hitched typing and toggles).
+    /// Ordering is the serial queue's either way: an async
+    /// write enqueued before a manual commit lands first, and
+    /// the manual write (capturing newer memory) lands after.
+    private nonisolated static func performCommitIO(
+        input: SerializeInput,
+        mainURL: URL,
+        backupURLs: [URL],
+        cachedBefore: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?,
+        rotatedBefore: Data?,
+        listPrevBefore: String?,
+        frozen: Bool,
+        clearBackupFreeze: Bool,
+        allowLoadFailureOverwrite: Bool
+    ) -> CommitOutcome {
+        let (diskMain, cacheAfterRead) = Self.diskMainSnapshot(
+            mainFileURL: mainURL, cached: cachedBefore
+        )
+        var listPrev = listPrevBefore
+        var updatedListPrev: String?? = nil
+        if !frozen, !clearBackupFreeze,
+           let diskMain, diskMain.isComplete {
+            listPrev = diskMain.list
+            updatedListPrev = diskMain.list
+        }
+        var droppedListCorrupt = false
+        var droppedListPrev = false
+        var serialized = Self.serializeState(
+            input, listPrev: listPrev
+        )
+        if let current = serialized,
+           current.data.count > Self.maxAccountsFileSize {
+            droppedListCorrupt = true
+            serialized = Self.serializeState(
+                input, listPrev: listPrev,
+                includeListCorrupt: false
+            )
+        }
+        if let current = serialized,
+           current.data.count > Self.maxAccountsFileSize {
+            droppedListPrev = true
+            serialized = Self.serializeState(
+                input, listPrev: listPrev,
+                includeListPrev: false,
+                includeListCorrupt: false
+            )
+        }
+        guard let serialized,
+              serialized.data.count <= Self.maxAccountsFileSize
+        else {
+            return CommitOutcome(
+                success: false, serializedData: nil,
+                serializedList: nil,
+                droppedListCorrupt: droppedListCorrupt,
+                droppedListPrev: droppedListPrev,
+                updatedListPrev: updatedListPrev,
+                cache: cacheAfterRead,
+                lastRotated: rotatedBefore
+            )
+        }
+        var lastRotated = rotatedBefore
+        do {
+            if diskMain?.data != serialized.data {
+                if !frozen, !allowLoadFailureOverwrite,
+                   let diskMain, diskMain.isComplete {
+                    lastRotated = try Self.rotateBackups(
+                        replacingWith: diskMain.data,
+                        mainFileURL: mainURL,
+                        backupFileURLs: backupURLs,
+                        lastRotatedMainData: lastRotated
+                    )
+                }
+                try Self.atomicWrite(
+                    serialized.data, to: mainURL
+                )
+            }
+        } catch {
+            return CommitOutcome(
+                success: false, serializedData: nil,
+                serializedList: nil,
+                droppedListCorrupt: droppedListCorrupt,
+                droppedListPrev: droppedListPrev,
+                updatedListPrev: updatedListPrev,
+                cache: cacheAfterRead,
+                lastRotated: lastRotated
+            )
+        }
+        var cache = cacheAfterRead
+        if let stat = Self.diskMainStat(mainFileURL: mainURL),
+           stat.size == serialized.data.count {
+            cache = (
+                size: stat.size, modified: stat.modified,
+                snapshot: DiskMainSnapshot(
+                    data: serialized.data,
+                    list: serialized.list, isComplete: true
+                )
+            )
+        } else {
+            cache = nil
+        }
+        return CommitOutcome(
+            success: true,
+            serializedData: serialized.data,
+            serializedList: serialized.list,
+            droppedListCorrupt: droppedListCorrupt,
+            droppedListPrev: droppedListPrev,
+            updatedListPrev: updatedListPrev,
+            cache: cache,
+            lastRotated: lastRotated
+        )
+    }
+
+    /// Bumped by every commit (sync or async flush). An async
+    /// outcome whose generation was superseded must not
+    /// publish its cache/listPrev over the newer commit's.
+    private var commitGeneration = 0
+    private var pendingAutoCommit: Task<Void, Never>?
+    /// Replaced avatar files awaiting a successful write that
+    /// no longer references them before deletion.
+    private var pendingAvatarCleanups: [String] = []
+    /// Per-account auto-avatar generation: each applyAutoAvatar
+    /// call (and each manual avatar change) bumps it, so a
+    /// slow older fetch landing after a newer one -- or after
+    /// the user picked/restored/removed an avatar -- cannot
+    /// overwrite the newer state with a stale image.
+    private var autoAvatarGenerations: [UUID: Int] = [:]
+
+    /// Coalesced asynchronous commit for automatic paths.
+    /// The change is already published to memory by the
+    /// caller; this only persists. The flush captures memory
+    /// at fire time (never a stale candidate, so it cannot
+    /// resurrect a deleted account), and any manual commit in
+    /// the meantime serializes the same state and cancels it.
+    /// Trade-off, automatic data only (detected identity,
+    /// auto avatar, settings, scan records -- all
+    /// rediscoverable/re-settable): killing the app inside
+    /// the window loses the last change; a failed write sets
+    /// saveError and the next commit retries current memory.
+    private func scheduleAutoCommit(delayNanoseconds: UInt64) {
+        pendingAutoCommit?.cancel()
+        pendingAutoCommit = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingAutoCommit = nil
+            self.flushAutoCommit()
+        }
+    }
+
+    private func flushAutoCommit() {
+        guard loadFailure == nil,
+              accounts.count <= Self.maxStoredAccounts else {
+            return
+        }
+        let frozen = backupRotationFrozen
+        let input = SerializeInput(
+            accounts: accounts,
+            selectedID: selectedAccountID,
+            nextSeq: nextSeq,
+            themeRaw: themeMode.rawValue,
+            languageRaw: languageMode.rawValue,
+            autoApproveLevel: autoApproveLevel,
+            taskBoardEnabled: taskBoardEnabled,
+            liquidGlassEnabled: liquidGlassEnabled,
+            lastUpdateCheckAt: lastUpdateCheckAt,
+            groups: pendingWorkGroupsRaw == nil ? workGroups : nil,
+            groupsRaw: pendingWorkGroupsRaw,
+            threads: pendingMergedThreadsRaw == nil
+                ? mergedThreads : nil,
+            threadsRaw: pendingMergedThreadsRaw,
+            listCorrupt: pendingListCorrupt,
+            backupFreeze: frozen
+        )
+        commitGeneration += 1
+        let generation = commitGeneration
+        let mainURL = mainFileURL
+        let backupURLs = backupFileURLs
+        let cachedBefore = cachedDiskMain
+        let rotatedBefore = lastRotatedMainData
+        let listPrevBefore = pendingListPrev
+        let selectedAtCapture = selectedAccountID
+        // Capture-time fences: work scheduled AFTER this
+        // capture (a thread-scan flush, an avatar cleanup for
+        // a switch this write does not carry) must not be
+        // cancelled/drained by this write's outcome -- the
+        // scan records would never persist, and the avatar
+        // file the on-disk main still references would be
+        // deleted under it.
+        let threadScanGenerationAtCapture = threadScanCommitGeneration
+        let avatarCleanupCountAtCapture = pendingAvatarCleanups.count
+        Self.ioQueue.async { [weak self] in
+            let outcome = Self.performCommitIO(
+                input: input,
+                mainURL: mainURL,
+                backupURLs: backupURLs,
+                cachedBefore: cachedBefore,
+                rotatedBefore: rotatedBefore,
+                listPrevBefore: listPrevBefore,
+                frozen: frozen,
+                clearBackupFreeze: false,
+                allowLoadFailureOverwrite: false
+            )
+            DispatchQueue.main.async {
+                guard let self else { return }
+                MainActor.assumeIsolated {
+                    self.applyAutoCommitOutcome(
+                        outcome,
+                        generation: generation,
+                        selectedAtCapture: selectedAtCapture,
+                        threadScanGenerationAtCapture:
+                            threadScanGenerationAtCapture,
+                        avatarCleanupCountAtCapture:
+                            avatarCleanupCountAtCapture
+                    )
+                }
+            }
+        }
+    }
+
+    private func applyAutoCommitOutcome(
+        _ outcome: CommitOutcome,
+        generation: Int,
+        selectedAtCapture: UUID?,
+        threadScanGenerationAtCapture: Int,
+        avatarCleanupCountAtCapture: Int
+    ) {
+        // Superseded by a newer commit: its outcome owns the
+        // caches and the disk state; publish nothing stale.
+        guard generation == commitGeneration else { return }
+        if let updatedListPrev = outcome.updatedListPrev {
+            pendingListPrev = updatedListPrev
+        }
+        cachedDiskMain = outcome.cache
+        lastRotatedMainData = outcome.lastRotated
+        guard outcome.success else {
+            saveError = t("save_failed")
+            return
+        }
+        if outcome.droppedListCorrupt {
+            pendingListCorrupt = nil
+        }
+        if outcome.droppedListPrev {
+            pendingListPrev = nil
+        }
+        // Only mirror the selection this write actually
+        // carried; if the user switched during the write, the
+        // lightweight override already holds the newer pick.
+        if selectedAccountID == selectedAtCapture {
+            persistLightweightCurrentID(selectedAtCapture)
+        }
+        if pendingLegacyCleanup {
+            removeLegacyMigrationKeys()
+        }
+        // Only the flush that already existed at capture is
+        // made redundant by this write; one scheduled during
+        // the IO carries records this write never saw.
+        if threadScanCommitGeneration
+            == threadScanGenerationAtCapture {
+            pendingThreadScanCommit?.cancel()
+            pendingThreadScanCommit = nil
+        }
+        scheduleColdStartSnapshot()
+        drainAvatarCleanups(limit: avatarCleanupCountAtCapture)
+    }
+
+    /// Deletes replaced avatar files no account references.
+    /// `limit` bounds the drain to the cleanups that existed
+    /// when the just-landed write was captured; later
+    /// cleanups wait for a write that carries their switch.
+    private func drainAvatarCleanups(limit: Int? = nil) {
+        let count = min(limit ?? pendingAvatarCleanups.count,
+                        pendingAvatarCleanups.count)
+        guard count > 0 else { return }
+        let pending = Array(pendingAvatarCleanups.prefix(count))
+        pendingAvatarCleanups.removeFirst(count)
+        for fileName in pending
+        where !accounts.contains(where: {
+            $0.avatarImageFileName == fileName
+        }) {
+            deleteAvatarImage(fileName: fileName)
+        }
+    }
+
     /// Persists a candidate state. The on-disk main file is rotated
     /// through the backup generations first, so a failed candidate never
     /// becomes the backup. Rotation (and the `list_prev` update) is
@@ -1324,116 +1524,19 @@ final class AccountStore: ObservableObject {
             listCorrupt: pendingListCorrupt,
             backupFreeze: frozen
         )
-        let mainURL = mainFileURL
-        let backupURLs = backupFileURLs
-        let cachedBefore = cachedDiskMain
-        let rotatedBefore = lastRotatedMainData
-        let listPrevBefore = pendingListPrev
-        struct CommitOutcome {
-            var success: Bool
-            var serializedData: Data?
-            var serializedList: String?
-            var droppedListCorrupt: Bool
-            var droppedListPrev: Bool
-            var updatedListPrev: String??
-            var cache: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
-            var lastRotated: Data?
-        }
+        commitGeneration += 1
         let outcome: CommitOutcome = Self.ioQueue.sync {
-            let (diskMain, cacheAfterRead) = Self.diskMainSnapshot(
-                mainFileURL: mainURL, cached: cachedBefore
-            )
-            var listPrev = listPrevBefore
-            var updatedListPrev: String?? = nil
-            if !frozen, !clearBackupFreeze,
-               let diskMain, diskMain.isComplete {
-                listPrev = diskMain.list
-                updatedListPrev = diskMain.list
-            }
-            var droppedListCorrupt = false
-            var droppedListPrev = false
-            var serialized = Self.serializeState(
-                input, listPrev: listPrev
-            )
-            if let current = serialized,
-               current.data.count > Self.maxAccountsFileSize {
-                droppedListCorrupt = true
-                serialized = Self.serializeState(
-                    input, listPrev: listPrev,
-                    includeListCorrupt: false
-                )
-            }
-            if let current = serialized,
-               current.data.count > Self.maxAccountsFileSize {
-                droppedListPrev = true
-                serialized = Self.serializeState(
-                    input, listPrev: listPrev,
-                    includeListPrev: false,
-                    includeListCorrupt: false
-                )
-            }
-            guard let serialized,
-                  serialized.data.count <= Self.maxAccountsFileSize
-            else {
-                return CommitOutcome(
-                    success: false, serializedData: nil,
-                    serializedList: nil,
-                    droppedListCorrupt: droppedListCorrupt,
-                    droppedListPrev: droppedListPrev,
-                    updatedListPrev: updatedListPrev,
-                    cache: cacheAfterRead,
-                    lastRotated: rotatedBefore
-                )
-            }
-            var lastRotated = rotatedBefore
-            do {
-                if diskMain?.data != serialized.data {
-                    if !frozen, !allowLoadFailureOverwrite,
-                       let diskMain, diskMain.isComplete {
-                        lastRotated = try Self.rotateBackups(
-                            replacingWith: diskMain.data,
-                            mainFileURL: mainURL,
-                            backupFileURLs: backupURLs,
-                            lastRotatedMainData: lastRotated
-                        )
-                    }
-                    try Self.atomicWrite(
-                        serialized.data, to: mainURL
-                    )
-                }
-            } catch {
-                return CommitOutcome(
-                    success: false, serializedData: nil,
-                    serializedList: nil,
-                    droppedListCorrupt: droppedListCorrupt,
-                    droppedListPrev: droppedListPrev,
-                    updatedListPrev: updatedListPrev,
-                    cache: cacheAfterRead,
-                    lastRotated: lastRotated
-                )
-            }
-            var cache = cacheAfterRead
-            if let stat = Self.diskMainStat(mainFileURL: mainURL),
-               stat.size == serialized.data.count {
-                cache = (
-                    size: stat.size, modified: stat.modified,
-                    snapshot: DiskMainSnapshot(
-                        data: serialized.data,
-                        list: serialized.list, isComplete: true
-                    )
-                )
-            } else {
-                cache = nil
-            }
-            return CommitOutcome(
-                success: true,
-                serializedData: serialized.data,
-                serializedList: serialized.list,
-                droppedListCorrupt: droppedListCorrupt,
-                droppedListPrev: droppedListPrev,
-                updatedListPrev: updatedListPrev,
-                cache: cache,
-                lastRotated: lastRotated
+            Self.performCommitIO(
+                input: input,
+                mainURL: mainFileURL,
+                backupURLs: backupFileURLs,
+                cachedBefore: cachedDiskMain,
+                rotatedBefore: lastRotatedMainData,
+                listPrevBefore: pendingListPrev,
+                frozen: frozen,
+                clearBackupFreeze: clearBackupFreeze,
+                allowLoadFailureOverwrite:
+                    allowLoadFailureOverwrite
             )
         }
         if let updatedListPrev = outcome.updatedListPrev {
@@ -1494,10 +1597,12 @@ final class AccountStore: ObservableObject {
         // stays scheduled and retries with the in-memory records.
         pendingThreadScanCommit?.cancel()
         pendingThreadScanCommit = nil
-        // Same for a coalesced settings persist: this write
-        // already serialized the current settings.
-        pendingSettingsPersist?.cancel()
-        pendingSettingsPersist = nil
+        // Same for a coalesced automatic commit (settings /
+        // identity / avatar): this write already serialized
+        // the current memory those paths published.
+        pendingAutoCommit?.cancel()
+        pendingAutoCommit = nil
+        drainAvatarCleanups()
         // B1/C5 snapshot follows every successful commit
         // (coalesced, off-main; settings/thread-scan commits
         // collapse into the same pending write).
@@ -1718,13 +1823,6 @@ final class AccountStore: ObservableObject {
 
     @discardableResult
     func addAccount(draft: AccountDraft) -> Account? {
-        // Store-level gate (the form also disables Save): an
-        // invalid proxy -- including a SOCKS5 credential that
-        // can never authenticate -- is never persisted.
-        guard draft.proxyIsValid else {
-            saveError = t("proxy_invalid")
-            return nil
-        }
         // Empty name field = automatic: default name for storage, the
         // detected email/phone takes over the display after sign-in.
         let customName = draft.trimmedName
@@ -1736,9 +1834,7 @@ final class AccountStore: ObservableObject {
             nameIsCustom: !customName.isEmpty,
             avatarText: String(draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)),
             colorHex: draft.colorHex,
-            tags: draft.parsedTags,
-            proxySettings: draft.draftProxySettings,
-            forceProxy: draft.forceProxy
+            tags: draft.parsedTags
         )
         if let imageData = draft.newAvatarImageData {
             account.avatarImageFileName = saveAvatarImage(
@@ -1751,40 +1847,19 @@ final class AccountStore: ObservableObject {
             account.avatarImageSource = .custom
             account.autoAvatarURLHash = nil
         }
-        // Keychain first, config second (same rule as
-        // updateAccount): committing the proxy endpoint before
-        // the password lands -- or keeping the account when the
-        // password write fails -- leaves a persisted account
-        // whose proxy silently runs without its credential.
-        let newPassword = draft.proxyEnabled ? draft.proxyPassword : ""
-        guard ProxyCredentialStore.setPassword(
-            newPassword, for: account.id
-        ) else {
-            saveError = t("proxy_password_save_failed")
-            if let fileName = account.avatarImageFileName {
-                deleteAvatarImage(fileName: fileName)
-            }
-            return nil
-        }
         var candidate = accounts
         candidate.append(account)
         guard commit(accounts: candidate, selectedID: account.id, nextSeq: min(nextSeq + 1, Self.maxSeq)) else {
-            ProxyCredentialStore.clearPassword(for: account.id)
             if let fileName = account.avatarImageFileName {
                 deleteAvatarImage(fileName: fileName)
             }
             return nil
         }
-        proxyRevision += 1
         return account
     }
 
     @discardableResult
     func updateAccount(draft: AccountDraft) -> Bool {
-        guard draft.proxyIsValid else {
-            saveError = t("proxy_invalid")
-            return false
-        }
         guard let id = draft.id,
               let index = accounts.firstIndex(where: { $0.id == id }) else {
             return false
@@ -1806,13 +1881,14 @@ final class AccountStore: ObservableObject {
         )
         account.colorHex = draft.colorHex
         account.tags = draft.parsedTags
-        let oldProxySettings = account.proxySettings
-        let oldForceProxy = account.forceProxy
-        let oldProxyPassword = ProxyCredentialStore.password(for: id)
-        account.proxySettings = draft.draftProxySettings
-        account.forceProxy = draft.forceProxy
-
         var newFileName: String?
+        if draft.newAvatarImageData != nil
+            || draft.restoreAutoAvatar || draft.removeAvatarImage {
+            // Manual avatar change supersedes any in-flight
+            // automatic fetch for this account.
+            autoAvatarGenerations[id] =
+                (autoAvatarGenerations[id] ?? 0) + 1
+        }
         if let imageData = draft.newAvatarImageData {
             newFileName = saveAvatarImage(
                 data: imageData,
@@ -1839,33 +1915,7 @@ final class AccountStore: ObservableObject {
         }
         candidate[index] = account
 
-        // Keychain first, config second: persisting the new
-        // proxy host while the Keychain still holds the old
-        // password would pair (and send) the old password to
-        // the new host on the next web-view rebuild, or after a
-        // kill in between. If the password cannot be written,
-        // nothing is persisted and the old pair stays intact.
-        let newPassword = draft.proxyEnabled ? draft.proxyPassword : ""
-        let passwordChanged = oldProxyPassword != newPassword
-        if passwordChanged,
-           !ProxyCredentialStore.setPassword(newPassword, for: id) {
-            saveError = t("proxy_password_save_failed")
-            if let newFileName {
-                deleteAvatarImage(fileName: newFileName)
-            }
-            return false
-        }
         guard commit(accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq) else {
-            // Roll the Keychain back so it matches the config
-            // still on disk. If even that fails, surface it
-            // instead of silently pairing the new password
-            // with the old host.
-            if passwordChanged,
-               !ProxyCredentialStore.setPassword(
-                   oldProxyPassword, for: id
-               ) {
-                saveError = t("proxy_password_save_failed")
-            }
             if let newFileName {
                 deleteAvatarImage(fileName: newFileName)
             }
@@ -1874,11 +1924,6 @@ final class AccountStore: ObservableObject {
         // Clean up the replaced/removed image only after a successful save.
         if let old = draft.existingAvatarImageFileName, old != account.avatarImageFileName {
             deleteAvatarImage(fileName: old)
-        }
-        if oldProxySettings != account.proxySettings
-            || passwordChanged
-            || oldForceProxy != account.forceProxy {
-            proxyRevision += 1
         }
         return true
     }
@@ -1922,14 +1967,29 @@ final class AccountStore: ObservableObject {
         // this account must now abort without touching the
         // store mapping or resurrecting a deleted store.
         CookieService.markAccountDeleted(id)
-        ProxyHealthStore.purge(accountID: id)
         loginStates.removeValue(forKey: id)
+        loginStateProbeTokens.removeValue(forKey: id)
         // Surface credential-cleanup failures instead of silently
-        // leaving session cookies / the proxy password in the
-        // Keychain for a deleted account.
-        let pendingCleared = CredentialService.clearPendingCookies(for: id)
-        let passwordCleared = ProxyCredentialStore.setPassword("", for: id)
-        if !pendingCleared || !passwordCleared {
+        // leaving session cookies in the Keychain for a deleted
+        // account. Compat: the legacy proxy-password item an
+        // older build may have stored for this account is
+        // cleared too.
+        // Pending-cookie clear joins CredentialService's
+        // per-account chain (async), so it cannot be undone by
+        // an in-flight restore/apply re-saving the copy; a
+        // failure surfaces when the chained clear lands.
+        Task { @MainActor [weak self] in
+            let pendingCleared = await CredentialService
+                .clearPendingCookies(for: id)
+            if !pendingCleared, let self, self.saveError == nil {
+                self.saveError = self.t("save_failed")
+            }
+        }
+        let legacyCleared = KeychainHelper.delete(
+            account: id.uuidString,
+            service: "com.misskey24.muselauncher.proxy-passwords"
+        )
+        if !legacyCleared {
             saveError = t("save_failed")
         }
         if let fileName = removed.avatarImageFileName {
@@ -1955,11 +2015,12 @@ final class AccountStore: ObservableObject {
                     backgroundTask = .invalid
                 }
             }
-            // A proxied account lives on a fingerprint-derived
-            // store identifier; remove it and the base store,
-            // then the mapping and cache record.
-            let rotatedID = CookieService.currentIdentifier(for: id)
-            CookieService.clearCurrentIdentifier(for: id)
+            // Compat: an account an older build left on a
+            // rotated store identifier has data in both stores;
+            // remove both, then the legacy mapping and cache
+            // record.
+            let legacyID = CookieService.legacyIdentifier(for: id)
+            CookieService.clearLegacyIdentifier(for: id)
             UserDefaults.standard.removeObject(
                 forKey: "ml.networkCacheClearedFingerprint.\(id.uuidString)"
             )
@@ -1971,15 +2032,16 @@ final class AccountStore: ObservableObject {
             // direct -- the tombstone already fences new copies.
             var removed = await CookieService
                 .removeStoresAfterPendingCopies(
-                    identifiers: rotatedID != id
-                        ? [id, rotatedID] : [id]
+                    identifiers: legacyID.map {
+                        $0 != id ? [id, $0] : [id]
+                    } ?? [id]
                 )
             for attempt in 0..<7 where !removed {
                 do {
                     try await WKWebsiteDataStore.remove(forIdentifier: id)
-                    if rotatedID != id {
+                    if let legacyID, legacyID != id {
                         try await WKWebsiteDataStore.remove(
-                            forIdentifier: rotatedID
+                            forIdentifier: legacyID
                         )
                     }
                     removed = true
@@ -2029,21 +2091,14 @@ final class AccountStore: ObservableObject {
         var created: [Account] = []
         var seq = nextSeq
         var writtenFiles: [String] = []
-        var importedPasswords: [(UUID, String)] = []
-        var sawInvalidProxy = false
 
         for item in imported.prefix(200) {
-            let archive = item.archive
-            let parsedProxy = ProxySettings.parse(archive.proxy)
-            if parsedProxy == nil, !archive.proxy.isEmpty {
-                sawInvalidProxy = true
-            }
             // Archive names/tags may be far larger than the local
             // caps (validator allows 1024/100x256); clip to local
             // limits so imports cannot bloat accounts.json toward
             // its load cap. An empty archive name gets a default
             // instead of failing the whole import at commit.
-            let trimmedArchiveName = archive.name
+            let trimmedArchiveName = item.archive.name
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let importedName = trimmedArchiveName.isEmpty
                 ? defaultAccountName(index: Int(seq))
@@ -2055,23 +2110,15 @@ final class AccountStore: ObservableObject {
                 // detected identity can take over the display; anything
                 // else counts as user-chosen on the source device.
                 nameIsCustom: !Account.isDefaultName(importedName),
-                avatarText: String(archive.avatar.prefix(2)),
+                avatarText: String(item.archive.avatar.prefix(2)),
                 colorHex: AccountPalette.colors[candidate.count % AccountPalette.colors.count],
-                tags: Array(archive.tags.prefix(20).map {
+                tags: Array(item.archive.tags.prefix(20).map {
                     String($0.prefix(32))
-                }),
-                proxySettings: parsedProxy?.settings,
-                forceProxy: archive.forceProxy
-                    || (parsedProxy == nil && !archive.proxy.isEmpty)
+                })
             )
-            if let parsedProxy, parsedProxy.settings != nil {
-                importedPasswords.append(
-                    (account.id, parsedProxy.password)
-                )
-            }
             seq = min(seq + 1, Self.maxSeq)
             if let imageData = item.avatarImageData, imageData.count <= 5 * 1024 * 1024 {
-                let ext = archive.avatarExtension
+                let ext = item.archive.avatarExtension
                     .trimmingCharacters(in: CharacterSet(charactersIn: "."))
                     .lowercased()
                 if let fileName = saveAvatarImage(
@@ -2091,39 +2138,10 @@ final class AccountStore: ObservableObject {
             created.append(account)
         }
 
-        // Keychain first, config second (same rule as
-        // updateAccount): if any imported proxy password cannot
-        // be stored, abort the whole import before committing,
-        // rather than persisting accounts whose proxies run
-        // without their credentials. Roll back every
-        // password/avatar written so far on any failure.
-        var writtenPasswordIDs: [UUID] = []
-        for (accountID, password) in importedPasswords {
-            guard ProxyCredentialStore.setPassword(
-                password, for: accountID
-            ) else {
-                writtenPasswordIDs.forEach {
-                    ProxyCredentialStore.clearPassword(for: $0)
-                }
-                writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
-                saveError = t("proxy_password_save_failed")
-                return []
-            }
-            writtenPasswordIDs.append(accountID)
-        }
         let selection = selectedAccountID ?? created.first?.id
         guard commit(accounts: candidate, selectedID: selection, nextSeq: seq) else {
-            writtenPasswordIDs.forEach {
-                ProxyCredentialStore.clearPassword(for: $0)
-            }
             writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
             return []
-        }
-        if sawInvalidProxy {
-            saveError = t("proxy_invalid_imported")
-        }
-        if !importedPasswords.isEmpty {
-            proxyRevision += 1
         }
         return created
     }
@@ -2287,6 +2305,11 @@ final class AccountStore: ObservableObject {
     /// these scan records, which the next scan rediscovers; no
     /// account/settings data rides on this path.
     private var pendingThreadScanCommit: Task<Void, Never>?
+    /// Bumped on every thread-scan flush scheduling, so an
+    /// async commit outcome can tell whether the pending
+    /// flush predates its capture (redundant) or postdates
+    /// it (carries records the write never saw).
+    private var threadScanCommitGeneration = 0
     private static let threadScanCommitDelayNanoseconds: UInt64 = 5_000_000_000
     /// `lastSeenAt` only drives sort order, the per-group cap and
     /// a short-style date label, so refreshing it on every scan
@@ -2380,6 +2403,7 @@ final class AccountStore: ObservableObject {
     }
 
     private func scheduleThreadScanCommit() {
+        threadScanCommitGeneration += 1
         pendingThreadScanCommit?.cancel()
         pendingThreadScanCommit = Task { @MainActor [weak self] in
             try? await Task.sleep(
@@ -2387,12 +2411,10 @@ final class AccountStore: ObservableObject {
             )
             guard !Task.isCancelled, let self else { return }
             self.pendingThreadScanCommit = nil
-            self.commit(
-                accounts: self.accounts,
-                selectedID: self.selectedAccountID,
-                nextSeq: self.nextSeq,
-                threads: self.mergedThreads
-            )
+            // Async flush (captures current mergedThreads);
+            // scan records are rediscoverable cache data and
+            // never warranted blocking the main actor.
+            self.flushAutoCommit()
         }
     }
 
@@ -2466,16 +2488,10 @@ final class AccountStore: ObservableObject {
     /// commit). Trade-off: killing the app inside the 300ms
     /// window loses only the last settings change, never account
     /// data.
-    private var pendingSettingsPersist: Task<Void, Never>?
-
     private func scheduleSettingsPersist() {
-        pendingSettingsPersist?.cancel()
-        pendingSettingsPersist = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled, let self else { return }
-            self.pendingSettingsPersist = nil
-            self.persist()
-        }
+        // Async coalesced commit: the flush itself no longer
+        // blocks the main actor on serialize+rotation+fsync.
+        scheduleAutoCommit(delayNanoseconds: 300_000_000)
     }
 
     func noteUpdateCheck(info: UpdateChecker.UpdateInfo?) {
@@ -2503,7 +2519,15 @@ final class AccountStore: ObservableObject {
 
     // MARK: - Login state
 
-    func refreshLoginStates() {
+    /// Refreshes login dots. Throttled by default: only the
+    /// selected account, accounts with no known state, and
+    /// accounts not probed in the last 60s are swept -- the
+    /// old every-account sweep ran on each list-open and
+    /// foreground, one cookie-store read per account, for
+    /// dots that rarely change. `force` (credential import,
+    /// where cookies just changed under known accounts)
+    /// sweeps everyone.
+    func refreshLoginStates(force: Bool = false) {
         // Coalesce: a second call while a sweep is running does
         // not start a parallel sweep over the same cookie store;
         // it queues one trailing sweep so accounts added (or
@@ -2511,47 +2535,82 @@ final class AccountStore: ObservableObject {
         // picked up.
         guard !loginStatesRefreshInFlight else {
             loginStatesRefreshQueued = true
+            loginStatesRefreshQueuedForce =
+                loginStatesRefreshQueuedForce || force
             return
         }
+        let now = Date()
+        let ids = accounts.map(\.id).filter { id in
+            force || id == selectedAccountID
+                || loginStates[id] == nil
+                || now.timeIntervalSince(
+                    lastLoginProbeAt[id] ?? .distantPast
+                ) >= 60
+        }
+        guard !ids.isEmpty else { return }
         loginStatesRefreshInFlight = true
         // Batch: one publish for the whole sweep. Per-account
         // assignment fired objectWillChange (whole-tree re-render,
         // including any open sheet) once per account as each
         // cookie-store read landed.
-        let ids = accounts.map(\.id)
         Task { @MainActor in
-            var next = loginStates
+            var probed: [UUID: (token: UUID, state: LoginState)] = [:]
             for id in ids {
+                let token = UUID()
+                loginStateProbeTokens[id] = token
                 let state = await CookieService.loginState(for: id)
-                if next[id] != state { next[id] = state }
+                lastLoginProbeAt[id] = Date()
+                probed[id] = (token, state)
             }
-            // Drop entries for accounts deleted while the sweep
-            // was awaiting: writing them back resurrects stale
-            // loginStates keys that nothing else prunes.
+            // Merge onto the CURRENT states, applying only
+            // results whose token is still current: a
+            // single-account refresh that landed during the
+            // sweep is newer than the sweep's snapshot and must
+            // not be overwritten by it. Entries for accounts
+            // deleted while awaiting are dropped.
             let liveIDs = Set(accounts.map(\.id))
-            next = next.filter { liveIDs.contains($0.key) }
+            var next = loginStates.filter {
+                liveIDs.contains($0.key)
+            }
+            for (id, result) in probed
+            where liveIDs.contains(id)
+                && loginStateProbeTokens[id] == result.token {
+                next[id] = result.state
+            }
             if next != loginStates { loginStates = next }
             loginStatesRefreshInFlight = false
             if loginStatesRefreshQueued {
                 loginStatesRefreshQueued = false
-                refreshLoginStates()
+                let queuedForce = loginStatesRefreshQueuedForce
+                loginStatesRefreshQueuedForce = false
+                refreshLoginStates(force: queuedForce)
             }
         }
     }
 
     func refreshLoginState(id: UUID) {
+        let token = UUID()
+        loginStateProbeTokens[id] = token
         Task { @MainActor in
             let state = await CookieService.loginState(for: id)
-            guard accounts.contains(where: { $0.id == id }) else { return }
+            lastLoginProbeAt[id] = Date()
+            // Token-bound: a newer probe for this account (or
+            // its deletion) supersedes this result.
+            guard loginStateProbeTokens[id] == token,
+                  accounts.contains(where: { $0.id == id }) else {
+                return
+            }
             if loginStates[id] != state { loginStates[id] = state }
         }
     }
 
     /// Stores a freshly detected sign-in identity (email/phone).
-    /// Persists through the normal commit path (backup rotation
-    /// included) and only when the value actually changed, so probe
-    /// results never churn the file. A user-chosen name is untouched;
-    /// identity only drives the display of automatic accounts.
+    /// Publishes to memory immediately and persists via the
+    /// coalesced async commit (backup rotation included), only
+    /// when the value actually changed, so probe results never
+    /// churn the file or block the main actor on fsync. A
+    /// user-chosen name is untouched; identity only drives the
+    /// display of automatic accounts.
     func applyDetectedIdentity(id: UUID, identity: String) {
         let cleaned = identity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, cleaned.count <= 128,
@@ -2559,9 +2618,8 @@ final class AccountStore: ObservableObject {
               accounts[index].identity != cleaned else {
             return
         }
-        var candidate = accounts
-        candidate[index].identity = cleaned
-        commit(accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq)
+        accounts[index].identity = cleaned
+        scheduleAutoCommit(delayNanoseconds: 800_000_000)
     }
 
     // MARK: - Avatar images
@@ -2569,9 +2627,12 @@ final class AccountStore: ObservableObject {
     /// Stores a freshly fetched automatic (Muse assistant) avatar.
     /// Re-checks the source at apply time so a custom avatar chosen
     /// while the fetch was in flight always wins; an unchanged URL
-    /// hash with the image already on disk is a no-op. Persists
-    /// through the normal commit path and deletes the replaced
-    /// file only after a successful save.
+    /// hash with the image already on disk is a no-op. The file
+    /// write runs detached and persistence is the coalesced
+    /// async commit (this automatic path used to block the main
+    /// actor on save + full commit fsync); the replaced file is
+    /// deleted only after a successful write that no longer
+    /// references it (drainAvatarCleanups).
     func applyAutoAvatar(
         id: UUID, imageData: Data, imageExtension: String, sourceURLHash: String
     ) {
@@ -2587,46 +2648,81 @@ final class AccountStore: ObservableObject {
               accounts[index].avatarImageSource == .auto else {
             return
         }
+        let generation = (autoAvatarGenerations[id] ?? 0) + 1
+        autoAvatarGenerations[id] = generation
         if accounts[index].autoAvatarURLHash == sourceURLHash,
            let existing = accounts[index].avatarImageFileName,
            avatarImageFileExists(fileName: existing) {
             return
         }
-        guard let fileName = saveAvatarImage(
-            data: imageData, accountID: id, extension: imageExtension
-        ) else {
-            return
-        }
-        let oldFileName = accounts[index].avatarImageFileName
-        var candidate = accounts
-        candidate[index].avatarImageFileName = fileName
-        candidate[index].avatarImageSource = .auto
-        candidate[index].autoAvatarURLHash = sourceURLHash
-        guard commit(
-            accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq
-        ) else {
-            if fileName != oldFileName {
-                deleteAvatarImage(fileName: fileName)
+        let directory = avatarsDirectory
+        Task { @MainActor [weak self] in
+            let fileName = await Task.detached(
+                priority: .utility
+            ) {
+                Self.saveAvatarImageFile(
+                    data: imageData, accountID: id,
+                    extension: imageExtension, directory: directory
+                )
+            }.value
+            guard let self, let fileName else { return }
+            // Re-check after the await: account may be deleted,
+            // a custom avatar may have won, a newer auto-avatar
+            // fetch may have superseded this one (generation),
+            // or a newer auto avatar may already carry this hash.
+            guard self.autoAvatarGenerations[id] == generation,
+                  let index = self.accounts.firstIndex(
+                      where: { $0.id == id }
+                  ),
+                  self.accounts[index].avatarImageSource == .auto
+            else {
+                if !self.accounts.contains(where: {
+                    $0.avatarImageFileName == fileName
+                }) {
+                    self.deleteAvatarImage(fileName: fileName)
+                }
+                return
             }
-            return
-        }
-        if let oldFileName, oldFileName != fileName {
-            deleteAvatarImage(fileName: oldFileName)
+            if self.accounts[index].autoAvatarURLHash
+                == sourceURLHash,
+               self.accounts[index].avatarImageFileName == fileName {
+                return
+            }
+            let oldFileName = self.accounts[index].avatarImageFileName
+            self.missingAvatarFiles.remove(fileName)
+            self.accounts[index].avatarImageFileName = fileName
+            self.accounts[index].avatarImageSource = .auto
+            self.accounts[index].autoAvatarURLHash = sourceURLHash
+            if let oldFileName, oldFileName != fileName {
+                self.pendingAvatarCleanups.append(oldFileName)
+            }
+            self.scheduleAutoCommit(delayNanoseconds: 800_000_000)
         }
     }
 
     /// Content-addressed avatar file: `<accountID>-<SHA256 hex>.<ext>`.
     private func saveAvatarImage(data: Data, accountID: UUID, extension ext: String) -> String? {
+        guard let fileName = Self.saveAvatarImageFile(
+            data: data, accountID: accountID, extension: ext,
+            directory: avatarsDirectory
+        ) else { return nil }
+        missingAvatarFiles.remove(fileName)
+        return fileName
+    }
+
+    private nonisolated static func saveAvatarImageFile(
+        data: Data, accountID: UUID, extension ext: String,
+        directory: URL
+    ) -> String? {
         let digest = SHA256.hash(data: data)
         let hex = digest.map { String(format: "%02X", $0) }.joined()
         let safeExtension = ext.lowercased().filter { $0.isLetter || $0.isNumber }
         let fileName = "\(accountID.uuidString)-\(hex).\(safeExtension.isEmpty ? "jpg" : safeExtension)"
-        let url = avatarsDirectory.appendingPathComponent(fileName)
+        let url = directory.appendingPathComponent(fileName)
         do {
-            if !fileManager.fileExists(atPath: url.path) {
+            if !FileManager.default.fileExists(atPath: url.path) {
                 try data.write(to: url, options: [.atomic])
             }
-            missingAvatarFiles.remove(fileName)
             return fileName
         } catch {
             return nil
@@ -2703,12 +2799,12 @@ final class AccountStore: ObservableObject {
     /// content-addressed file name; misses are negative-cached so
     /// a missing file is not re-stat'ed on every render.
     ///
-    /// Cache misses for large files (>256KB) decode off the main
-    /// thread and return nil for now (letter placeholder); the
-    /// tile re-renders when avatarCacheVersion bumps. Small
-    /// files -- the normalised auto avatars are a few KB --
-    /// still decode synchronously so the account bar does not
-    /// flash letters on every launch.
+    /// Cache misses decode off the main thread and return nil
+    /// for now (letter placeholder); the tile re-renders when
+    /// avatarCacheVersion bumps. No file IO in the body path
+    /// at all: the old small-file synchronous stat+read+decode
+    /// ran inside view bodies per tile, and cold-start
+    /// predecode covers the launch flash for known avatars.
     func avatarImage(for account: Account) -> UIImage? {
         guard let fileName = account.avatarImageFileName else { return nil }
         return avatarImage(fileName: fileName)
@@ -2732,17 +2828,8 @@ final class AccountStore: ObservableObject {
         let url = avatarsDirectory.appendingPathComponent(
             (fileName as NSString).lastPathComponent
         )
-        if let size = fileSize(at: url), size > 256 * 1024 {
-            loadAvatarAsync(fileName: fileName, url: url)
-            return nil
-        }
-        guard let data = avatarImageData(fileName: fileName),
-              let image = Self.downsampledAvatar(data) else {
-            rememberMissingAvatar(fileName)
-            return nil
-        }
-        cacheAvatar(image, fileName: fileName)
-        return image
+        loadAvatarAsync(fileName: fileName, url: url)
+        return nil
     }
 
     private func cacheAvatar(_ image: UIImage, fileName: String) {
@@ -2765,20 +2852,22 @@ final class AccountStore: ObservableObject {
 
     private func loadAvatarAsync(fileName: String, url: URL) {
         guard !avatarLoadsInFlight.contains(fileName) else { return }
-        // 5MB cap at entry, same as every avatar write/read path:
-        // this was the one route that read the file unbounded
-        // (avatarImage sends anything >256KB here), so a replaced
-        // oversized file was loaded whole into memory.
-        if let size = fileSize(at: url), size > 5 * 1024 * 1024 {
-            rememberMissingAvatar(fileName)
-            return
-        }
         avatarLoadsInFlight.insert(fileName)
         DispatchQueue.global(qos: .utility).async {
-            // Re-check the byte count actually read (file swapped
-            // between the stat above and this read).
-            let data = (try? Data(contentsOf: url)).flatMap {
-                $0.count <= 5 * 1024 * 1024 ? $0 : nil
+            // 5MB cap checked here, off-main (stat included):
+            // an oversized replaced file is never loaded whole.
+            let attributes = try? FileManager.default
+                .attributesOfItem(atPath: url.path)
+            let size = (attributes?[.size] as? NSNumber)?.intValue
+            let data: Data?
+            if let size, size > 5 * 1024 * 1024 {
+                data = nil
+            } else {
+                // Re-check the byte count actually read (file
+                // swapped between the stat and this read).
+                data = (try? Data(contentsOf: url)).flatMap {
+                    $0.count <= 5 * 1024 * 1024 ? $0 : nil
+                }
             }
             let image = data.flatMap { Self.downsampledAvatar($0) }
             DispatchQueue.main.async { [weak self] in

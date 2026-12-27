@@ -6,13 +6,11 @@ import WebKit
 
 // MARK: - FeatureWeb integration notes
 //
-// Self-contained components for A1 / A9 / B2 / C1 / C2 / A8.
+// Self-contained components for A1 / A9 / B2 / C1 / A8.
 // This file intentionally modifies no existing type; every hook
 // below is opt-in so integration can land one feature at a time.
 //
-// New L10n keys to add to Localization.swift's table (until they
-// land, FeatureWebL10n falls back to the same wording inline, so
-// the UI never shows a raw key):
+// L10n keys (all in Localization.swift's central table):
 //
 //   "feature_desktop_ua"
 //       zh: "桌面版网页（桌面 UA）"
@@ -70,67 +68,21 @@ import WebKit
 //       and would wipe a script installed anywhere else).
 //   C1  WebViewStore.makeWebView: FindInPage.enable(on:);
 //       toolbar button: FindInPage.present(on: selectedWebView).
-//   C2  BrowserWebViewDelegate already implements the full
-//       WKDownload -> Documents/Downloads path for account
-//       pages; do NOT forward those downloads here as well.
-//       FeatureDownloadHandler is for web views that have no
-//       such delegate (popups, a future login web view), or as
-//       a drop-in if the share sheet is preferred over the
-//       existing export-picker completion dialog.
+//   C2  Downloads run through BrowserWebViewDelegate's full
+//       WKDownload -> Documents/Downloads path; the former
+//       standalone FeatureDownloadHandler duplicate (never
+//       adopted) was removed in 1.5.7 (50).
 //   A8  ContentView.webViewArea overlay: show LoginPromptOverlay
 //       when the selected account's login state is .loggedOut
 //       (never .unknown) and the user has not dismissed it for
 //       this account/session.
 
-/// L10n lookup with an inline fallback for keys that have not
-/// been added to Localization.swift yet. Once a key lands in
-/// the table, L10n.text returns the table wording and the
-/// fallback is never reached.
+/// Thin wrapper over the central L10n table; the former
+/// in-file fallback duplicate was removed in 1.5.7 (50).
 enum FeatureWebL10n {
     static func text(_ key: String, language: LanguageMode) -> String {
-        let fromTable = L10n.text(key, language: language)
-        if fromTable != key { return fromTable }
-        guard let entry = fallback[key] else { return key }
-        return L10n.resolvedLanguage(language) == .zh ? entry.zh : entry.en
+        L10n.text(key, language: language)
     }
-
-    private struct Entry {
-        let zh: String
-        let en: String
-    }
-
-    private static let fallback: [String: Entry] = [
-        "feature_desktop_ua": Entry(
-            zh: "桌面版网页（桌面 UA）",
-            en: "Desktop site (desktop user agent)"
-        ),
-        "feature_desktop_ua_note": Entry(
-            zh: "开启后以桌面 Safari 的身份加载页面，布局可能变为桌面版；切换会刷新当前页面。",
-            en: "Loads pages as desktop Safari; the layout may switch to the desktop version. Toggling reloads the current page."
-        ),
-        "feature_find_in_page": Entry(zh: "页内查找", en: "Find in page"),
-        "feature_download_complete": Entry(zh: "下载完成", en: "Download complete"),
-        "feature_download_saved": Entry(
-            zh: "已保存到「文件 → 我的 iPhone → Muse Launcher → Downloads」。",
-            en: "Saved to Files > On My iPhone > Muse Launcher > Downloads."
-        ),
-        "feature_download_share": Entry(zh: "分享文件", en: "Share file"),
-        "feature_download_too_large": Entry(
-            zh: "文件超过 512MB 上限，已取消下载，未保存到本地。",
-            en: "The file exceeds the 512 MB limit; the download was cancelled and nothing was saved."
-        ),
-        "feature_login_title": Entry(
-            zh: "这个账号尚未登录",
-            en: "This account is not signed in"
-        ),
-        "feature_login_message": Entry(
-            zh: "登录后即可继续使用该账号的对话。登录状态只保存在本机，并与其他账号隔离。",
-            en: "Sign in to continue with this account's conversations. The sign-in state stays on this device and is isolated from other accounts."
-        ),
-        "feature_login_continue": Entry(zh: "前往登录", en: "Go to sign in"),
-        "feature_login_dismiss": Entry(zh: "稍后再说", en: "Not now"),
-        "feature_login_account": Entry(zh: "账号", en: "Account")
-    ]
 }
 
 // MARK: - A1 Desktop user agent
@@ -386,6 +338,7 @@ enum ReadingPosition {
       var currentKey = keyFor();
       var lastScroller = null;
       var saveTimer = null;
+      var selectorCache = new WeakMap();
       var restoreTimers = [];
       var restoreUntil = 0;
       var restoreCancelled = false;
@@ -401,6 +354,12 @@ enum ReadingPosition {
       function selectorFor(el) {
         if (!el || el === document.body ||
             el === document.documentElement) { return ''; }
+        // Cached per element: the nth-of-type sibling walk is
+        // the priciest part of a snapshot, and the scroller's
+        // place in the tree does not move within a route.
+        // The cache is dropped on every route change.
+        var cached = selectorCache.get(el);
+        if (cached !== undefined) { return cached; }
         var parts = [];
         var node = el;
         while (node && node !== document.body && parts.length < 8) {
@@ -421,7 +380,9 @@ enum ReadingPosition {
           parts.unshift(part);
           node = node.parentElement;
         }
-        return parts.join(' > ');
+        var selector = parts.join(' > ');
+        selectorCache.set(el, selector);
+        return selector;
       }
       function snapshot() {
         var doc = document.scrollingElement || document.documentElement;
@@ -460,24 +421,48 @@ enum ReadingPosition {
         if (!isMuse() || key !== keyFor()) { return; }
         writeSaved(key, snapshot());
       }
-      // Pending save captures key+snapshot at scroll time, so a
-      // route change before the timer fires cannot write the
-      // new page's position under the old (or new) key.
+      // Pending save records only the key at scroll time; the
+      // snapshot itself (scrollHeight/clientHeight reads that
+      // force layout, plus the selector walk) runs once in
+      // the 800ms trailing timer, not on every scroll event.
+      // Scroll events fire per frame while the user is
+      // scrolling/typing -- snapshotting there was layout work
+      // on the input path. A route change before the timer
+      // fires flushes first (pushState/replaceState wrappers
+      // below flush BEFORE the URL changes; flushPending
+      // itself refuses to snapshot under a key that is no
+      // longer current, so a popstate can never write the new
+      // page's position under the old key).
       var pendingKey = null;
-      var pendingData = null;
+      var lastScrollAt = 0;
       function flushPending() {
-        if (pendingKey !== null && pendingData) {
-          writeSaved(pendingKey, pendingData);
+        if (saveTimer !== null) {
+          clearTimeout(saveTimer);
+          saveTimer = null;
+        }
+        if (pendingKey !== null && pendingKey === keyFor()
+            && isMuse()) {
+          writeSaved(pendingKey, snapshot());
         }
         pendingKey = null;
-        pendingData = null;
       }
       function scheduleSave() {
         if (!isMuse()) { return; }
         pendingKey = currentKey;
-        pendingData = snapshot();
+        lastScrollAt = Date.now();
+        // One live timer, never churned: scroll events fire
+        // per frame, and clearTimeout+setTimeout on each was
+        // timer-queue work on the scroll path. The timer
+        // re-arms itself once if scrolling continued past
+        // the first 800ms window, so the snapshot still
+        // lands ~800ms after scrolling stops.
         if (saveTimer !== null) { return; }
-        saveTimer = setTimeout(function() {
+        saveTimer = setTimeout(function fire() {
+          var quietFor = Date.now() - lastScrollAt;
+          if (quietFor < 800) {
+            saveTimer = setTimeout(fire, 800 - quietFor);
+            return;
+          }
           saveTimer = null;
           flushPending();
         }, 800);
@@ -542,6 +527,7 @@ enum ReadingPosition {
           flushPending();
           currentKey = key;
           lastScroller = null;
+          selectorCache = new WeakMap();
           scheduleRestore();
         }
       }
@@ -574,6 +560,9 @@ enum ReadingPosition {
 
       // Capture phase: inner scrollers do not bubble scroll to
       // window, but capture on document sees every scroller.
+      // passive: this handler never preventDefaults, and a
+      // non-passive scroll listener forces the compositor to
+      // wait on JS before scrolling -- direct scroll jank.
       document.addEventListener('scroll', function(event) {
         var target = event.target;
         if (target && target !== document && target.nodeType === 1 &&
@@ -581,7 +570,7 @@ enum ReadingPosition {
           lastScroller = target;
         }
         scheduleSave();
-      }, true);
+      }, { capture: true, passive: true });
       ['wheel', 'touchstart', 'keydown'].forEach(function(name) {
         document.addEventListener(name, function() {
           if (Date.now() < restoreUntil) { restoreCancelled = true; }
@@ -596,6 +585,10 @@ enum ReadingPosition {
         var original = history[name];
         if (typeof original !== 'function') { return; }
         history[name] = function() {
+          // Flush the pending position while the old route
+          // (and its scroll offsets) is still current; after
+          // pushState the snapshot would read the new page.
+          flushPending();
           var result = original.apply(this, arguments);
           setTimeout(checkRoute, 0);
           return result;
@@ -681,350 +674,6 @@ struct FindInPageButton: View {
         .accessibilityLabel(FeatureWebL10n.text(
             "feature_find_in_page", language: language
         ))
-    }
-}
-
-// MARK: - C2 Full-content download (WKDownload)
-
-/// Standalone WKDownload handler: saves to Documents/Downloads
-/// (via the existing DownloadFileStore, so filename sanitising,
-/// uniquifying and the cross-account destination reservation
-/// are shared with BrowserWebViewDelegate) and then offers the
-/// file through the system share sheet.
-///
-/// Scope note: account pages already download through
-/// BrowserWebViewDelegate with the same destination, caps and
-/// failure reporting. Adopting this handler for those pages
-/// too would double-handle every download. Use it where no
-/// delegate exists yet (a popup/login web view), or swap it in
-/// wholesale if the share sheet is preferred over the existing
-/// export-picker completion dialog.
-///
-/// The handler self-retains while downloads are in flight
-/// (WKDownload.delegate is weak), mirroring the existing
-/// delegate, so the owner may drop its reference after adopt.
-final class FeatureDownloadHandler: NSObject, ObservableObject,
-    WKDownloadDelegate {
-    /// In-flight download count, for a progress/badge UI.
-    @Published private(set) var activeCount = 0
-    /// Most recent successfully saved file.
-    @Published private(set) var lastSavedURL: URL?
-
-    var languageMode: LanguageMode
-    /// Present the share sheet when a download finishes.
-    /// Turn off when onFinish drives custom UI instead.
-    var shareOnFinish: Bool
-    var onFinish: ((URL) -> Void)?
-    var onFailure: ((String) -> Void)?
-
-    /// Same cap as BrowserWebViewDelegate's server downloads:
-    /// generous for real files, bounded against a hostile or
-    /// runaway response filling the device.
-    static let maxDownloadSize: Int64 = 512 * 1024 * 1024
-
-    private struct ActiveDownload {
-        let download: WKDownload
-        var destinationURL: URL?
-        var destinationFailed = false
-        var exceededSizeCap = false
-        var httpStatusCode: Int?
-        var progressObservation: NSKeyValueObservation?
-    }
-
-    private var activeDownloads: [ObjectIdentifier: ActiveDownload] = [:]
-    private var selfRetain: FeatureDownloadHandler?
-
-    init(
-        languageMode: LanguageMode = .system,
-        shareOnFinish: Bool = true,
-        onFinish: ((URL) -> Void)? = nil,
-        onFailure: ((String) -> Void)? = nil
-    ) {
-        self.languageMode = languageMode
-        self.shareOnFinish = shareOnFinish
-        self.onFinish = onFinish
-        self.onFailure = onFailure
-        super.init()
-    }
-
-    deinit {
-        for active in activeDownloads.values {
-            active.progressObservation?.invalidate()
-        }
-    }
-
-    private func t(_ key: String) -> String {
-        FeatureWebL10n.text(key, language: languageMode)
-    }
-
-    /// Take ownership of a download handed over by a navigation
-    /// delegate (didBecome download) or startDownload.
-    func adopt(_ download: WKDownload) {
-        download.delegate = self
-        selfRetain = self
-        var active = ActiveDownload(download: download)
-        // Streaming cap for chunked responses that declare no
-        // length: cancel as soon as received bytes pass it.
-        active.progressObservation = download.progress.observe(
-            \.completedUnitCount, options: [.new]
-        ) { [weak self, weak download] progress, _ in
-            guard progress.completedUnitCount > Self.maxDownloadSize
-            else { return }
-            DispatchQueue.main.async { [weak self, weak download] in
-                guard let self, let download,
-                      var current = self.activeDownloads[
-                          ObjectIdentifier(download)
-                      ],
-                      !current.exceededSizeCap else { return }
-                current.exceededSizeCap = true
-                self.activeDownloads[ObjectIdentifier(download)] = current
-                download.cancel { _ in }
-            }
-        }
-        activeDownloads[ObjectIdentifier(download)] = active
-        publishActiveCount()
-    }
-
-    /// Start a download in the web view's own data store (so
-    /// the account's cookies apply) and adopt it.
-    @MainActor
-    func startDownload(from webView: WKWebView, request: URLRequest) {
-        webView.startDownload(using: request) { [weak self] download in
-            self?.adopt(download)
-        }
-    }
-
-    private func publishActiveCount() {
-        let count = activeDownloads.count
-        DispatchQueue.main.async { [weak self] in
-            self?.activeCount = count
-        }
-    }
-
-    private func releaseSelfRetainIfIdle() {
-        publishActiveCount()
-        if activeDownloads.isEmpty {
-            selfRetain = nil
-        }
-    }
-
-    // MARK: WKDownloadDelegate
-
-    func download(
-        _ download: WKDownload,
-        decideDestinationUsing response: URLResponse,
-        suggestedFilename: String,
-        completionHandler: @escaping (URL?) -> Void
-    ) {
-        if activeDownloads[ObjectIdentifier(download)] == nil {
-            adopt(download)
-        }
-        // An error body is not a file: never save a 4xx/5xx
-        // page under the target name.
-        if let http = response as? HTTPURLResponse,
-           http.statusCode >= 400 {
-            activeDownloads[ObjectIdentifier(download)]?.httpStatusCode =
-                http.statusCode
-            completionHandler(nil)
-            return
-        }
-        if response.expectedContentLength > Self.maxDownloadSize {
-            activeDownloads[ObjectIdentifier(download)]?.exceededSizeCap =
-                true
-            completionHandler(nil)
-            return
-        }
-        // Atomically reserved, sanitised, uniquified destination
-        // in Documents/Downloads (shared with the account-page
-        // download path, so concurrent same-name downloads from
-        // different accounts cannot collide).
-        let destination = DownloadFileStore.reserveUniqueDestination(
-            suggestedFilename: suggestedFilename,
-            mimeType: response.mimeType
-        )
-        if let destination {
-            activeDownloads[ObjectIdentifier(download)]?.destinationURL =
-                destination
-        } else {
-            activeDownloads[ObjectIdentifier(download)]?.destinationFailed =
-                true
-        }
-        completionHandler(destination)
-    }
-
-    func downloadDidFinish(_ download: WKDownload) {
-        let context = activeDownloads.removeValue(
-            forKey: ObjectIdentifier(download)
-        )
-        context?.progressObservation?.invalidate()
-        releaseSelfRetainIfIdle()
-        guard let destination = context?.destinationURL else {
-            reportFailure(t("download_missing"))
-            return
-        }
-        DownloadFileStore.releaseReservedDestination(destination)
-        guard FileManager.default.fileExists(atPath: destination.path)
-        else {
-            reportFailure(t("download_missing"))
-            return
-        }
-        // Final cap backstop in case progress KVO coalesced.
-        let size = (try? FileManager.default.attributesOfItem(
-            atPath: destination.path
-        )[.size] as? NSNumber)?.int64Value ?? 0
-        if size > Self.maxDownloadSize {
-            try? FileManager.default.removeItem(at: destination)
-            reportFailure(t("feature_download_too_large"))
-            return
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.lastSavedURL = destination
-        }
-        onFinish?(destination)
-        if shareOnFinish {
-            presentShareSheet(for: destination)
-        }
-    }
-
-    func download(
-        _ download: WKDownload,
-        didFailWithError error: Error,
-        resumeData: Data?
-    ) {
-        let context = activeDownloads.removeValue(
-            forKey: ObjectIdentifier(download)
-        )
-        context?.progressObservation?.invalidate()
-        releaseSelfRetainIfIdle()
-        var fileName = download.originalRequest?.url?.lastPathComponent ?? ""
-        if let destination = context?.destinationURL {
-            DownloadFileStore.releaseReservedDestination(destination)
-            fileName = destination.lastPathComponent
-            // No resume UI: a partial file is just corrupt.
-            try? FileManager.default.removeItem(at: destination)
-        }
-        // Cancellations we initiated for a reportable reason
-        // arrive as NSURLErrorCancelled too; surface those
-        // explicitly instead of swallowing them as superseded.
-        if context?.exceededSizeCap == true {
-            reportFailure(t("feature_download_too_large"))
-            return
-        }
-        if let status = context?.httpStatusCode {
-            let isChinese = L10n.resolvedLanguage(languageMode) == .zh
-            reportFailure(isChinese
-                ? "服务器返回 HTTP \(status)，未保存错误页面。请重新登录或稍后重试。"
-                : "The server returned HTTP \(status); the error page was not saved. Sign in again or retry later.")
-            return
-        }
-        if context?.destinationFailed == true {
-            reportFailure(t("download_missing"))
-            return
-        }
-        if (error as NSError).code == NSURLErrorCancelled {
-            let isChinese = L10n.resolvedLanguage(languageMode) == .zh
-            reportFailure(isChinese
-                ? "下载已中断，未保存完整文件。请重新点击下载。"
-                : "The download was interrupted and no complete file was saved. Tap download again.")
-            return
-        }
-        reportFailure(fileName.isEmpty
-            ? error.localizedDescription
-            : "\(fileName)\n\(error.localizedDescription)")
-    }
-
-    // MARK: Presentation
-
-    private func reportFailure(_ message: String) {
-        if let onFailure {
-            DispatchQueue.main.async { onFailure(message) }
-            return
-        }
-        presentAlert(title: t("download_failed"), message: message)
-    }
-
-    /// Share sheet for a saved file, with the same presenter
-    /// rules as BrowserWebViewDelegate: never stack onto an
-    /// alert/picker or a controller mid-transition; retry
-    /// briefly, then give up silently (the Downloads copy
-    /// still stands).
-    func presentShareSheet(for url: URL, attempt: Int = 0) {
-        DispatchQueue.main.async { [self] in
-            guard let presenter = Self.presenter() else {
-                if attempt < 20 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        [self] in
-                        presentShareSheet(for: url, attempt: attempt + 1)
-                    }
-                }
-                return
-            }
-            let sheet = UIActivityViewController(
-                activityItems: [url],
-                applicationActivities: nil
-            )
-            sheet.title = t("feature_download_share")
-            if let popover = sheet.popoverPresentationController {
-                popover.sourceView = presenter.view
-                popover.sourceRect = CGRect(
-                    x: presenter.view.bounds.midX,
-                    y: presenter.view.bounds.midY,
-                    width: 1,
-                    height: 1
-                )
-                popover.permittedArrowDirections = []
-            }
-            presenter.present(sheet, animated: true)
-        }
-    }
-
-    private func presentAlert(
-        title: String,
-        message: String,
-        attempt: Int = 0
-    ) {
-        DispatchQueue.main.async { [self] in
-            guard let presenter = Self.presenter() else {
-                if attempt < 20 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        [self] in
-                        presentAlert(
-                            title: title,
-                            message: message,
-                            attempt: attempt + 1
-                        )
-                    }
-                }
-                return
-            }
-            let alert = UIAlertController(
-                title: title,
-                message: message,
-                preferredStyle: .alert
-            )
-            alert.addAction(UIAlertAction(
-                title: L10n.text("ok", language: languageMode),
-                style: .default
-            ))
-            presenter.present(alert, animated: true)
-        }
-    }
-
-    private static func presenter() -> UIViewController? {
-        let keyWindow = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }
-        guard var top = keyWindow?.rootViewController else { return nil }
-        while let presented = top.presentedViewController {
-            top = presented
-        }
-        guard !(top is UIAlertController),
-              !(top is UIDocumentPickerViewController),
-              !top.isBeingPresented, !top.isBeingDismissed else {
-            return nil
-        }
-        return top
     }
 }
 

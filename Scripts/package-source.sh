@@ -11,7 +11,7 @@
 #
 # Divergence is therefore an ERROR by default, not a warning that scrolls
 # past: if HEAD, the index and the worktree do not all describe the same
-# 57-file tree, this script lists exactly how they differ and exits 1.
+# 56-file tree, this script lists exactly how they differ and exits 1.
 # Packaging a diverged worktree is still supported -- that is the normal
 # "push the zip to an old main" flow -- but only when the packager says
 # so explicitly with --allow-diverged-worktree, so nobody ships a
@@ -82,10 +82,10 @@ command -v python3 >/dev/null 2>&1 || { echo "error: python3 required" >&2; exit
 # privacy category<->reason pairing/permission keys/document types/
 # bilingual strings/L10n/icon/manifest-vs-tree/script exec bits).
 sh Scripts/validate-swift-syntax.sh --structured "$ROOT"
-# Manifest hygiene: sorted, unique, exactly the 1.5.7 (47) 57-file set.
+# Manifest hygiene: sorted, unique, exactly the 1.5.7 (50) 56-file set.
 LIST="$(grep -v '^#' "$MANIFEST" | grep -v '^$')"
 COUNT="$(printf '%s\n' "$LIST" | wc -l | tr -d ' ')"
-[ "$COUNT" -eq 57 ] || { echo "error: manifest has $COUNT entries, expected exactly 57 for 1.5.7 (47)" >&2; exit 1; }
+[ "$COUNT" -eq 56 ] || { echo "error: manifest has $COUNT entries, expected exactly 56 for 1.5.7 (50)" >&2; exit 1; }
 printf '%s\n' "$LIST" | LC_ALL=C sort -c 2>/dev/null \
   || { echo "error: $MANIFEST list is not sorted" >&2; exit 1; }
 DUPES="$(printf '%s\n' "$LIST" | uniq -d)"
@@ -124,12 +124,12 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
   echo "index vs HEAD: $(printf '%s' "$STAGED" | grep -c . || true) staged file(s); worktree vs index: $(printf '%s' "$UNSTAGED" | grep -c . || true) unstaged file(s)"
   if ! cmp -s "$WORKTMP/manifest.txt" "$WORKTMP/head.txt"; then
     DIVERGED=1
-    echo "DIVERGENCE: HEAD tree file set != 57-file manifest (< manifest, > HEAD):" >&2
+    echo "DIVERGENCE: HEAD tree file set != 56-file manifest (< manifest, > HEAD):" >&2
     diff "$WORKTMP/manifest.txt" "$WORKTMP/head.txt" >&2 || true
   fi
   if ! cmp -s "$WORKTMP/manifest.txt" "$WORKTMP/index.txt"; then
     DIVERGED=1
-    echo "DIVERGENCE: index file set != 57-file manifest (< manifest, > index):" >&2
+    echo "DIVERGENCE: index file set != 56-file manifest (< manifest, > index):" >&2
     diff "$WORKTMP/manifest.txt" "$WORKTMP/index.txt" >&2 || true
   fi
   if [ -n "$STAGED" ]; then
@@ -169,7 +169,7 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
       exit 1
     fi
   else
-    echo "HEAD / index / worktree agree on the 57-file manifest."
+    echo "HEAD / index / worktree agree on the 56-file manifest."
   fi
 else
   echo "WARNING: not a git worktree; divergence check skipped" >&2

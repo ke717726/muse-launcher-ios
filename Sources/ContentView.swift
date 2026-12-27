@@ -54,12 +54,22 @@ struct ContentView: View {
     /// A8: accounts whose login prompt was dismissed this
     /// session (per account; cleared when login succeeds).
     @State private var loginPromptDismissedIDs: Set<UUID> = []
+    /// A8 confirmation: the account whose signed-out state has
+    /// survived a fresh probe + confirmation delay while still
+    /// selected and not loading. The prompt shows only for
+    /// this id, so a stale cached loggedOut (pending cookies
+    /// not yet applied, page still loading after a switch)
+    /// cannot flash it before the probe corrects the state.
+    @State private var loginPromptConfirmedID: UUID?
+    @State private var loginPromptTask: Task<Void, Never>?
     /// B1: cold-start snapshot, only for the empty-store
     /// fallback bar (the store loads synchronously, so the
     /// normal first frame already has real accounts).
     @State private var coldSnapshot: AccountListSnapshot?
     @State private var pendingColdSelectID: UUID?
     @State private var feedNotice: FeedNotice?
+    @State private var prewarmTask: Task<Void, Never>?
+    @State private var prewarmScheduledID: UUID?
     @Namespace private var accountBarNamespace
     /// Keyboard state is deliberately NOT observed here.
     /// KeyboardActivityCenter is the single source (shared with
@@ -306,6 +316,12 @@ struct ContentView: View {
                 for (id, state) in states where state == .loggedIn {
                     loginPromptDismissedIDs.remove(id)
                 }
+                scheduleLoginPromptConfirmation()
+            }
+            .onChange(
+                of: webViewStore.selectedNavigationState
+            ) { _, _ in
+                scheduleLoginPromptConfirmation()
             }
             .task {
                 // Let the first web view finish creating/loading before
@@ -319,6 +335,7 @@ struct ContentView: View {
                 }
                 syncWebViewStore()
                 ensureActivatedWebViews()
+                scheduleLoginPromptConfirmation()
                 if let newID {
                     // Defer the identity/avatar DOM scans past the
                     // switch + account-bar animation: running them
@@ -385,18 +402,6 @@ struct ContentView: View {
                         if scenePhase == .active { probeIdentity(accountID: selectedID) }
                     }
                 }
-            }
-            .onChange(of: accountStore.proxyRevision) { _, _ in
-                // Proxy endpoint/password/forceProxy changed:
-                // tear down stale non-selected live pages
-                // immediately (they must not keep loading under
-                // the old configuration), then webView(for:)
-                // rebuilds the selected account if its
-                // fingerprint differs.
-                webViewStore.invalidateStaleProxyWebViews(
-                    accounts: accountStore.accounts
-                )
-                ensureActivatedWebViews()
             }
             .task(id: accountStore.taskBoardEnabled) {
                 // Foreground-only task-board polling. Single owner:
@@ -611,18 +616,14 @@ struct ContentView: View {
             // the keyboard is up: conditionally removing it destroyed
             // the ScrollView's offset and rebuilt the whole bar on
             // every keyboard show/hide. KeyboardCollapsibleBar
-            // collapses its slot height instead — instantly, with
-            // no animation anywhere in this VStack. The old
-            // `.animation(easeInOut, value: keyboardVisible)` on the
-            // whole stack interpolated the bar height 76→0 over the
-            // keyboard's duration, so every frame re-laid-out the
-            // stack, resized the WKWebView (page relayout/repaint
-            // per frame, on top of the safe-area resize the system
-            // already animates), and re-clipped/re-composited the
-            // glass capsule and its shadow. One instant height
-            // change leaves the system's keyboard safe-area
-            // animation as the only per-frame layout work, which
-            // is what keeps the composer tracking the keyboard.
+            // collapses its slot height instead, animated with the
+            // keyboard notification's own duration/curve and scoped
+            // to that slot alone (never an animation on this whole
+            // VStack): the bar shrinking 76→0 while the keyboard
+            // safe area grows keeps the net bottom inset monotonic,
+            // so the composer tracks the keyboard in one motion
+            // instead of jumping down by the bar height and then
+            // riding back up.
             KeyboardCollapsibleBar(height: Self.accountBarHeight) {
                 accountBar
             }
@@ -871,14 +872,27 @@ struct ContentView: View {
         // onAppear/onChange (ensureActivatedWebViews), never here.
         // Creating a WKWebView + KVO observers during a SwiftUI update
         // pass risks state mutation mid-update and re-entrant layout.
+        //
+        // Only the SELECTED account's web view is in the view
+        // tree. Non-selected live web views stay owned by
+        // WebViewStore (page state, JS probes and workflow reads
+        // keep working off-tree) but are not mounted: mounting
+        // every activated page at opacity 0 made SwiftUI lay out
+        // and composite each one on every resize -- including
+        // every frame of the keyboard animation -- and kept
+        // their renderers competing with the visible page.
+        // Switching accounts mounts the newly selected instance
+        // (identity follows the WKWebView, see below) and
+        // dismantles the outgoing one, which resigns its text
+        // input and pauses media in BrowserWebView.unhost.
         ZStack {
-            ForEach(accountStore.accounts.filter { activatedAccountIDs.contains($0.id) }) { account in
-                if let webView = webViewStore.existingWebView(for: account.id) {
-                    BrowserWebView(webView: webView,
-                                   isActive: account.id == accountStore.selectedAccountID)
+            if let account = selectedAccount {
+                if let webView = webViewStore.existingWebView(
+                    for: account.id
+                ) {
+                    BrowserWebView(webView: webView, isActive: true)
                         // Identity follows the WKWebView instance:
-                        // a rebuild (blocked retry, proxy edit,
-                        // eviction)
+                        // a rebuild (blocked retry, eviction)
                         // must remount the representable
                         // so the replacement enters the view tree
                         // instead of the detached old page staying
@@ -887,10 +901,7 @@ struct ContentView: View {
                         // instance change, covering address reuse
                         // after the old instance deallocates.
                         .id(ObjectIdentifier(webView))
-                        .opacity(account.id == accountStore.selectedAccountID ? 1 : 0)
-                        .allowsHitTesting(account.id == accountStore.selectedAccountID)
-                        .accessibilityHidden(account.id != accountStore.selectedAccountID)
-                } else if account.id == accountStore.selectedAccountID {
+                } else {
                     ProgressView()
                 }
             }
@@ -899,37 +910,18 @@ struct ContentView: View {
         .overlay {
             if let account = selectedAccount,
                let blockedReason = webViewStore.loadBlockedReasons[account.id] {
-                // First load was withheld fail-closed (unusable
-                // proxy / pending-cookie cleanup / migration):
-                // say why instead of showing a silent blank page.
+                // First load was withheld fail-closed
+                // (pending-cookie cleanup / migration): say why
+                // instead of showing a silent blank page.
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle").font(.largeTitle)
                     Text(accountStore.t(blockedReason.localizationKey))
                         .font(.subheadline)
                         .multilineTextAlignment(.center)
-                    // Adaptive degradation advice from the
-                    // recorded proxy-health failure kind (e.g.
-                    // SOCKS domain CONNECT timeout -> HTTPS
-                    // CONNECT entry). Advice only: loading
-                    // stays blocked, never direct.
-                    if blockedReason == .proxyUnusable,
-                       let suggestionKey = ProxyHealthStore
-                           .suggestionLocalizationKey(for: account) {
-                        Text(accountStore.t(suggestionKey))
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
+                    Button(accountStore.t("retry")) {
+                        _ = webViewStore.rebuildWebView(for: account)
                     }
-                    HStack(spacing: 12) {
-                        Button(accountStore.t("retry")) {
-                            _ = webViewStore.rebuildWebView(for: account)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        Button(accountStore.t("edit_proxy")) {
-                            editingAccount = account
-                        }
-                        .buttonStyle(.bordered)
-                    }
+                    .buttonStyle(.borderedProminent)
                 }
                 .padding(20)
                 .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
@@ -944,13 +936,6 @@ struct ContentView: View {
                     Text(loadError)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
-                    if let suggestionKey = ProxyHealthStore
-                        .suggestionLocalizationKey(for: account) {
-                        Text(accountStore.t(suggestionKey))
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
                     Button(accountStore.t("retry")) {
                         // Rebuild, not reload: a wedged web view
                         // would fail the same way on reload.
@@ -972,20 +957,25 @@ struct ContentView: View {
                 .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
             } else if let account = selectedAccount,
                accountStore.loginStates[account.id] == .loggedOut,
+               loginPromptConfirmedID == account.id,
                !loginPromptDismissedIDs.contains(account.id),
+               !webViewStore.selectedNavigationState.isLoading,
                !Self.isAuthPage(
                    webViewStore.selectedNavigationState.currentURL
                ) {
-                // A8: known signed-out only (never .unknown, so
-                // no cold-start flash), not over an auth page
-                // the user is already using, and dismissible
-                // per account for the session. Continue loads
-                // home, revealing the real sign-in flow.
+                // A8: confirmed signed-out only (never .unknown,
+                // never a stale cached loggedOut before the
+                // confirmation probe lands, never mid-load after
+                // a switch), not over an auth page the user is
+                // already using, and dismissible per account for
+                // the session. Continue loads home, revealing
+                // the real sign-in flow.
                 LoginPromptOverlay(
                     language: accountStore.languageMode,
                     accountName: account.displayName,
                     onContinue: {
                         loginPromptDismissedIDs.insert(account.id)
+                        loginPromptConfirmedID = nil
                         webViewStore.load(
                             accountID: account.id,
                             url: WebViewStore.homeURL
@@ -993,6 +983,7 @@ struct ContentView: View {
                     },
                     onDismiss: {
                         loginPromptDismissedIDs.insert(account.id)
+                        loginPromptConfirmedID = nil
                     }
                 )
             }
@@ -1180,21 +1171,6 @@ struct ContentView: View {
                     store: accountStore, account: account,
                     size: 44, circular: true
                 )
-                .overlay(alignment: .bottomTrailing) {
-                    // Proxy status dot: blue = per-account
-                    // proxy, gray = direct.
-                    Circle()
-                        .fill(account.proxySettings != nil
-                            ? Color.blue : Color.gray.opacity(0.6))
-                        .frame(width: 10, height: 10)
-                        .overlay(Circle().stroke(
-                            Color.black.opacity(0.35), lineWidth: 1
-                        ))
-                        .accessibilityLabel(accountStore.t(
-                            account.proxySettings != nil
-                                ? "proxy_on" : "proxy_off"
-                        ))
-                }
                 if isSelected {
                     Text(account.displayName)
                         .font(.subheadline.weight(.semibold))
@@ -1217,13 +1193,7 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.18), value: isSelected)
         .buttonStyle(.plain)
-        // The button label overrides child labels, so fold the
-        // proxy-dot status into it for VoiceOver.
-        .accessibilityLabel(
-            "\(account.displayName), "
-                + accountStore.t(account.proxySettings != nil
-                    ? "proxy_on" : "proxy_off")
-        )
+        .accessibilityLabel(account.displayName)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             if sharedSpaceStore.isEnabled {
@@ -1355,16 +1325,21 @@ struct ContentView: View {
 
     /// Adaptive account-switch prewarm (innovation): after the
     /// selected page is up, warm the single most likely next
-    /// account (recent use x proxy health, see
-    /// WebViewStore.prewarmCandidates) in the spare live slot
+    /// account (recent use, see WebViewStore.prewarmCandidates)
+    /// in the spare live slot
     /// so switching to it is instant. Delayed and re-checked
     /// (selection unchanged, foreground, keyboard idle) so it
     /// never competes with the switch animation or typing;
     /// Low Power Mode / single-slot devices prewarm nothing.
     private func scheduleAdaptivePrewarm(selectedID: UUID) {
+        // ensureActivatedWebViews runs on many UI events; one
+        // pending prewarm per selection is enough.
+        guard prewarmScheduledID != selectedID else { return }
+        prewarmTask?.cancel()
+        prewarmScheduledID = selectedID
         let store = accountStore
         let webStore = webViewStore
-        Task { @MainActor in
+        prewarmTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard !Task.isCancelled,
                   store.selectedAccountID == selectedID,
@@ -1376,9 +1351,70 @@ struct ContentView: View {
                   store.accounts.contains(where: {
                       $0.id == candidate.id
                   })
-            else { return }
+            else {
+                if prewarmScheduledID == selectedID {
+                    prewarmScheduledID = nil
+                }
+                return
+            }
             activatedAccountIDs.insert(candidate.id)
             _ = webStore.webView(for: candidate, recordUse: false)
+            if prewarmScheduledID == selectedID {
+                prewarmScheduledID = nil
+            }
+        }
+    }
+
+    /// A8 prompt confirmation (debounce): a cached loggedOut
+    /// alone never shows the prompt. On selection / login-state
+    /// / navigation changes this re-probes the selected
+    /// account's cookies and, only if it is STILL selected,
+    /// still loggedOut, not loading and not on an auth page
+    /// after the delay, confirms the prompt for that account
+    /// id. Any switch or state correction cancels/replaces the
+    /// pending confirmation, so results are bound to the
+    /// account they were probed for.
+    private func scheduleLoginPromptConfirmation() {
+        loginPromptTask?.cancel()
+        loginPromptTask = nil
+        guard let account = selectedAccount,
+              accountStore.loginStates[account.id] == .loggedOut,
+              !loginPromptDismissedIDs.contains(account.id),
+              !webViewStore.selectedNavigationState.isLoading,
+              !Self.isAuthPage(
+                  webViewStore.selectedNavigationState.currentURL
+              ) else {
+            // Clear a confirmation that no longer applies:
+            // another account is selected, or this one signed
+            // in / was dismissed (a future sign-out must go
+            // through confirmation again). Loading/auth-page
+            // transients keep it, so returning home does not
+            // re-delay a prompt already confirmed.
+            if let confirmed = loginPromptConfirmedID,
+               confirmed != selectedAccount?.id
+                || accountStore.loginStates[confirmed] != .loggedOut
+                || loginPromptDismissedIDs.contains(confirmed) {
+                loginPromptConfirmedID = nil
+            }
+            return
+        }
+        if loginPromptConfirmedID == account.id { return }
+        let accountID = account.id
+        // Fresh cookie probe first: pending-cookie apply or a
+        // just-finished page load may already have restored
+        // the session behind the cached loggedOut.
+        accountStore.refreshLoginState(id: accountID)
+        loginPromptTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled,
+                  selectedAccount?.id == accountID,
+                  accountStore.loginStates[accountID] == .loggedOut,
+                  !loginPromptDismissedIDs.contains(accountID),
+                  !webViewStore.selectedNavigationState.isLoading,
+                  !Self.isAuthPage(
+                      webViewStore.selectedNavigationState.currentURL
+                  ) else { return }
+            loginPromptConfirmedID = accountID
         }
     }
 
@@ -1450,6 +1486,14 @@ struct ContentView: View {
     }
 
     private func selectAccount(_ account: Account) {
+        // The tapped account may have been deleted since the
+        // view that captured it was built (context menu, group
+        // sheet, pending-open): never select a ghost id, which
+        // would point the web-view store at an account with no
+        // page and strand the UI on a blank area.
+        guard accountStore.accounts.contains(
+            where: { $0.id == account.id }
+        ) else { return }
         activatedAccountIDs.insert(account.id)
         // Web-view store first (see workflow onSelectAccount),
         // then the account store, then create/load.
@@ -1467,10 +1511,16 @@ struct ContentView: View {
         guard accountStore.deleteAccount(id: account.id) else {
             return
         }
-        if webViewStore.selectedAccountID == account.id,
-           let replacement = accountStore.selectedAccount {
-            activatedAccountIDs.insert(replacement.id)
-            webViewStore.selectedAccountID = replacement.id
+        if webViewStore.selectedAccountID == account.id {
+            if let replacement = accountStore.selectedAccount {
+                activatedAccountIDs.insert(replacement.id)
+                webViewStore.selectedAccountID = replacement.id
+            } else {
+                // No account left: clear the store selection
+                // too, instead of leaving it pointed at the
+                // deleted id until the next sync.
+                webViewStore.selectedAccountID = nil
+            }
         }
         activatedAccountIDs.remove(account.id)
         // Full teardown, not just the live web view: resume/
@@ -1563,6 +1613,27 @@ struct ContentView: View {
                 )
                 return
             }
+            // The payload build awaited: the target account may
+            // have been deleted, the space unbound/deleted, or
+            // its entries removed meanwhile. Re-validate the
+            // whole binding before switching accounts or
+            // feeding anything into a page.
+            guard accountStore.accounts.contains(
+                      where: { $0.id == target.id }
+                  ),
+                  sharedSpaceStore.canUse(
+                      spaceID: spaceID, accountID: target.id
+                  ),
+                  sharedSpaceStore.space(id: spaceID) != nil,
+                  !sharedSpaceStore.entries(for: spaceID)
+                      .filter({ entryIDs.contains($0.id) }).isEmpty
+            else {
+                feedNotice = FeedNotice(
+                    title: accountStore.t("shared_spaces"),
+                    message: accountStore.t("space_not_bound")
+                )
+                return
+            }
             selectAccount(target)
             let isImage = entries.count == 1 && entries.first?.kind == .image
             guard let data = payload.data else {
@@ -1578,6 +1649,23 @@ struct ContentView: View {
             }
             // Let the target account page settle after the switch.
             try? await Task.sleep(nanoseconds: 800_000_000)
+            // Re-check after the settle wait: if the user
+            // switched away (or the target was deleted) the
+            // file must not be attached to a background page
+            // the user is not looking at.
+            guard accountStore.selectedAccountID == target.id,
+                  accountStore.accounts.contains(
+                      where: { $0.id == target.id }
+                  ) else {
+                LocalPasteboard.setString(prompt)
+                feedNotice = FeedNotice(
+                    title: accountStore.t("shared_spaces"),
+                    message: accountStore.t("space_feed_failed"),
+                    stagedURL: payload.stagedURL,
+                    stagedIsImage: isImage
+                )
+                return
+            }
             let verdict = await webViewStore.feedFile(
                 accountID: target.id,
                 fileName: payload.fileName,
@@ -1586,8 +1674,13 @@ struct ContentView: View {
             )
             // Handoff prompt goes to the clipboard for the user to
             // paste; feeding itself never fills or sends text.
+            // A target deleted during the feed gets the failure
+            // notice, never a success claim for a gone account.
             LocalPasteboard.setString(prompt)
-            if verdict != nil {
+            if verdict != nil,
+               accountStore.accounts.contains(
+                   where: { $0.id == target.id }
+               ) {
                 feedNotice = FeedNotice(
                     title: accountStore.t("shared_spaces"),
                     message: accountStore.t("space_feed_attached")
@@ -1641,10 +1734,33 @@ struct ContentView: View {
         Task { @MainActor in
             // Let the page/composer settle after foregrounding.
             try? await Task.sleep(nanoseconds: 800_000_000)
+            // Re-check after the wait: the account may have
+            // been deleted, or the user may have switched to
+            // another account -- shared text must only land in
+            // the composer the user is actually looking at,
+            // never silently in a background account's draft.
+            guard accountStore.selectedAccountID == account.id,
+                  accountStore.accounts.contains(
+                      where: { $0.id == account.id }
+                  ) else {
+                LocalPasteboard.setString(text)
+                feedNotice = FeedNotice(
+                    title: accountStore.t(
+                        "feature_share_received"
+                    ),
+                    message: accountStore.t(
+                        "feature_share_fill_failed"
+                    )
+                )
+                return
+            }
             let filled = await webViewStore.fillComposer(
                 accountID: account.id, text: text
             )
-            if filled {
+            if filled,
+               accountStore.accounts.contains(
+                   where: { $0.id == account.id }
+               ) {
                 feedNotice = FeedNotice(
                     title: accountStore.t(
                         "feature_share_received"

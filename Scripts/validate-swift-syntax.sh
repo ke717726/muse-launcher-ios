@@ -1,5 +1,5 @@
 #!/bin/sh
-# Static validation for MuseLauncher 1.5.7 (47). No iOS SDK required for
+# Static validation for MuseLauncher 1.5.7 (50). No iOS SDK required for
 # the structured checks; the default mode additionally parses every Swift
 # source with swiftc when available.
 #
@@ -9,7 +9,7 @@
 #   validate-swift-syntax.sh --structured [repo-root]
 #       Structured checks only (python3 stdlib): Info.plist / privacy
 #       manifest exact category<->reason pairing / InfoPlist.strings
-#       parsing / project.yml + codemagic.yaml exact values / 57-file
+#       parsing / project.yml + codemagic.yaml exact values / 56-file
 #       manifest vs actual tree / icon PNG / Localization.swift key
 #       completeness / required-reason API symbol scan / workflow
 #       action SHA pins / script exec bits. This replaces the old
@@ -31,7 +31,7 @@
 #       `xcodebuild -showBuildSettings` output checks (resolved values,
 #       not just project.yml declarations).
 #
-# There is no unit/UI test target (adding one would change the 57-file
+# There is no unit/UI test target (adding one would change the 56-file
 # manifest); these static checks plus the Release compile are the CI
 # gate. They do not prove iOS 17 runtime behaviour -- see README.
 set -eu
@@ -55,7 +55,7 @@ from pathlib import Path
 
 MODE, DEFAULT_ROOT = sys.argv[1], Path(sys.argv[2])
 ARGS = sys.argv[3:]
-VERSION, BUILD, BUNDLE = "1.5.7", "47", "com.misskey24.muselauncher"
+VERSION, BUILD, BUNDLE = "1.5.7", "50", "com.misskey24.muselauncher"
 USAGE_KEYS = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
               "NSPhotoLibraryUsageDescription",
               "NSPhotoLibraryAddUsageDescription"]
@@ -359,26 +359,20 @@ def check_localization(root):
         if f.name == "Localization.swift":
             continue
         body = f.read_text(encoding="utf-8")
-        for m in re.finditer(r'(?:\bt|\.t|L10n\.text)\(\s*"([A-Za-z0-9_]+)"', body):
+        for m in re.finditer(r'(?:\bt|\.t|L10n\.text|fdText|Feature\w*L10n\.text|fgText)\(\s*"([A-Za-z0-9_]+)"', body):
             used.setdefault(m.group(1), []).append(f.name)
     missing = sorted(set(used) - set(keys))
-    # fdText keys resolve against FeatureData's fdTable first,
-    # then the main L10n table; every fdText literal must exist
-    # in one of them.
-    fd_body = (root / "Sources/FeatureData.swift").read_text(
-        encoding="utf-8")
-    fd_keys = set(re.findall(
-        r'^\s*"([A-Za-z0-9_]+)":\s*FDEntry\(', fd_body, re.M))
-    fd_used = {}
+    # No duplicate in-file L10n tables: every wrapper (fdText,
+    # Feature*L10n, fgText) resolves against the central table
+    # above, so an Entry(zh:en:) table anywhere else can only
+    # drift from it (four such tables were removed in (50)).
     for f in sorted((root / "Sources").glob("*.swift")):
+        if f.name == "Localization.swift":
+            continue
         body = f.read_text(encoding="utf-8")
-        for m in re.finditer(r'\bfdText\(\s*"([A-Za-z0-9_]+)"', body):
-            fd_used.setdefault(m.group(1), []).append(f.name)
-    fd_missing = sorted(set(fd_used) - fd_keys - set(keys))
-    check(not fd_missing,
-          f"fdText keys used but not defined: {fd_missing}")
-    print(f"fdText: {len(fd_keys)} fdTable keys, "
-          f"{len(fd_used)} literal uses")
+        check(not re.search(r'\b(?:FDEntry|Entry)\(\s*zh:', body),
+              f"{f.name}: duplicate in-file L10n table entry; "
+              "put the key in Localization.swift instead")
     check(not missing, f"L10n keys used but not defined: {missing}")
     unused = sorted(set(keys) - set(used))
     print(f"L10n: {len(keys)} keys, {len(used)} literal uses, "
@@ -468,6 +462,48 @@ def check_share_overlay(root):
         check(group in body and "ml.pendingShare.v1" in body,
               f"{rel} pending-share group/key out of sync")
 
+def check_manifest_copies(root, manifest):
+    # The three hard-coded CI copies of the 56-file list
+    # (build.yml guard, unpack-source.yml REQUIRED,
+    # codemagic.yaml) must match Scripts/source-manifest.txt
+    # verbatim, entry for entry, in order -- including exact
+    # indentation. These lists live inside YAML block scalars
+    # indented 10 spaces; one entry indented further (the
+    # 1.5.7 (49) Sources/Scripts.swift line carried 10 extra
+    # spaces in build.yml and codemagic.yaml) survives the
+    # YAML dedent as a leading-space path that matches no
+    # tracked file, failing the guard on a clean tree. A
+    # sorted-set comparison in CI could not see that locally;
+    # this check can.
+    for rel, var in ((".github/workflows/build.yml", "EXPECTED_FILES"),
+                     (".github/workflows/unpack-source.yml", "REQUIRED"),
+                     ("codemagic.yaml", "EXPECTED_FILES")):
+        lines = (root / rel).read_text(encoding="utf-8").splitlines()
+        starts = [i for i, ln in enumerate(lines)
+                  if f'{var}="' in ln]
+        check(len(starts) == 1,
+              f"{rel}: expected exactly one {var}= list, found {len(starts)}")
+        i = starts[0]
+        first = lines[i].split(f'{var}="', 1)[1]
+        entries = [first]
+        indent = len(lines[i]) - len(lines[i].lstrip(" "))
+        for ln in lines[i + 1:]:
+            check(ln.startswith(" " * indent)
+                  and not ln[indent:].startswith(" "),
+                  f"{rel}: manifest entry line has wrong indentation "
+                  f"(expected exactly {indent} spaces): {ln!r}")
+            entry = ln[indent:]
+            if entry.endswith('"'):
+                entries.append(entry[:-1])
+                break
+            entries.append(entry)
+        else:
+            fail(f"{rel}: {var} list is not terminated")
+        check(entries == manifest,
+              f"{rel}: {var} list != Scripts/source-manifest.txt verbatim; "
+              f"first diff: "
+              f"{next((f'{a!r} != {b!r}' for a, b in zip(entries, manifest) if a != b), f'length {len(entries)} != {len(manifest)}')}")
+
 def structured(root):
     check((root / "project.yml").is_file(), f"{root} is not the repo root")
     check(not (root / "hidden").exists() and not (root / "hidden").is_symlink(),
@@ -475,9 +511,9 @@ def structured(root):
     manifest_text = (root / "Scripts/source-manifest.txt").read_text(encoding="utf-8")
     manifest = [ln.strip() for ln in manifest_text.splitlines()
                 if ln.strip() and not ln.startswith("#")]
-    check(len(manifest) == 57, f"manifest has {len(manifest)} entries, expected 57")
+    check(len(manifest) == 56, f"manifest has {len(manifest)} entries, expected 56")
     check(manifest == sorted(manifest), "manifest is not sorted")
-    check(len(set(manifest)) == 57, "manifest has duplicates")
+    check(len(set(manifest)) == 56, "manifest has duplicates")
     for rel in manifest:
         p = root / rel
         check(not p.is_symlink() and p.is_file() and p.stat().st_size > 0,
@@ -499,8 +535,9 @@ def structured(root):
                 continue
             actual.append(rel)
     check(sorted(actual) == manifest,
-          f"tree file set != 57-file manifest; extra={sorted(set(actual)-set(manifest))} "
+          f"tree file set != 56-file manifest; extra={sorted(set(actual)-set(manifest))} "
           f"missing={sorted(set(manifest)-set(actual))}")
+    check_manifest_copies(root, manifest)
     swift = sorted(p.name for p in (root / "Sources").glob("*.swift"))
     manifest_swift = sorted(Path(m).name for m in manifest if m.startswith("Sources/"))
     check(swift == manifest_swift, f"Sources/*.swift {swift} != manifest {manifest_swift}")
@@ -551,7 +588,7 @@ def structured(root):
     for needle in (f"{VERSION} ({BUILD})", BUNDLE, "Xcode 26.4", "2.49.1"):
         check(needle in readme, f"README.md lacks {needle}")
     print(f"Structured checks passed: {VERSION} ({BUILD}), {BUNDLE}, "
-          f"57-file manifest, privacy pairing, bilingual strings, L10n, icon.")
+          f"56-file manifest, privacy pairing, bilingual strings, L10n, icon.")
 
 def check_macho(data, label):
     check(len(data) > 64, f"{label}: executable too small")

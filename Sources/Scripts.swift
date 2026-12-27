@@ -678,10 +678,28 @@ enum InjectedScripts {
     static let autoApproveStartScript = """
     (function () {
       if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
-      if (window.__mlAutoApprove && window.__mlAutoApprove.running) return;
+      if (window.__mlAutoApprove && window.__mlAutoApprove.running) {
+        // Re-start of a keyboard-paused instance resumes it
+        // instead of leaving it paused forever.
+        if (window.__mlAutoApprove.resume) {
+          window.__mlAutoApprove.resume();
+        } else {
+          window.__mlAutoApprove.paused = false;
+        }
+        return;
+      }
 
       var state = {
         running: true,
+        // Set synchronously by the tiny pause script the
+        // moment the keyboard shows (see WebViewStore):
+        // scan/schedule/mutation all bail out while paused,
+        // so no DOM work competes with the keyboard
+        // animation or typing. The full stop still lands
+        // after the animation; resume() below covers a
+        // keyboard that hides before that stop fires.
+        paused: false,
+        observing: false,
         observer: null,
         timer: null,
         debounce: null,
@@ -1023,7 +1041,7 @@ enum InjectedScripts {
       }
 
       function scan() {
-        if (!state.running || document.hidden) return;
+        if (!state.running || state.paused || document.hidden) return;
         // Global min interval coalesces the mutation debounce,
         // the interval tick and the post-tap rescan, which could
         // otherwise stack three full button scans back to back.
@@ -1056,6 +1074,7 @@ enum InjectedScripts {
       }
 
       function schedule() {
+        if (state.paused) return;
         if (state.debounce) clearTimeout(state.debounce);
         // Typing mutations land past the input-pause window
         // instead of waking a scan that would only bounce off it.
@@ -1075,30 +1094,49 @@ enum InjectedScripts {
       // one revealed by an attribute change, which childList
       // observation never saw anyway).
       var MUTATION_KEYWORDS = /(\\b(allow|approve|grant|review|permissions?|approvals?|authori[sz]ation)\\b|允许|批准|同意|授权|审核|权限|审批)/i;
+      // Bounded text head WITHOUT materialising textContent:
+      // reading .textContent of a huge added subtree (a
+      // streamed message) allocates its entire text just to
+      // test a 4000-char slice. Walk text nodes instead,
+      // accumulating at most `cap` chars from at most 200
+      // nodes -- the scale check happens before any large
+      // string exists. A card-sized subtree carries its copy
+      // and label well within the head.
+      function textHead(node, cap) {
+        if (node.nodeType === 3) {
+          return (node.nodeValue || "").substring(0, cap);
+        }
+        var out = "";
+        var walker = document.createTreeWalker(
+          node, NodeFilter.SHOW_TEXT
+        );
+        var visited = 0;
+        var current;
+        while ((current = walker.nextNode()) !== null
+               && visited < 200 && out.length < cap) {
+          visited += 1;
+          out += (current.nodeValue || "")
+            .substring(0, cap - out.length);
+        }
+        return out;
+      }
       function mutationRelevant(records) {
         for (var i = 0; i < records.length && i < 1000; i++) {
           var added = records[i].addedNodes;
           if (!added) continue;
           for (var j = 0; j < added.length && j < 1000; j++) {
             var node = added[j];
-            var text = null;
-            if (node.nodeType === 3) {
-              text = node.nodeValue;
-            } else if (node.nodeType === 1) {
+            if (node.nodeType === 1) {
               var label = node.getAttribute
                 ? node.getAttribute("aria-label") : null;
               if (label && MUTATION_KEYWORDS.test(label)) {
                 return true;
               }
-              text = node.textContent;
+            } else if (node.nodeType !== 3) {
+              continue;
             }
-            if (!text) continue;
-            // A card-sized subtree carries its copy and label
-            // well within the head; capping the tested slice
-            // keeps a huge added message cheap to reject.
-            if (MUTATION_KEYWORDS.test(
-                  text.length > 4000
-                    ? text.substring(0, 4000) : text)) {
+            var text = textHead(node, 4000);
+            if (text && MUTATION_KEYWORDS.test(text)) {
               return true;
             }
           }
@@ -1107,22 +1145,75 @@ enum InjectedScripts {
       }
 
       state.observer = new MutationObserver(function (records) {
+        if (state.paused) return;
         if (mutationRelevant(records)) schedule();
       });
-      state.observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
-      // Mutation debounce is the primary trigger; the interval is
-      // only a backstop for cards that appear without a DOM
-      // mutation we observe (or that the keyword gate above
-      // misses), so it runs at 15s instead of waking a full
-      // scan every 6s for the page's whole life.
-      state.timer = setInterval(scan, 15000);
+      // Pause is a real disconnect, not just a flag: while the
+      // keyboard is up the observer must not even receive
+      // mutation records (streaming replies mutate constantly,
+      // and record delivery + the paused check still cost
+      // main-thread turns through typing), and the backstop
+      // interval must not wake scan() at all. Resume
+      // reconnects both; attempt counts/menu state survive.
+      state.pause = function () {
+        state.paused = true;
+        if (state.observer) state.observer.disconnect();
+        state.observing = false;
+        if (state.timer) { clearInterval(state.timer); state.timer = null; }
+        if (state.debounce) { clearTimeout(state.debounce); state.debounce = null; }
+      };
+      state.resume = function () {
+        state.paused = false;
+        if (state.observer && !state.observing) {
+          state.observer.observe(
+            document.body || document.documentElement,
+            { childList: true, subtree: true }
+          );
+          state.observing = true;
+        }
+        // Mutation debounce is the primary trigger; the interval
+        // is only a backstop for cards that appear without a DOM
+        // mutation we observe (or that the keyword gate above
+        // misses), so it runs at 15s instead of waking a full
+        // scan every 6s for the page's whole life.
+        if (!state.timer) state.timer = setInterval(scan, 15000);
+        schedule();
+      };
+      state.resume();
       // First scan is deferred, not immediate: injection happens
       // on selection/page-finish, exactly when the page (and
       // possibly the keyboard) is busiest. A card already on
-      // screen is still picked up within ~1s.
+      // screen is still picked up within ~1s. (Replace the
+      // debounce resume() just scheduled, don't stack a second.)
+      if (state.debounce) clearTimeout(state.debounce);
       state.debounce = setTimeout(scan, 900);
     })();
     """
+
+    /// Tiny synchronous pause evaluated in the willShow turn
+    /// itself: the full stop script is deferred past the
+    /// keyboard animation, and without this the scanner's
+    /// mutation observer / interval kept doing DOM work
+    /// through the animation and early typing. pause() truly
+    /// disconnects the observer and clears the interval (the
+    /// old flag-only pause still received every mutation
+    /// record); no DOM reads. The fallback covers a scanner
+    /// injected by an older build without pause().
+    static let autoApprovePauseScript =
+        "if(window.__mlAutoApprove){"
+        + "if(window.__mlAutoApprove.pause)"
+        + "window.__mlAutoApprove.pause();"
+        + "else{window.__mlAutoApprove.paused=true;"
+        + "if(window.__mlAutoApprove.debounce)"
+        + "clearTimeout(window.__mlAutoApprove.debounce);}}"
+
+    /// Resume for a keyboard that hid before the deferred
+    /// stop fired (the instance was paused, never stopped,
+    /// so no restart is owed -- it just unpauses and scans).
+    static let autoApproveResumeScript =
+        "if(window.__mlAutoApprove"
+        + "&&window.__mlAutoApprove.resume)"
+        + "window.__mlAutoApprove.resume();"
 
     static let autoApproveStopScript = """
     (function () {
@@ -1130,6 +1221,7 @@ enum InjectedScripts {
       if (!state) return;
       state.running = false;
       if (state.observer) state.observer.disconnect();
+      state.observing = false;
       if (state.timer) clearInterval(state.timer);
       if (state.debounce) clearTimeout(state.debounce);
       try { if (state.compositionStart) document.removeEventListener("compositionstart", state.compositionStart, true); } catch (e) {}
@@ -1346,7 +1438,23 @@ enum InjectedScripts {
     (function () {
       var result = { threads: [], pageNotFound: false };
       try {
-        var bodyText = document.body ? (document.body.innerText || "").substring(0, 4000) : "";
+        // Bounded text head via TreeWalker: body.innerText
+        // forced a full-page layout and materialised the
+        // whole document text just to test a 4000-char head.
+        var bodyText = "";
+        if (document.body) {
+          var walker = document.createTreeWalker(
+            document.body, NodeFilter.SHOW_TEXT
+          );
+          var node;
+          var visited = 0;
+          while ((node = walker.nextNode()) !== null
+                 && visited < 300 && bodyText.length < 4000) {
+            visited += 1;
+            bodyText += (node.nodeValue || "")
+              .substring(0, 4000 - bodyText.length) + " ";
+          }
+        }
         result.pageNotFound = /(404|page not found|conversation not found|找不到|不存在|已删除)/i.test(bodyText);
         var pattern = /^\\/(thread|chat|conversation|c)\\/([A-Za-z0-9_-]{4,})/;
         var seen = {};
@@ -1373,8 +1481,19 @@ enum InjectedScripts {
         var anchors = document.querySelectorAll("a[href]");
         for (var i = 0; i < anchors.length && i < 5000 && result.threads.length < 25; i++) {
           var anchor = anchors[i];
-          var title = anchor.innerText || anchor.getAttribute("aria-label") ||
-                      anchor.getAttribute("title") || "";
+          // href first, text last: pathname/hostname are
+          // cheap parsed-URL reads, while innerText forces
+          // layout per anchor. Only anchors that already
+          // look like conversation links pay for title text
+          // (textContent, never innerText, capped before
+          // cleanTitle's own cap).
+          if (!pattern.test(anchor.pathname || "")) continue;
+          if (!/(^|\\.)muse\\.ai$/i.test(anchor.hostname || "")) {
+            continue;
+          }
+          var title = anchor.getAttribute("aria-label") ||
+                      anchor.getAttribute("title") ||
+                      (anchor.textContent || "").substring(0, 200);
           addThread(anchor.href, title);
         }
       } catch (e) {}
@@ -1436,7 +1555,26 @@ enum InjectedScripts {
         }
         function shortText(el) {
           if (!el) return "";
-          var text = clean(el.innerText || el.textContent || "");
+          // Bounded head, never innerText/textContent of a
+          // whole ancestor subtree (layout + full-string
+          // allocation per image per ancestor). Anything
+          // longer than the cap cannot clean down to a
+          // <=60-char label worth matching, except through
+          // extreme whitespace, which the 240-char raw budget
+          // already absorbs.
+          var raw = "";
+          var walker = document.createTreeWalker(
+            el, NodeFilter.SHOW_TEXT
+          );
+          var node;
+          var visited = 0;
+          while ((node = walker.nextNode()) !== null
+                 && visited < 50 && raw.length < 240) {
+            visited += 1;
+            raw += (node.nodeValue || "")
+              .substring(0, 240 - raw.length) + " ";
+          }
+          var text = clean(raw);
           return text.length <= 60 ? text : "";
         }
         function bestSrc(img) {
@@ -1476,6 +1614,9 @@ enum InjectedScripts {
             }
           }
           if (!src) return "";
+          // data: sources can be megabytes; URL-parsing one
+          // copies it whole. The prefix is the whole check.
+          if (src.indexOf("data:image/") === 0) return src;
           try {
             var parsed = new URL(src, location.href);
             if (parsed.protocol === "https:"
@@ -1544,7 +1685,11 @@ enum InjectedScripts {
           }
           var context = contextParts.join(" ");
           var nearby = nearbyParts.join(" | ");
-          var srcLower = item.src.toLowerCase();
+          // Hint checks only ever look for short keywords;
+          // lowercasing a multi-MB data: src per candidate
+          // was pure waste. 512 chars covers scheme/host/path
+          // hints for real URLs.
+          var srcLower = item.src.substring(0, 512).toLowerCase();
           var score = 0;
           var reasons = [];
           function add(points, reason) {

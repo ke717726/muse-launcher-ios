@@ -29,6 +29,19 @@ final class KeyboardActivityCenter: ObservableObject {
     static let shared = KeyboardActivityCenter()
 
     @Published private(set) var isVisible = false
+    /// Animation parameters of the keyboard transition that
+    /// most recently flipped `isVisible`, captured from the
+    /// same notification (duration + curve). The account-bar
+    /// slot animates its height with exactly these, in the
+    /// same transaction as the system's keyboard safe-area
+    /// animation, so the net bottom inset (keyboard overlap
+    /// growing while the bar shrinks, or the reverse on hide)
+    /// moves monotonically instead of jumping by the bar
+    /// height first and then tracking the keyboard.
+    /// Zero duration = no animation (background reset,
+    /// foreground recalibration, interactive frame changes).
+    @Published private(set) var transitionDuration: TimeInterval = 0
+    @Published private(set) var transitionCurveRawValue: Int = 0
     private(set) var lastChangeAt = Date.distantPast
     /// H1: willHide flips isVisible at the START of the hide
     /// animation; page work must stay deferred until it ends.
@@ -67,17 +80,19 @@ final class KeyboardActivityCenter: ObservableObject {
             ) { [weak self] note in
                 let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
                 let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+                let curve = (note.userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.intValue ?? 0
                 // queue: .main already delivers on the main thread,
                 // so handle synchronously instead of hopping through
                 // a Task: `isVisible` then flips in the same runloop
                 // turn as willShow/willHide, and the account bar's
-                // instant collapse lands in the same transaction as
-                // the system's keyboard safe-area animation instead
-                // of a frame or two behind it (bar lingering, then
-                // snapping away mid-animation).
+                // collapse animation (same duration/curve, see
+                // KeyboardCollapsibleBar) starts in the same
+                // transaction as the system's keyboard safe-area
+                // animation instead of a frame or two behind it.
                 MainActor.assumeIsolated {
                     self?.handleKeyboardNotification(
-                        name: name, frame: frame, duration: duration
+                        name: name, frame: frame, duration: duration,
+                        curveRawValue: curve
                     )
                 }
             }
@@ -117,7 +132,8 @@ final class KeyboardActivityCenter: ObservableObject {
     private func handleKeyboardNotification(
         name: Notification.Name,
         frame: CGRect?,
-        duration: TimeInterval = 0.25
+        duration: TimeInterval = 0.25,
+        curveRawValue: Int = 0
     ) {
         switch name {
         case UIResponder.keyboardWillHideNotification:
@@ -126,32 +142,68 @@ final class KeyboardActivityCenter: ObservableObject {
             hideGraceUntil = Date().addingTimeInterval(
                 max(duration, 0.2) + 0.05
             )
-            setVisible(false)
+            setVisible(
+                false, duration: duration, curveRawValue: curveRawValue
+            )
         case UIResponder.keyboardDidHideNotification:
             frameBeforeBackgroundReset = nil
             if let frame { lastFrame = frame }
-            setVisible(false)
+            // didHide settles state only; the willHide flip
+            // already animated the bar. No second animation.
+            setVisible(false, duration: 0, curveRawValue: 0)
         default:
+            // willShow/didShow: a first-responder probe cached
+            // from before this input session ("not found" from
+            // a stale-state check) must not let waitUntilIdle
+            // declare the fresh keyboard stale and reset it.
+            if name == UIResponder.keyboardWillShowNotification
+                || name == UIResponder.keyboardDidShowNotification {
+                lastFirstResponderCheckAt = .distantPast
+                lastFirstResponderCheckFound = true
+            }
             // willShow / didShow / willChangeFrame: trust the actual
             // end frame. didShow in particular must re-check it — the
             // keyboard may have settled parked or as a short accessory
             // bar (hardware keyboard) despite the show notification.
             guard let frame else {
                 if name != UIResponder.keyboardWillChangeFrameNotification {
-                    setVisible(true)
+                    setVisible(
+                        true, duration: duration,
+                        curveRawValue: curveRawValue
+                    )
                 }
                 return
             }
             lastFrame = frame
             // H4: interactive drag / frame change while visible
-            // must not flip hidden early; only willHide/didHide
-            // (or zero overlap) hides.
+            // must not flip hidden early. Only willHide/didHide
+            // -- or a frame with literally zero overlap with
+            // the window -- hides; a partially dragged-down
+            // keyboard (small but non-zero overlap, under the
+            // isOnScreen accessory threshold) is still up, and
+            // hiding there popped the account bar back in
+            // mid-drag, then out again on release.
             if name == UIResponder.keyboardWillChangeFrameNotification,
-               isVisible, Self.overlapHeight(frame: frame) > 0 {
+               isVisible {
+                if Self.overlapHeight(frame: frame) == 0 {
+                    setVisible(
+                        false, duration: duration,
+                        curveRawValue: curveRawValue
+                    )
+                }
                 return
             }
             hideGraceUntil = .distantPast
-            setVisible(Self.isOnScreen(frame: frame))
+            // didShow settles only (willShow animated); a
+            // willChangeFrame that raises the keyboard from
+            // hidden carries the real transition parameters.
+            let animated =
+                name != UIResponder.keyboardDidShowNotification
+            setVisible(
+                Self.isOnScreen(frame: frame),
+                duration: animated ? duration : 0,
+                curveRawValue: animated ? curveRawValue : 0
+            )
         }
     }
 
@@ -201,10 +253,47 @@ final class KeyboardActivityCenter: ObservableObject {
         return best
     }
 
-    private func setVisible(_ visible: Bool) {
+    private func setVisible(
+        _ visible: Bool,
+        duration: TimeInterval = 0,
+        curveRawValue: Int = 0
+    ) {
         guard isVisible != visible else { return }
+        // Publish the transition parameters BEFORE the flip,
+        // in the same main-actor turn: KeyboardCollapsibleBar
+        // reads both in one body pass, so its height animation
+        // uses this transition's duration/curve, never the
+        // previous one's.
+        transitionDuration = max(0, duration)
+        transitionCurveRawValue = curveRawValue
         isVisible = visible
         lastChangeAt = Date()
+    }
+
+    /// SwiftUI animation matching the last keyboard
+    /// transition, or nil for an instant change. The system
+    /// keyboard curve (raw value 7) is not a public
+    /// UIView.AnimationCurve case; it is approximated with
+    /// the ease-in-out timing curve UIKit itself substitutes
+    /// for it, which keeps the bar's height change in step
+    /// with the safe-area animation closely enough that the
+    /// net inset stays monotonic.
+    var transitionAnimation: Animation? {
+        guard transitionDuration > 0 else { return nil }
+        switch UIView.AnimationCurve(
+            rawValue: transitionCurveRawValue
+        ) {
+        case .easeIn:
+            return .easeIn(duration: transitionDuration)
+        case .easeOut:
+            return .easeOut(duration: transitionDuration)
+        case .linear:
+            return .linear(duration: transitionDuration)
+        default:
+            return .timingCurve(
+                0.42, 0, 0.58, 1, duration: transitionDuration
+            )
+        }
     }
 
     private func resetForBackground() {
@@ -324,17 +413,21 @@ final class KeyboardActivityCenter: ObservableObject {
 /// parent and reused across flips, so the bar's own body is not
 /// re-evaluated either; only the slot's frame/opacity change.
 ///
-/// The height change is deliberately NOT animated. Animating it
-/// over the keyboard's duration re-laid-out the parent stack and
-/// resized the WKWebView on every frame (page relayout/repaint
-/// plus glass-capsule clip/shadow re-compositing), stacked on top
-/// of the safe-area resize the system already animates — the
-/// visible keyboard-open frame drops. Instant collapse costs one
-/// layout pass; the composer then rides the system's keyboard
-/// animation alone. Content stays resident (fixedSize + clipped,
-/// never removed) so its scroll offset survives, and opacity 0
-/// keeps the renderer from compositing the hidden bar during the
-/// keyboard animation.
+/// The height change is animated with the keyboard's own
+/// duration/curve (KeyboardActivityCenter.transitionAnimation),
+/// starting in the same turn as willShow/willHide. The old
+/// instant collapse made the net bottom inset non-monotonic:
+/// the bar's 76pt vanished in one frame (page/composer jumped
+/// down by 76pt) and only then did the keyboard safe area grow
+/// and push everything back up -- a visible two-step bounce on
+/// every keyboard open/close. Animating the bar 76 -> 0 over
+/// the same interval the keyboard overlap grows 0 -> ~336 keeps
+/// the sum monotonic, and the WKWebView's per-frame height
+/// change is the keyboard delta MINUS the bar delta, i.e.
+/// smaller than the safe-area resize alone. Content stays
+/// resident (fixedSize + clipped, never removed) so its scroll
+/// offset survives, and opacity 0 keeps the renderer from
+/// compositing the hidden bar during the keyboard animation.
 struct KeyboardCollapsibleBar<Content: View>: View {
     var height: CGFloat
     @ViewBuilder var content: Content
@@ -349,15 +442,14 @@ struct KeyboardCollapsibleBar<Content: View>: View {
 
     var body: some View {
         let keyboardVisible = keyboardCenter.isVisible
-        // Collapse the slot itself (76 -> 0) the instant the
-        // keyboard appears, and restore it on hide. Keeping the
-        // height constant left a 76pt blank band between the
-        // page and the keyboard. The change is not animated
-        // (see the type comment): one layout pass, then the
-        // composer rides the system's keyboard safe-area
-        // animation alone. Content stays resident at its
-        // natural height (fixedSize + clipped, never removed),
-        // so the bar's scroll offset survives both flips.
+        // Collapse the slot itself (76 -> 0) in step with the
+        // keyboard animation, and restore it the same way on
+        // hide. Keeping the height constant left a 76pt blank
+        // band between the page and the keyboard; collapsing
+        // instantly bounced the composer (see the type
+        // comment). Content stays resident at its natural
+        // height (fixedSize + clipped, never removed), so the
+        // bar's scroll offset survives both flips.
         content
             .fixedSize(horizontal: false, vertical: true)
             .frame(height: keyboardVisible ? 0 : height,
@@ -366,7 +458,10 @@ struct KeyboardCollapsibleBar<Content: View>: View {
             .opacity(keyboardVisible ? 0 : 1)
             .allowsHitTesting(!keyboardVisible)
             .accessibilityHidden(keyboardVisible)
-            .animation(nil, value: keyboardVisible)
+            .animation(
+                keyboardCenter.transitionAnimation,
+                value: keyboardVisible
+            )
     }
 }
 

@@ -358,7 +358,11 @@ struct CredentialActionsView: View {
                     )
                 try FileManager.default.createDirectory(
                     at: directory,
-                    withIntermediateDirectories: true
+                    withIntermediateDirectories: true,
+                    attributes: [
+                        .protectionKey:
+                            FileProtectionType.complete
+                    ]
                 )
                 let url = directory
                     .appendingPathComponent(result.fileName)
@@ -375,7 +379,12 @@ struct CredentialActionsView: View {
                     priority: .userInitiated
                 ) { () -> Result<Int, Error> in
                     do {
-                        try archiveData.write(to: url, options: [.atomic])
+                        try archiveData.write(
+                            to: url,
+                            options: [
+                                .atomic, .completeFileProtection
+                            ]
+                        )
                     } catch {
                         return .failure(error)
                     }
@@ -462,7 +471,7 @@ struct CredentialActionsView: View {
                         needRelogin.append(account.displayName)
                     }
                 }
-                store.refreshLoginStates()
+                store.refreshLoginStates(force: true)
                 onImported?(created)
                 var message = store.t("imported_count") + "\(created.count)"
                 if !needRelogin.isEmpty {

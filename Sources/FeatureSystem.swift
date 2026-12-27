@@ -1,5 +1,5 @@
 // FeatureSystem.swift
-// MuseLauncher 1.5.7 / build 47 feature pack. Deployment target iOS 17,
+// MuseLauncher 1.5.7 / build 49 feature pack. Deployment target iOS 17,
 // verified against the iOS 17.1.2 runtime surface: no API newer than
 // iOS 17 is used anywhere in this file (App Intents parts are iOS 16+).
 // This file is additive only; it changes no existing type's behaviour
@@ -24,10 +24,8 @@
 //       snapshot so Shortcuts never has to boot AccountStore.
 //
 // ---------------------------------------------------------------------
-// New localisation keys (bilingual). Merge these into
-// Localization.swift's table when integrating; until then
-// FeatureL10n below serves the same strings so this file is
-// self-contained and the UI is never left showing raw keys.
+// Localisation keys (bilingual), all in Localization.swift's
+// central table; FeatureL10n below is a thin wrapper.
 //
 //   key                              zh                        en
 //   feature_appearance               外观                      Appearance
@@ -109,62 +107,14 @@ import UniformTypeIdentifiers
 import UIKit
 import WebKit
 
-// MARK: - Feature localisation (mirrors the header key list)
+// MARK: - Feature localisation
 
-/// Serves the new keys until they are merged into Localization.swift.
-/// Same contract as L10n: unknown keys echo back unchanged.
+/// Thin wrapper over the central L10n table; the former
+/// in-file duplicate table was removed in 1.5.7 (50).
 enum FeatureL10n {
     static func text(_ key: String, language: LanguageMode) -> String {
-        let central = L10n.text(key, language: language)
-        if central != key { return central }
-        guard let entry = table[key] else { return key }
-        return L10n.resolvedLanguage(language) == .zh ? entry.zh : entry.en
+        L10n.text(key, language: language)
     }
-
-    private struct Entry {
-        let zh: String
-        let en: String
-    }
-
-    private static let table: [String: Entry] = [
-        "feature_appearance": Entry(zh: "外观", en: "Appearance"),
-        "feature_theme": Entry(zh: "主题", en: "Theme"),
-        "feature_theme_system": Entry(zh: "跟随系统", en: "System"),
-        "feature_theme_light": Entry(zh: "浅色", en: "Light"),
-        "feature_theme_dark": Entry(zh: "深色", en: "Dark"),
-        "feature_theme_pure_black": Entry(zh: "纯黑", en: "Pure Black"),
-        "feature_accent_color": Entry(zh: "主题色", en: "Accent Colour"),
-        "feature_accent_custom": Entry(zh: "自定义颜色", en: "Custom Colour"),
-        "feature_density": Entry(zh: "排版密度", en: "Typography Density"),
-        "feature_density_compact": Entry(zh: "紧凑", en: "Compact"),
-        "feature_density_regular": Entry(zh: "标准", en: "Regular"),
-        "feature_density_comfortable": Entry(zh: "宽松", en: "Comfortable"),
-        "feature_appearance_export": Entry(zh: "导出外观设置", en: "Export Appearance"),
-        "feature_appearance_import": Entry(zh: "导入外观设置", en: "Import Appearance"),
-        "feature_appearance_reset": Entry(zh: "恢复默认外观", en: "Reset Appearance"),
-        "feature_appearance_import_failed": Entry(
-            zh: "导入失败，文件不是有效的外观设置",
-            en: "Import failed: not a valid appearance file"
-        ),
-        "feature_appearance_note": Entry(
-            zh: "纯黑主题在深色基础上使用纯黑背景，适合 OLED 屏幕。",
-            en: "Pure Black uses a true-black background on top of Dark, suited to OLED screens."
-        ),
-        "feature_domain_lock": Entry(zh: "域名锁", en: "Domain Lock"),
-        "feature_domain_lock_note": Entry(
-            zh: "开启后网页只能在 muse.ai 及其子域名内跳转，外部链接与第三方登录页会被拦截。",
-            en: "When on, pages can only navigate within muse.ai and its subdomains; external links and third-party sign-in pages are blocked."
-        ),
-        "feature_tracker_blocking": Entry(zh: "追踪拦截", en: "Tracker Blocking"),
-        "feature_tracker_blocking_note": Entry(
-            zh: "拦截已知追踪域名的第三方脚本、图片等子资源，不影响页面跳转。",
-            en: "Blocks third-party scripts, images and other subresources from known tracking domains. Page navigation is unaffected."
-        ),
-        "feature_open_account": Entry(zh: "打开账号", en: "Open Account"),
-        "feature_account_parameter": Entry(zh: "账号", en: "Account"),
-        "feature_opening_account": Entry(zh: "正在打开账号", en: "Opening account"),
-        "feature_cold_start_accounts": Entry(zh: "账号", en: "Accounts")
-    ]
 }
 
 /// Feature toggles persisted in UserDefaults. Domain lock defaults
@@ -864,14 +814,69 @@ enum ContentRuleLists {
 
     /// Synchronous install of already-compiled lists, for the
     /// web-view creation path where awaiting is not possible.
-    /// Lists that are not compiled yet are skipped; call
-    /// `prewarm()` at launch, or `apply(to:)` for the async path.
-    /// Existing lists on the controller are replaced wholesale so
-    /// toggling a flag off actually removes its list.
+    /// Lists that are not compiled yet keep any previously
+    /// installed list (never fail open); call `prewarm()` at
+    /// launch, or `apply(to:)` for the async path. Toggling
+    /// a flag off removes its list.
     /// Per-controller apply generation: a slow compile from an
     /// older apply must never overwrite a newer install.
     @MainActor
     private static var generations: [ObjectIdentifier: Int] = [:]
+
+    /// What is currently installed on each controller, by
+    /// feature. A failed compile must retain the previously
+    /// installed list (fail closed), which requires knowing
+    /// what "previously" was; the controller reference is
+    /// weak so a deallocated controller's entry can never
+    /// alias a new one reusing its address.
+    @MainActor
+    private final class InstalledLists {
+        weak var controller: WKUserContentController?
+        var lock: WKContentRuleList?
+        var tracker: WKContentRuleList?
+        init(_ controller: WKUserContentController) {
+            self.controller = controller
+        }
+    }
+
+    @MainActor private static var installed:
+        [ObjectIdentifier: InstalledLists] = [:]
+
+    @MainActor
+    private static func installedLists(
+        for controller: WKUserContentController
+    ) -> InstalledLists {
+        let key = ObjectIdentifier(controller)
+        if let existing = installed[key],
+           existing.controller === controller {
+            return existing
+        }
+        let fresh = InstalledLists(controller)
+        installed = installed.filter {
+            $0.value.controller != nil
+        }
+        installed[key] = fresh
+        return fresh
+    }
+
+    /// Rebuilds the controller's lists from the final set
+    /// (retained lists included): removeAll+re-add is the
+    /// only WKUserContentController API, and doing it with
+    /// the final set means a compile failure never leaves
+    /// fewer lists than before the apply.
+    @MainActor
+    private static func install(
+        lock: WKContentRuleList?,
+        tracker: WKContentRuleList?,
+        on controller: WKUserContentController
+    ) {
+        controller.removeAllContentRuleLists()
+        if let lock { controller.add(lock) }
+        if let tracker { controller.add(tracker) }
+        let record = installedLists(for: controller)
+        record.lock = lock
+        record.tracker = tracker
+    }
 
     @MainActor
     private static func nextGeneration(
@@ -889,19 +894,24 @@ enum ContentRuleLists {
     @MainActor
     static func applyCached(to controller: WKUserContentController) {
         _ = nextGeneration(for: controller)
-        controller.removeAllContentRuleLists()
-        if FeatureFlags.domainLockEnabled,
-           let list = ContentRuleListCache.shared.cached(
-               identifier: domainLockIdentifier
-           ) {
-            controller.add(list)
-        }
-        if FeatureFlags.trackerBlockingEnabled,
-           let list = ContentRuleListCache.shared.cached(
-               identifier: trackerBlockingIdentifier
-           ) {
-            controller.add(list)
-        }
+        // Cached-only fast path must not strip an installed
+        // list merely because its replacement is not compiled
+        // yet (a fail-open window on every rebuild before the
+        // async compile landed). A disabled feature is
+        // removed; an enabled one keeps whatever is already
+        // installed until apply() compiles the fresh list.
+        let record = installedLists(for: controller)
+        let lock = FeatureFlags.domainLockEnabled
+            ? (ContentRuleListCache.shared.cached(
+                   identifier: domainLockIdentifier
+               ) ?? record.lock)
+            : nil
+        let tracker = FeatureFlags.trackerBlockingEnabled
+            ? (ContentRuleListCache.shared.cached(
+                   identifier: trackerBlockingIdentifier
+               ) ?? record.tracker)
+            : nil
+        install(lock: lock, tracker: tracker, on: controller)
     }
 
     /// Async install: compiles if needed, then replaces the
@@ -932,9 +942,23 @@ enum ContentRuleLists {
         }
         guard generations[ObjectIdentifier(controller)]
             == generation else { return }
-        controller.removeAllContentRuleLists()
-        if let lockList { controller.add(lockList) }
-        if let trackerList { controller.add(trackerList) }
+        // Compile failure retains the previously installed
+        // list for that feature instead of failing open: the
+        // old code removed everything and re-added only the
+        // lists that compiled, so one bad compile silently
+        // disabled the domain lock / tracker blocking until
+        // the next rebuild. Only an intentional disable
+        // removes a list. (First-ever install with a failed
+        // compile has nothing to retain; the next apply
+        // retries the compile.)
+        let record = installedLists(for: controller)
+        let finalLock = wantLock ? (lockList ?? record.lock) : nil
+        let finalTracker = wantTracker
+            ? (trackerList ?? record.tracker) : nil
+        install(
+            lock: finalLock, tracker: finalTracker,
+            on: controller
+        )
     }
 }
 
@@ -961,7 +985,7 @@ final class ContentRuleListCache {
             return try await task.value
         }
         let task = Task<WKContentRuleList, Error> { @MainActor in
-            guard let store = WKContentRuleListStore.default() else { throw ContentRuleListError.compileFailed }
+            let store = WKContentRuleListStore.default()
             if let existing = try? await Self.lookUp(
                    store: store, identifier: identifier
                ) {

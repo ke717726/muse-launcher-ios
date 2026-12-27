@@ -113,6 +113,16 @@ final class BrowserWebViewContainerView: UIView {
         // back out would blank the visible page. The instance
         // itself stays alive in WebViewStore for reuse.
         if let hostedWebView, hostedWebView.superview === self {
+            // Leaving the tree (account switch: only the
+            // selected page is mounted) must end the input
+            // session and stop media exactly like the old
+            // hidden-page path did -- a detached page must
+            // never keep the keyboard's input context or keep
+            // decoding audio/video invisibly.
+            hostedWebView.resignTextInputIfNeeded()
+            hostedWebView.pauseAllMediaPlayback(
+                completionHandler: nil
+            )
             hostedWebView.removeFromSuperview()
         }
         hostedWebView = nil
@@ -187,7 +197,19 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         var exceededSizeCap = false
         var httpStatusCode: Int?
         var progressObservation: NSKeyValueObservation?
+        /// Watchdog state: last time received bytes advanced.
+        /// A WKDownload whose connection stalls otherwise hangs
+        /// forever -- self-retained, destination reserved,
+        /// partial file on disk, no alert ever.
+        var lastProgressAt = Date()
+        var lastCompletedUnitCount: Int64 = 0
+        var watchdogWorkItem: DispatchWorkItem?
+        var timedOut = false
     }
+    /// No received-byte progress for this long = stalled.
+    /// Generous: slow networks pause, but five minutes with
+    /// zero bytes is a dead connection, not a slow one.
+    private static let downloadStallTimeout: TimeInterval = 300
     /// Retained until finish/failure so the download and its
     /// chosen destination outlive the navigation that spawned it.
     private var activeDownloads: [ObjectIdentifier: ActiveDownload] = [:]
@@ -646,13 +668,25 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             \.completedUnitCount,
             options: [.new]
         ) { [weak self, weak download] progress, _ in
-            guard progress.completedUnitCount
-                    > Self.maxServerDownloadSize else { return }
+            let completed = progress.completedUnitCount
             DispatchQueue.main.async { [weak self, weak download] in
                 guard let self, let download,
                       var current = self.activeDownloads[
                           ObjectIdentifier(download)
-                      ],
+                      ] else { return }
+                // Activity stamp for the stall watchdog,
+                // throttled: progress KVO can fire per chunk.
+                if completed != current.lastCompletedUnitCount,
+                   Date().timeIntervalSince(
+                       current.lastProgressAt
+                   ) >= 5 || current.lastCompletedUnitCount == 0 {
+                    current.lastCompletedUnitCount = completed
+                    current.lastProgressAt = Date()
+                    self.activeDownloads[
+                        ObjectIdentifier(download)
+                    ] = current
+                }
+                guard completed > Self.maxServerDownloadSize,
                       !current.exceededSizeCap else { return }
                 current.exceededSizeCap = true
                 self.activeDownloads[ObjectIdentifier(download)] = current
@@ -660,6 +694,35 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             }
         }
         activeDownloads[ObjectIdentifier(download)] = active
+        scheduleDownloadWatchdog(for: download)
+    }
+
+    /// Stall watchdog: re-arms itself while the download is
+    /// making progress; cancels (flagged, so didFail reports
+    /// it) after `downloadStallTimeout` with no new bytes.
+    private func scheduleDownloadWatchdog(for download: WKDownload) {
+        let key = ObjectIdentifier(download)
+        activeDownloads[key]?.watchdogWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self, weak download] in
+            guard let self, let download,
+                  var current = self.activeDownloads[key] else {
+                return
+            }
+            let stalledFor = Date().timeIntervalSince(
+                current.lastProgressAt
+            )
+            if stalledFor >= Self.downloadStallTimeout {
+                current.timedOut = true
+                self.activeDownloads[key] = current
+                download.cancel { _ in }
+            } else {
+                self.scheduleDownloadWatchdog(for: download)
+            }
+        }
+        activeDownloads[key]?.watchdogWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 60, execute: work
+        )
     }
 
     private func releaseDownloadSelfRetainIfIdle() {
@@ -723,6 +786,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             forKey: ObjectIdentifier(download)
         )
         context?.progressObservation?.invalidate()
+        context?.watchdogWorkItem?.cancel()
         releaseDownloadSelfRetainIfIdle()
         if let destination = context?.destinationURL {
             DownloadFileStore.releaseReservedDestination(destination)
@@ -759,6 +823,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             forKey: ObjectIdentifier(download)
         )
         context?.progressObservation?.invalidate()
+        context?.watchdogWorkItem?.cancel()
         releaseDownloadSelfRetainIfIdle()
         var fileName = download.originalRequest?.url?.lastPathComponent ?? ""
         if let destination = context?.destinationURL {
@@ -771,6 +836,16 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // Cancellations we initiated for a reportable reason
         // (size cap, unreservable destination) arrive here as
         // NSURLErrorCancelled too -- surface those explicitly.
+        if context?.timedOut == true {
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: localized(
+                    zh: "下载长时间无进展，已中断，未保存完整文件。请重新点击下载。",
+                    en: "The download stalled and was interrupted; no complete file was saved. Tap download again."
+                )
+            )
+            return
+        }
         if context?.exceededSizeCap == true {
             presentDownloadAlert(
                 title: t("download_failed"),
@@ -989,22 +1064,54 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         return nil
     }
 
+    /// Presents a JS panel, guaranteeing `fallback` runs if
+    /// presentation does not actually happen (presenter
+    /// mid-transition, already presenting, or not in a
+    /// window -- all cases where UIKit silently drops
+    /// present() and the JS completion would otherwise never
+    /// fire, hanging the page's script). Callers route their
+    /// action handlers and the fallback through one
+    /// once-box, so the JS completion fires exactly once.
+    private func presentJavaScriptPanel(
+        _ alert: UIAlertController,
+        from webView: WKWebView,
+        fallback: @escaping () -> Void
+    ) {
+        guard let presenter = topViewController(from: webView),
+              !(presenter is UIAlertController),
+              presenter.presentedViewController == nil,
+              presenter.view.window != nil,
+              !presenter.isBeingPresented,
+              !presenter.isBeingDismissed else {
+            fallback()
+            return
+        }
+        presenter.present(alert, animated: true) {
+            if alert.presentingViewController == nil {
+                fallback()
+            }
+        }
+    }
+
     func webView(
         _ webView: WKWebView,
         runJavaScriptAlertPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping () -> Void
     ) {
-        guard let presenter = topViewController(from: webView),
-              !(presenter is UIAlertController) else {
+        var completed = false
+        func complete() {
+            guard !completed else { return }
+            completed = true
             completionHandler()
-            return
         }
-        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-            completionHandler()
-        })
-        presenter.present(alert, animated: true)
+        let alert = UIAlertController(
+            title: nil, message: message, preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(
+            title: "OK", style: .default
+        ) { _ in complete() })
+        presentJavaScriptPanel(alert, from: webView) { complete() }
     }
 
     func webView(
@@ -1013,19 +1120,24 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (Bool) -> Void
     ) {
-        guard let presenter = topViewController(from: webView),
-              !(presenter is UIAlertController) else {
-            completionHandler(false)
-            return
+        var completed = false
+        func complete(_ value: Bool) {
+            guard !completed else { return }
+            completed = true
+            completionHandler(value)
         }
-        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
-            completionHandler(false)
-        })
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-            completionHandler(true)
-        })
-        presenter.present(alert, animated: true)
+        let alert = UIAlertController(
+            title: nil, message: message, preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(
+            title: "Cancel", style: .cancel
+        ) { _ in complete(false) })
+        alert.addAction(UIAlertAction(
+            title: "OK", style: .default
+        ) { _ in complete(true) })
+        presentJavaScriptPanel(alert, from: webView) {
+            complete(false)
+        }
     }
 
     func webView(
@@ -1035,22 +1147,27 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (String?) -> Void
     ) {
-        guard let presenter = topViewController(from: webView),
-              !(presenter is UIAlertController) else {
-            completionHandler(nil)
-            return
+        var completed = false
+        func complete(_ value: String?) {
+            guard !completed else { return }
+            completed = true
+            completionHandler(value)
         }
-        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        let alert = UIAlertController(
+            title: nil, message: prompt, preferredStyle: .alert
+        )
         alert.addTextField { textField in
             textField.text = defaultText
         }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
-            completionHandler(nil)
-        })
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-            completionHandler(alert.textFields?.first?.text)
-        })
-        presenter.present(alert, animated: true)
+        alert.addAction(UIAlertAction(
+            title: "Cancel", style: .cancel
+        ) { _ in complete(nil) })
+        alert.addAction(UIAlertAction(
+            title: "OK", style: .default
+        ) { _ in complete(alert.textFields?.first?.text) })
+        presentJavaScriptPanel(alert, from: webView) {
+            complete(nil)
+        }
     }
 
     func webView(
@@ -1255,7 +1372,13 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         }
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("ml-download-\(UUID().uuidString).partial")
-        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil),
+        guard FileManager.default.createFile(
+                  atPath: tempURL.path, contents: nil,
+                  attributes: [
+                      .protectionKey:
+                          FileProtectionType.complete
+                  ]
+              ),
               let fileHandle = try? FileHandle(forWritingTo: tempURL) else {
             presentDownloadAlert(
                 title: t("download_failed"),
@@ -1272,14 +1395,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             isExternal: isExternal
         )
         blobSelfRetain = self
-        // Bound the self-retain: if the page dies mid-transfer
-        // (eviction, crash) no chunk/end ever arrives, so prune
-        // (and report) once the transfer is stale instead of
-        // retaining this delegate and its temp file forever.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 185) {
-            [weak self] in
-            self?.pruneStaleBlobTransfers()
-        }
+        scheduleBlobPruneCheck()
     }
 
     private func appendBlobChunk(id: String, body: [String: Any]) {
@@ -1323,6 +1439,11 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         transfer.receivedSize = newSize
         transfer.nextSeq += 1
         transfer.lastActivity = Date()
+        // Re-arm the stale check on activity too: a transfer
+        // that ran past the first check and then stalls must
+        // still be pruned (the begin-only timer had already
+        // fired and found it fresh).
+        scheduleBlobPruneCheck()
         // Decode + write on the serial background queue: chunk
         // order on disk matches seq order, and the main thread
         // only does O(1) bookkeeping per chunk. A failure marks
@@ -1434,6 +1555,30 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             try? transfer.fileHandle.close()
             try? FileManager.default.removeItem(at: transfer.tempURL)
         }
+    }
+
+    /// Bound the blob self-retain: if the page dies
+    /// mid-transfer (eviction, crash) no chunk/end ever
+    /// arrives, so prune (and report) once the transfer is
+    /// stale instead of retaining this delegate and its temp
+    /// file forever. Scheduled at begin and on every chunk;
+    /// prune itself only removes transfers idle >180s.
+    /// The single pending stale-check, re-armed (cancel +
+    /// reschedule) on activity instead of stacking one
+    /// 185s timer per chunk: a long transfer used to leave
+    /// hundreds of live timers all firing prune passes.
+    private var blobPruneWorkItem: DispatchWorkItem?
+
+    private func scheduleBlobPruneCheck() {
+        blobPruneWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.blobPruneWorkItem = nil
+            self?.pruneStaleBlobTransfers()
+        }
+        blobPruneWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 185, execute: work
+        )
     }
 
     private func pruneStaleBlobTransfers() {
