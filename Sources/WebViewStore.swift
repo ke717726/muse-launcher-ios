@@ -108,7 +108,7 @@ extension WKWebView {
         try await withCheckedThrowingContinuation { continuation in
             let box = EvaluationTimeoutBox(continuation)
             callAsyncJavaScript(
-                script, arguments: [:], in: nil, contentWorld: .page
+                script, arguments: [:], in: nil, in: .page
             , completionHandler: { result in
                 MainActor.assumeIsolated {
                     switch result {
