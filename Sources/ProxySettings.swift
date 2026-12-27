@@ -1307,7 +1307,7 @@ private final class LocalSocksForwarder: @unchecked Sendable {
         // Entry hop: callers now run on per-client queues, but
         // dnsCache is forwarder-queue state. Reading it from a
         // client queue would race the writes below.
-        if !DispatchQueue.getSpecific(key: Self.queueKey) {
+        if DispatchQueue.getSpecific(key: Self.queueKey) != true {
             queue.async { [weak self] in
                 guard let self else {
                     completionQueue.async { completion([]) }
