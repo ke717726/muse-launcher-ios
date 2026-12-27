@@ -24,7 +24,7 @@ enum InjectedScripts {
     /// data: and streams the bytes to native code in base64
     /// chunks (WKDownload cannot reliably save those URLs).
     /// https download links are left alone so they go through
-    /// WKDownload with the account proxy/cookies; cleartext
+    /// WKDownload with the account cookies; cleartext
     /// http is upgraded to https by the navigation delegate
     /// (ATS grants no exception -- see URLPolicy).
     ///
@@ -338,6 +338,13 @@ enum InjectedScripts {
     /// and streaming never pay for layout reads. The direct
     /// load/error repair path defers the same way and lets a
     /// later scan pick the avatar up once editing ends.
+    /// The repair latches off for the document's lifetime
+    /// once the avatar is healthy or terminally repaired
+    /// (forced visible, placeholder hidden), disconnecting
+    /// the mutation observer and load/error listeners, and
+    /// scans are confined to a 30s window after injection
+    /// either way: a header avatar settles at page load, so
+    /// nothing here may keep waking on streaming mutations.
     static let headerAvatarRepairScript = """
     (function () {
       if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
@@ -347,6 +354,36 @@ enum InjectedScripts {
       var watched = new WeakSet();
       var debounce = null;
       var lastScanAt = 0;
+      var observer = null;
+      var settled = false;
+      var injectedAt = Date.now();
+      var scanWindowMs = 30000;
+
+      // Terminal state reached (healthy, forced visible, or
+      // placeholder hidden) or the 30s scan window expired:
+      // disconnect everything so streaming mutations and
+      // image loads never wake this script again. A fresh
+      // document re-injects it via the user script.
+      function latch() {
+        if (settled) return;
+        settled = true;
+        if (debounce) { clearTimeout(debounce); debounce = null; }
+        if (observer) { observer.disconnect(); observer = null; }
+        document.removeEventListener("load", onLoad, true);
+        document.removeEventListener("error", onError, true);
+      }
+
+      function onLoad(event) {
+        if (event.target && event.target.tagName === "IMG") {
+          repair(event.target);
+        }
+      }
+
+      function onError(event) {
+        if (event.target && event.target.tagName === "IMG") {
+          repair(event.target);
+        }
+      }
 
       function ownLabel(img) {
         return ((img.getAttribute("alt") || "") + " "
@@ -433,6 +470,7 @@ enum InjectedScripts {
           // blob:/data: cannot be re-fetched; a broken one
           // stays broken, so drop the placeholder.
           hidePlaceholder(img);
+          latch();
           return;
         }
         try {
@@ -441,7 +479,7 @@ enum InjectedScripts {
               && img.parentElement.tagName === "PICTURE") {
             var sources = img.parentElement
               .querySelectorAll("source[srcset]");
-            for (var i = 0; i < sources.length; i++) {
+            for (var i = 0; i < sources.length && i < 500; i++) {
               sources[i].removeAttribute("srcset");
             }
           }
@@ -450,6 +488,7 @@ enum InjectedScripts {
           img.src = url.href;
         } catch (e) {
           hidePlaceholder(img);
+          latch();
           return;
         }
         setTimeout(function () { repair(img); }, 8000);
@@ -467,6 +506,7 @@ enum InjectedScripts {
       }
 
       function repair(img) {
+        if (settled) return;
         // Load/error events (and the retry/watch timers) call
         // repair() directly, bypassing scan()'s guard: each call
         // does several getBoundingClientRect reads, and a page
@@ -498,26 +538,31 @@ enum InjectedScripts {
               img.style.setProperty(
                 "visibility", "visible", "important");
             }
+            // Healthy (or just forced visible): latch off.
+            latch();
             return;
           }
           if (img.complete && img.naturalWidth === 0
               && (img.currentSrc || img.src)) {
-            if (retried.has(img)) hidePlaceholder(img);
-            else retryLoad(img);
+            if (retried.has(img)) {
+              hidePlaceholder(img);
+              latch();
+            } else retryLoad(img);
             return;
           }
-          // Still loading: give a slow proxy time, then treat
+          // Still loading: give a slow network time, then treat
           // a never-completing load like a failed one.
           if (!watched.has(img)) {
             watched.add(img);
             setTimeout(function () {
-              if (!img.isConnected) return;
+              if (settled || !img.isConnected) return;
               if (img.complete && img.naturalWidth > 0) {
                 repair(img);
               } else if (!retried.has(img)) {
                 retryLoad(img);
               } else {
                 hidePlaceholder(img);
+                latch();
               }
             }, 15000);
           }
@@ -525,6 +570,14 @@ enum InjectedScripts {
       }
 
       function scan() {
+        if (settled) return;
+        // Scans are confined to 30s after injection: past
+        // that the avatar has settled one way or another,
+        // and the observer/listeners come down with the latch.
+        if (Date.now() - injectedAt > scanWindowMs) {
+          latch();
+          return;
+        }
         if (document.hidden) return;
         // Min interval: streaming mutations used to re-run the
         // layout-reading scan every 900ms for the page's whole
@@ -543,7 +596,7 @@ enum InjectedScripts {
         var seen = new Set();
         var candidates = [];
         function collect(list, cap) {
-          for (var i = 0; i < list.length
+          for (var i = 0; i < list.length && i < 2000
                && candidates.length < cap; i++) {
             if (!seen.has(list[i])) {
               seen.add(list[i]);
@@ -554,30 +607,30 @@ enum InjectedScripts {
         collect(document.querySelectorAll(
           "header img, nav img, [role='banner'] img"), 24);
         collect(document.images || [], 24);
-        for (var i = 0; i < candidates.length; i++) {
+        for (var i = 0; i < candidates.length && i < 500; i++) {
+          if (settled) break;
           repair(candidates[i]);
         }
       }
 
       function schedule(delay) {
+        if (settled) return;
+        // Never arm a scan past the 30s window: cap the
+        // delay at the window's end, where scan() latches.
+        var remaining = injectedAt + scanWindowMs - Date.now();
+        if (remaining <= 0) { latch(); return; }
         if (debounce) clearTimeout(debounce);
-        debounce = setTimeout(scan, delay || 900);
+        debounce = setTimeout(
+          scan, Math.min(delay || 900, remaining));
       }
 
       // A load finishing after a scan (slow avatar CDN) gets
-      // the loaded-but-invisible check immediately.
-      document.addEventListener("load", function (event) {
-        if (event.target && event.target.tagName === "IMG") {
-          repair(event.target);
-        }
-      }, true);
-      document.addEventListener("error", function (event) {
-        if (event.target && event.target.tagName === "IMG") {
-          repair(event.target);
-        }
-      }, true);
+      // the loaded-but-invisible check immediately. Named
+      // handlers so latch() can remove them.
+      document.addEventListener("load", onLoad, true);
+      document.addEventListener("error", onError, true);
       try {
-        var observer = new MutationObserver(function () {
+        observer = new MutationObserver(function () {
           schedule(4000);
         });
         observer.observe(document.documentElement, {
@@ -587,6 +640,9 @@ enum InjectedScripts {
       scan();
       setTimeout(scan, 4100);
       setTimeout(scan, 6000);
+      // Hard stop at the window's end even if no further
+      // mutation or scan ever arrives to notice the expiry.
+      setTimeout(latch, scanWindowMs);
     })();
     """
 
@@ -746,7 +802,7 @@ enum InjectedScripts {
         if ((node.textContent || "").length <= 6000) {
           var text = (node.innerText || "").replace(/\\s+/g, " ").trim();
           var buttons = node.querySelectorAll('button, [role="button"], [role="menuitem"]');
-          for (var i = 0; i < buttons.length; i++) {
+          for (var i = 0; i < buttons.length && i < 500; i++) {
             var label = labelOf(buttons[i]);
             if (label) text = text.split(label).join(" ");
           }
@@ -759,7 +815,7 @@ enum InjectedScripts {
 
       function hasStrongDenyCounterpart(node, el) {
         var buttons = node.querySelectorAll('button, [role="button"], [role="menuitem"]');
-        for (var i = 0; i < buttons.length; i++) {
+        for (var i = 0; i < buttons.length && i < 500; i++) {
           if (buttons[i] === el) continue;
           // Label before visibility, same as candidates().
           if (STRONG_DENY.test(labelOf(buttons[i])) &&
@@ -896,7 +952,7 @@ enum InjectedScripts {
       function candidates() {
         var nodes = document.querySelectorAll('button, [role="button"], [role="menuitem"]');
         var result = [];
-        for (var i = 0; i < nodes.length; i++) {
+        for (var i = 0; i < nodes.length && i < 2000; i++) {
           var el = nodes[i];
           if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
           // Cheapest first: label, then record area, then
@@ -975,7 +1031,7 @@ enum InjectedScripts {
         if (scanNow - state.lastScanAt < 700) return;
         state.lastScanAt = scanNow;
         // Fully paused while the user is actively typing /
-        // composing; the 2.5s interval (and the next mutation
+        // composing; the 15s interval (and the next mutation
         // debounce) retries once input settles, so an approval
         // card that appears mid-typing is picked up right after.
         if (inputPaused()) return;
@@ -988,7 +1044,7 @@ enum InjectedScripts {
         state.contextCache = new WeakMap();
         var list = candidates();
         var now = Date.now();
-        for (var i = 0; i < list.length; i++) {
+        for (var i = 0; i < list.length && i < 2000; i++) {
           var item = list[i];
           if (tap(item.el)) {
             // After opening a menu, rescan shortly for its items
@@ -1006,12 +1062,60 @@ enum InjectedScripts {
         state.debounce = setTimeout(scan, inputPaused() ? 2000 : 1500);
       }
 
-      state.observer = new MutationObserver(schedule);
+      // Cheap keyword gate in front of schedule(): streaming
+      // and typing mutations used to arm a full button scan
+      // (debounced, but still for the page's whole life) even
+      // though no approval card was anywhere in the added
+      // nodes. Only added nodes carrying approval vocabulary
+      // — a card's copy or its allow/approve/review label —
+      // arm a scan now. This is a wake-up filter, not a
+      // decision: scan() re-checks label, context and risk
+      // exactly as before, and the interval backstop below
+      // still catches a card this gate somehow misses (e.g.
+      // one revealed by an attribute change, which childList
+      // observation never saw anyway).
+      var MUTATION_KEYWORDS = /(\\b(allow|approve|grant|review|permissions?|approvals?|authori[sz]ation)\\b|允许|批准|同意|授权|审核|权限|审批)/i;
+      function mutationRelevant(records) {
+        for (var i = 0; i < records.length && i < 1000; i++) {
+          var added = records[i].addedNodes;
+          if (!added) continue;
+          for (var j = 0; j < added.length && j < 1000; j++) {
+            var node = added[j];
+            var text = null;
+            if (node.nodeType === 3) {
+              text = node.nodeValue;
+            } else if (node.nodeType === 1) {
+              var label = node.getAttribute
+                ? node.getAttribute("aria-label") : null;
+              if (label && MUTATION_KEYWORDS.test(label)) {
+                return true;
+              }
+              text = node.textContent;
+            }
+            if (!text) continue;
+            // A card-sized subtree carries its copy and label
+            // well within the head; capping the tested slice
+            // keeps a huge added message cheap to reject.
+            if (MUTATION_KEYWORDS.test(
+                  text.length > 4000
+                    ? text.substring(0, 4000) : text)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+
+      state.observer = new MutationObserver(function (records) {
+        if (mutationRelevant(records)) schedule();
+      });
       state.observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
       // Mutation debounce is the primary trigger; the interval is
       // only a backstop for cards that appear without a DOM
-      // mutation we observe, so it can run slower than 2.5s.
-      state.timer = setInterval(scan, 6000);
+      // mutation we observe (or that the keyword gate above
+      // misses), so it runs at 15s instead of waking a full
+      // scan every 6s for the page's whole life.
+      state.timer = setInterval(scan, 15000);
       // First scan is deferred, not immediate: injection happens
       // on selection/page-finish, exactly when the page (and
       // possibly the keyboard) is busiest. A card already on
@@ -1152,7 +1256,7 @@ enum InjectedScripts {
           var buttons = document.querySelectorAll('button, [role="button"]');
           var waiting = false;
           var runningMarker = false;
-          for (var i = 0; i < buttons.length; i++) {
+          for (var i = 0; i < buttons.length && i < 500; i++) {
             if (waiting && runningMarker) break;
             var button = buttons[i];
             var label = labelOf(button);
@@ -1267,7 +1371,7 @@ enum InjectedScripts {
         }
         addThread(location.href, document.title || "");
         var anchors = document.querySelectorAll("a[href]");
-        for (var i = 0; i < anchors.length && result.threads.length < 25; i++) {
+        for (var i = 0; i < anchors.length && i < 5000 && result.threads.length < 25; i++) {
           var anchor = anchors[i];
           var title = anchor.innerText || anchor.getAttribute("aria-label") ||
                       anchor.getAttribute("title") || "";
@@ -1324,7 +1428,7 @@ enum InjectedScripts {
             "alt", "aria-label", "title", "role", "id", "class",
             "data-testid", "data-test", "data-role", "data-type"
           ];
-          for (var i = 0; i < names.length; i++) {
+          for (var i = 0; i < names.length && i < 1000; i++) {
             var value = el.getAttribute(names[i]);
             if (value) parts.push(value);
           }
@@ -1351,7 +1455,7 @@ enum InjectedScripts {
               var chosenWidth = 0;
               var largest = "";
               var largestWidth = -1;
-              for (var i = 0; i < entries.length; i++) {
+              for (var i = 0; i < entries.length && i < 1000; i++) {
                 var bits = clean(entries[i]).split(" ");
                 if (!bits[0]) continue;
                 var width = 0;
@@ -1406,7 +1510,7 @@ enum InjectedScripts {
           prepared.push({ img: img, src: src, key: key });
         }
         var scored = [];
-        for (var p = 0; p < prepared.length; p++) {
+        for (var p = 0; p < prepared.length && p < 500; p++) {
           var item = prepared[p];
           var el = item.img;
           var rect = el.getBoundingClientRect();
@@ -1624,7 +1728,7 @@ enum InjectedScripts {
         }
         scored.sort(function (a, b) { return b.score - a.score; });
         var seenKeys = {};
-        for (var c = 0; c < scored.length
+        for (var c = 0; c < scored.length && c < 500
              && result.candidates.length < 5; c++) {
           var candidateKey = sourceKey(scored[c].src);
           if (seenKeys[candidateKey]) continue;
@@ -1636,8 +1740,8 @@ enum InjectedScripts {
     })();
     """
 
-    /// Page-context fetch of one avatar URL (cookies and the
-    /// account proxy ride along), used only after native download
+    /// Page-context fetch of one avatar URL (account cookies
+    /// ride along), used only after native download
     /// without and with cookies has failed — e.g. blob: sources or
     /// CDN URLs that need the page session. Async body for
     /// callAsyncJavaScript; returns a JSON string with base64 data
@@ -1762,7 +1866,7 @@ enum InjectedScripts {
               continue;
             }
             var keys = Object.keys(value);
-            for (var k = 0; k < keys.length; k++) {
+            for (var k = 0; k < keys.length && k < 1000; k++) {
               var key = keys[k];
               var child = value[key];
               if (typeof child === "string" && KEY_HINT.test(key)) {
@@ -1801,12 +1905,12 @@ enum InjectedScripts {
         try { stores.push(window.sessionStorage); } catch (e) {}
         var BAD_KEY = /(chat|thread|message|draft|compose|conversation|prompt|history|search|cache|analytics|telemetry|transcript)/i;
         var HINT_KEY = /(user|account|profile|auth|session|identity|viewer|current|email|phone|mobile|login)/i;
-        for (var t = 0; t < stores.length; t++) {
+        for (var t = 0; t < stores.length && t < 10; t++) {
           try {
             var store = stores[t];
             if (!store) continue;
             var count = Math.min(store.length || 0, 300);
-            for (var i = 0; i < count; i++) {
+            for (var i = 0; i < Math.min(count, 500); i++) {
               var key = store.key(i);
               if (!key || BAD_KEY.test(key)) continue;
               var value = store.getItem(key);
@@ -1863,7 +1967,7 @@ enum InjectedScripts {
           if (!text || scanned > 30000) return;
           scanned += text.length;
           var emails = text.match(EMAIL_SCAN) || [];
-          for (var i = 0; i < emails.length; i++) {
+          for (var i = 0; i < emails.length && i < 200; i++) {
             var email = cleanEmail(emails[i]);
             if (email) tally(emailCounts, emailOrder, email);
           }
@@ -1877,7 +1981,7 @@ enum InjectedScripts {
             if (phone) tally(phoneCounts, phoneOrder, phone);
           }
         }
-        for (var b = 0; b < areas.length; b++) {
+        for (var b = 0; b < areas.length && b < 500; b++) {
           try {
             var area = areas[b];
             scanText((area.innerText || "").substring(0, 8000));
@@ -1895,7 +1999,7 @@ enum InjectedScripts {
         }
         function mostFrequent(map, order) {
           var best = null;
-          for (var i = 0; i < order.length; i++) {
+          for (var i = 0; i < order.length && i < 500; i++) {
             if (!best || map[order[i]] > map[best]) best = order[i];
           }
           return best;
@@ -1936,7 +2040,7 @@ enum InjectedScripts {
             if (!text.trim()) continue;
             charCount += text.length;
             var found = text.match(EMAIL_SCAN) || [];
-            for (var f = 0; f < found.length; f++) {
+            for (var f = 0; f < found.length && f < 500; f++) {
               var cleaned = cleanEmail(found[f]);
               if (cleaned) tally(fullEmails, fullEmailOrder, cleaned);
             }
@@ -2111,7 +2215,7 @@ enum InjectedScripts {
     function mlBestTextCandidate(sink) {
       var best = null;
       var runnerUpScore = -1;
-      for (var i = 0; i < sink.candidates.length; i++) {
+      for (var i = 0; i < sink.candidates.length && i < 500; i++) {
         var entry = sink.candidates[i];
         if (!best || entry.score > best.score
             || (entry.score === best.score && entry.count > best.count)) {
@@ -2140,7 +2244,7 @@ enum InjectedScripts {
       ];
       var sink = mlNewTextSink();
       var pages = [];
-      for (var p = 0; p < paths.length; p++) {
+      for (var p = 0; p < paths.length && p < 200; p++) {
         var entry = {
           path: paths[p], status: 0, size: 0, type: "none",
           finalPath: "", emailHits: 0, phoneHits: 0,
@@ -2187,7 +2291,7 @@ enum InjectedScripts {
             entry.phoneHits = pageSink.phoneHits;
             entry.hints = pageSink.hints;
             entry.candidates = pageSink.candidates;
-            for (var c = 0; c < pageSink.candidates.length; c++) {
+            for (var c = 0; c < pageSink.candidates.length && c < 500; c++) {
               var candidate = pageSink.candidates[c];
               mlRecordTextCandidate(
                 sink, candidate.v, candidate.kind,
@@ -2268,7 +2372,7 @@ enum InjectedScripts {
         }
         var keys;
         try { keys = Object.keys(value).slice(0, 300); } catch (err) { continue; }
-        for (var k = keys.length - 1; k >= 0; k--) {
+        for (var k = Math.min(keys.length, 1000) - 1; k >= 0; k--) {
           var key = keys[k];
           var child;
           try { child = value[key]; } catch (err) { continue; }
@@ -2398,7 +2502,7 @@ enum InjectedScripts {
             entry.stores = storeNames.map(function (storeName) {
               return String(storeName).substring(0, 120);
             });
-            for (var s = 0; s < storeNames.length; s++) {
+            for (var s = 0; s < storeNames.length && s < 100; s++) {
               if (Date.now() > deadline || result.sampled >= 400) break;
               var storeName = String(storeNames[s]);
               if (badStore.test(storeName)) {
@@ -2489,7 +2593,7 @@ enum InjectedScripts {
           continue;
         }
         var keys = Object.keys(value);
-        for (var k = 0; k < keys.length; k++) {
+        for (var k = 0; k < keys.length && k < 1000; k++) {
           var key = keys[k];
           var child = value[key];
           if (typeof child === "string" && !KEY_SKIP.test(key)
@@ -2511,7 +2615,7 @@ enum InjectedScripts {
       "/api/viewer", "/api/whoami", "/api/identity", "/api/settings",
       "/api/subscription", "/api/billing", "/api/auth/whoami"
     ];
-    for (var e = 0; e < endpoints.length; e++) {
+    for (var e = 0; e < endpoints.length && e < 50; e++) {
       try {
         var controller = new AbortController();
         var timer = setTimeout(function () { controller.abort(); }, 1500);
@@ -2807,7 +2911,7 @@ enum InjectedScripts {
           var scriptNodes = document.querySelectorAll("script");
           var totalBudget = 1500000;
           var collected = 0;
-          for (var s = 0; s < scriptNodes.length && collected < totalBudget; s++) {
+          for (var s = 0; s < scriptNodes.length && s < 200 && collected < totalBudget; s++) {
             var raw = scriptNodes[s].textContent || "";
             if (!raw) continue;
             var capped = raw.length > 1000000 ? raw.substring(0, 1000000) : raw;
@@ -2835,7 +2939,7 @@ enum InjectedScripts {
         }
         var best = null;
         var runnerUpScore = -1;
-        for (var j = 0; j < candidateOrder.length; j++) {
+        for (var j = 0; j < candidateOrder.length && j < 500; j++) {
           var entry = candidates[candidateOrder[j]];
           if (!best || entry.score > best.score
               || (entry.score === best.score && entry.count > best.count)) {
@@ -3053,7 +3157,7 @@ enum InjectedScripts {
           var otherTexts = [];
           var totalBudget = 3000000;
           var collected = 0;
-          for (var s = 0; s < scriptNodes.length && collected < totalBudget; s++) {
+          for (var s = 0; s < scriptNodes.length && s < 200 && collected < totalBudget; s++) {
             var raw = scriptNodes[s].textContent || "";
             if (!raw) continue;
             var capped = raw.length > 1000000 ? raw.substring(0, 1000000) : raw;
@@ -3067,8 +3171,8 @@ enum InjectedScripts {
               otherTexts.push(capped);
             }
           }
-          for (var f = 0; f < flightTexts.length; f++) scanText(flightTexts[f], 2);
-          for (var o = 0; o < otherTexts.length; o++) scanText(otherTexts[o], 2);
+          for (var f = 0; f < flightTexts.length && f < 100; f++) scanText(flightTexts[f], 2);
+          for (var o = 0; o < otherTexts.length && o < 100; o++) scanText(otherTexts[o], 2);
         } catch (e) {}
 
         // 2) Whole-document HTML (attributes, meta tags, anything
@@ -3082,7 +3186,7 @@ enum InjectedScripts {
 
         var best = null;
         var runnerUpScore = -1;
-        for (var i = 0; i < candidateOrder.length; i++) {
+        for (var i = 0; i < candidateOrder.length && i < 500; i++) {
           var entry = candidates[candidateOrder[i]];
           if (!best || entry.score > best.score
               || (entry.score === best.score && entry.count > best.count)) {
@@ -3208,7 +3312,7 @@ enum InjectedScripts {
           continue;
         }
         var keys = Object.keys(value);
-        for (var k = 0; k < keys.length; k++) {
+        for (var k = 0; k < keys.length && k < 1000; k++) {
           var key = keys[k];
           var child = value[key];
           if (typeof child === "string" && KEY_HINT.test(key)) {
@@ -3265,7 +3369,7 @@ enum InjectedScripts {
           sink.hints.push(word);
         }
       }
-      for (var i = 0; i < sink.candidates.length; i++) {
+      for (var i = 0; i < sink.candidates.length && i < 500; i++) {
         if (sink.candidates[i].v === identity) {
           if (hintMatch) sink.candidates[i].hint = true;
           if (strong) sink.candidates[i].strong = true;
@@ -3288,7 +3392,7 @@ enum InjectedScripts {
       try {
         if (!storage) return;
         var count = Math.min(storage.length || 0, 100);
-        for (var i = 0; i < count; i++) {
+        for (var i = 0; i < Math.min(count, 500); i++) {
           var key = storage.key(i);
           if (!key) continue;
           var value = "";
@@ -3310,7 +3414,7 @@ enum InjectedScripts {
             } catch (e) {}
           }
           var found = value.match(EMAIL_SCAN) || [];
-          for (var f = 0; f < found.length; f++) {
+          for (var f = 0; f < found.length && f < 500; f++) {
             var cleaned = cleanEmail(found[f]);
             if (cleaned
                 && report.storageCandidates.indexOf(cleaned) === -1
@@ -3348,7 +3452,7 @@ enum InjectedScripts {
       report.scripts.count = scriptNodes.length;
       var totalBudget = 3000000;
       var collected = 0;
-      for (var n = 0; n < scriptNodes.length; n++) {
+      for (var n = 0; n < scriptNodes.length && n < 200; n++) {
         var raw = scriptNodes[n].textContent || "";
         report.scripts.total += raw.length;
         if (raw.indexOf("__next_f") !== -1) report.scripts.hasNextF = true;
@@ -3396,7 +3500,7 @@ enum InjectedScripts {
           0, report.isMetaAccountCenter ? 30000 : 8000
         );
         var emails = text.match(EMAIL_SCAN) || [];
-        for (var m = 0; m < emails.length; m++) {
+        for (var m = 0; m < emails.length && m < 200; m++) {
           var cleanedDom = cleanEmail(emails[m]);
           if (!cleanedDom || seenDom[cleanedDom]) continue;
           seenDom[cleanedDom] = 1;
@@ -3426,7 +3530,7 @@ enum InjectedScripts {
       "/api/viewer", "/api/whoami", "/api/identity", "/api/settings",
       "/api/subscription", "/api/billing", "/api/auth/whoami"
     ] : [];
-    for (var e = 0; e < endpoints.length; e++) {
+    for (var e = 0; e < endpoints.length && e < 50; e++) {
       var entry = {
         path: endpoints[e], status: 0, type: "none",
         keys: [], identity: null
@@ -3522,7 +3626,7 @@ enum InjectedScripts {
               'textarea, [contenteditable="true"], [role="textbox"]'
             );
             var target = null;
-            for (var i = candidates.length - 1; i >= 0; i--) {
+            for (var i = Math.min(candidates.length, 500) - 1; i >= 0; i--) {
               var el = candidates[i];
               var rects = el.getClientRects();
               if (!rects || rects.length === 0) continue;
@@ -3640,13 +3744,13 @@ enum InjectedScripts {
             //    upload control exists in the DOM, even if hidden).
             var inputs = document.querySelectorAll('input[type="file"]');
             var ordered = [];
-            for (var a = 0; a < inputs.length; a++) {
+            for (var a = 0; a < inputs.length && a < 200; a++) {
               if (visible(inputs[a])) ordered.push(inputs[a]);
             }
-            for (var b = 0; b < inputs.length; b++) {
+            for (var b = 0; b < inputs.length && b < 200; b++) {
               if (!visible(inputs[b])) ordered.push(inputs[b]);
             }
-            for (var c = 0; c < ordered.length; c++) {
+            for (var c = 0; c < ordered.length && c < 500; c++) {
               var input = ordered[c];
               try {
                 input.files = makeTransfer().files;
@@ -3663,7 +3767,7 @@ enum InjectedScripts {
               'textarea, [contenteditable="true"], [role="textbox"]'
             );
             var composer = null;
-            for (var d = candidates.length - 1; d >= 0; d--) {
+            for (var d = Math.min(candidates.length, 500) - 1; d >= 0; d--) {
               var el = candidates[d];
               var rects = el.getClientRects();
               if (rects && rects.length > 0 && visible(el) && !el.readOnly) {
@@ -3749,7 +3853,7 @@ enum InjectedScripts {
               'textarea, [contenteditable="true"], [role="textbox"]'
             );
             var target = null;
-            for (var i = candidates.length - 1; i >= 0; i--) {
+            for (var i = Math.min(candidates.length, 500) - 1; i >= 0; i--) {
               var el = candidates[i];
               var rects = el.getClientRects();
               if (!rects || rects.length === 0) continue;
@@ -3774,7 +3878,7 @@ enum InjectedScripts {
             try {
               var tagged = document.querySelectorAll(
                 '[data-ml-workflow-composer="1"]');
-              for (var t = 0; t < tagged.length; t++) {
+              for (var t = 0; t < tagged.length && t < 500; t++) {
                 tagged[t].removeAttribute("data-ml-workflow-composer");
               }
               target.setAttribute("data-ml-workflow-composer", "1");
@@ -3858,7 +3962,7 @@ enum InjectedScripts {
           scope = scope.parentElement;
           buttons = scope.querySelectorAll('button, [role="button"]');
           var hasSend = false;
-          for (var q = 0; q < buttons.length; q++) {
+          for (var q = 0; q < buttons.length && q < 500; q++) {
             if (/^(send|send message|submit|发送|发送消息)$/i
                   .test(labelOf(buttons[q]))) { hasSend = true; break; }
           }
@@ -3869,7 +3973,7 @@ enum InjectedScripts {
         var disabledMatch = false;
         // Last matching button wins: the composer send control sits
         // after message-level action buttons in DOM order.
-        for (var i = buttons.length - 1; i >= 0; i--) {
+        for (var i = Math.min(buttons.length, 500) - 1; i >= 0; i--) {
           var button = buttons[i];
           if (!isVisible(button)) continue;
           var label = labelOf(button);
@@ -3941,12 +4045,12 @@ enum InjectedScripts {
         // the marker, which sits near the end of the thread.
         function candidates(nodes) {
           var nodeSet = new Set();
-          for (var i = 0; i < nodes.length; i++) nodeSet.add(nodes[i]);
+          for (var i = 0; i < nodes.length && i < 2000; i++) nodeSet.add(nodes[i]);
           // Containers that merely wrap another candidate are
           // dropped by marking candidate ancestors, O(n x depth)
           // instead of the old O(n^2) contains() cross-check.
           var wraps = new Set();
-          for (var i = 0; i < nodes.length; i++) {
+          for (var i = 0; i < nodes.length && i < 2000; i++) {
             var parent = nodes[i].parentElement;
             while (parent) {
               if (nodeSet.has(parent)) wraps.add(parent);
@@ -3954,7 +4058,7 @@ enum InjectedScripts {
             }
           }
           var out = [];
-          for (var i = 0; i < nodes.length; i++) {
+          for (var i = 0; i < nodes.length && i < 2000; i++) {
             var el = nodes[i];
             if (wraps.has(el) || inExcludedArea(el)) continue;
             if ((el.textContent || "").trim().length < 2) continue;
@@ -3967,7 +4071,7 @@ enum InjectedScripts {
         // (marker in the latest user turn) reads one or two
         // nodes, not the whole thread.
         function markerIndex(els) {
-          for (var m = els.length - 1; m >= 0; m--) {
+          for (var m = Math.min(els.length, 2000) - 1; m >= 0; m--) {
             if ((els[m].textContent || "").indexOf("[ML-WORKFLOW]") > -1) {
               return m;
             }
@@ -3986,7 +4090,7 @@ enum InjectedScripts {
           var markerEls = document.querySelectorAll(
             '[data-message-item="true"], [data-testid*="message" i]');
           var lastMarker = null;
-          for (var k = markerEls.length - 1; k >= 0; k--) {
+          for (var k = Math.min(markerEls.length, 500) - 1; k >= 0; k--) {
             if ((markerEls[k].textContent || "")
                   .indexOf("[ML-WORKFLOW]") > -1) {
               lastMarker = markerEls[k];
@@ -4030,7 +4134,7 @@ enum InjectedScripts {
           );
         }
         var codes = document.querySelectorAll('pre code, pre');
-        for (var c = codes.length - 1; c >= 0; c--) {
+        for (var c = Math.min(codes.length, 200) - 1; c >= 0; c--) {
           if (inExcludedArea(codes[c])) continue;
           // textContent, not innerText: <pre> preserves its
           // formatting either way, without forcing layout.

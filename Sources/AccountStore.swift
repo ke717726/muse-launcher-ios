@@ -43,12 +43,6 @@ final class AccountStore: ObservableObject {
     /// Liquid Glass styling (iOS 26+). Default on; turning it off
     /// falls back to material surfaces everywhere.
     @Published private(set) var liquidGlassEnabled: Bool = true
-    /// Bumped whenever a proxy endpoint, password or forceProxy flag
-    /// changes so the UI can rebuild affected web views (password
-    /// changes are not visible in the account record itself, and a
-    /// forceProxy-only toggle must still tear down a live direct
-    /// page instead of leaving it loading fail-open).
-    @Published private(set) var proxyRevision: Int = 0
     @Published var recoveryNotice: String?
     @Published private(set) var loadFailure: String?
     @Published var saveError: String?
@@ -71,6 +65,12 @@ final class AccountStore: ObservableObject {
     /// the only publish an async load causes.
     @Published private(set) var avatarCacheVersion = 0
     private var avatarVersionBumpScheduled = false
+    /// refreshLoginStates coalescing: one cookie sweep at a
+    /// time; a call landing mid-sweep queues exactly one
+    /// trailing sweep instead of stacking a second full pass
+    /// (onAppear + import + list-open could all fire together).
+    private var loginStatesRefreshInFlight = false
+    private var loginStatesRefreshQueued = false
 
     private let fileManager = FileManager.default
     /// Resolved once: this was a computed property, so every
@@ -107,6 +107,9 @@ final class AccountStore: ObservableObject {
     /// outright so the app never writes a file it would truncate on
     /// the next launch.
     private static let maxStoredAccounts = 500
+    /// Seq ceiling (default-name index); far above any real
+    /// account count, far below Int64 overflow.
+    private static let maxSeq: Int64 = 1_000_000_000
 
     /// Hard cap on accounts.json itself, enforced on both sides:
     /// loading refuses anything larger, and commit() refuses to
@@ -178,6 +181,29 @@ final class AccountStore: ObservableObject {
         // with the empty placeholder. That data-safety risk
         // outweighs shaving a bounded one-off parse at launch.
         load()
+        // One-time cleanup: credential items an older build
+        // stored per account for its removed network feature
+        // are no longer read by anything; delete them so the
+        // secrets do not linger in the Keychain until uninstall.
+        // Off the main actor (Keychain can stall launch); a
+        // failure simply retries next launch, and account
+        // deletion clears its own item too.
+        let loadedAccountIDs = accounts.map(\.id)
+        if !loadedAccountIDs.isEmpty {
+            Task.detached(priority: .utility) {
+                for accountID in loadedAccountIDs {
+                    KeychainHelper.delete(
+                        account: accountID.uuidString,
+                        service: "com.misskey24.muselauncher.proxy-passwords"
+                    )
+                }
+            }
+        }
+        // B1/C5: refresh the cold-start snapshot from the
+        // just-loaded state (also the upgrade path: the App
+        // Intent entity query reads only this snapshot).
+        // Coalesced + off-main; see scheduleColdStartSnapshot.
+        scheduleColdStartSnapshot()
         if needsInitialPersist {
             needsInitialPersist = false
             // If this persist fails (or the app is killed first),
@@ -260,6 +286,8 @@ final class AccountStore: ObservableObject {
         var recoveredMissingAccounts: Bool
         var workGroups: [WorkGroup]
         var mergedThreads: [MergedThreadRecord]
+        var workGroupsRawFallback: String?
+        var mergedThreadsRawFallback: String?
         var taskBoardEnabled: Bool
         var liquidGlassEnabled: Bool
     }
@@ -501,12 +529,19 @@ final class AccountStore: ObservableObject {
         backupRotationFrozen = state.incompleteData
         workGroups = state.workGroups
         mergedThreads = state.mergedThreads
+        pendingWorkGroupsRaw = state.workGroupsRawFallback
+        pendingMergedThreadsRaw = state.mergedThreadsRawFallback
         taskBoardEnabled = state.taskBoardEnabled
         liquidGlassEnabled = state.liquidGlassEnabled
     }
 
     private var pendingListPrev: String?
     private var pendingListCorrupt: String?
+    /// Raw stored groups/threads payloads that did not fully
+    /// decode; re-emitted verbatim by commits that do not carry
+    /// an explicit candidate, so partial decode never overwrites.
+    private var pendingWorkGroupsRaw: String?
+    private var pendingMergedThreadsRaw: String?
 
     private func readState(from url: URL) throws -> LoadedState {
         if let size = fileSize(at: url), size > Self.maxAccountsFileSize {
@@ -588,7 +623,13 @@ final class AccountStore: ObservableObject {
 
         let persistedNext = (root["nextId"] as? NSNumber)?.int64Value ?? 1
         let maxSeq = loadedAccounts.map(\.seq).max() ?? 0
-        let nextSeq = max(maxSeq + 1, max(1, persistedNext))
+        // Clamp seq space: a damaged/huge nextId must not push
+        // seq toward Int64 overflow on later adds/imports.
+        let nextSeq = min(
+            Self.maxSeq,
+            max(min(maxSeq, Self.maxSeq - 1) + 1,
+                max(1, min(persistedNext, Self.maxSeq)))
+        )
 
         var selected: UUID?
         if let current = root["currentId"] as? String,
@@ -599,6 +640,12 @@ final class AccountStore: ObservableObject {
             selected = loadedAccounts.first?.id
         }
 
+        let decodedGroups = Self.decodeWorkGroups(
+            root["workGroups"] as? String
+        )
+        let decodedThreads = Self.decodeMergedThreads(
+            root["mergedThreads"] as? String
+        )
         return LoadedState(
             accounts: loadedAccounts,
             selectedAccountID: selected,
@@ -617,8 +664,10 @@ final class AccountStore: ObservableObject {
             missingAccountIDs: missingAccountIDs,
             hasUnrecoverableMissing: hasUnrecoverableMissing,
             recoveredMissingAccounts: recoveredMissingAccounts,
-            workGroups: Self.decodeWorkGroups(root["workGroups"] as? String),
-            mergedThreads: Self.decodeMergedThreads(root["mergedThreads"] as? String),
+            workGroups: decodedGroups.groups,
+            mergedThreads: decodedThreads.threads,
+            workGroupsRawFallback: decodedGroups.rawFallback,
+            mergedThreadsRawFallback: decodedThreads.rawFallback,
             taskBoardEnabled: root["taskBoardEnabled"] as? Bool ?? false,
             liquidGlassEnabled: root["liquidGlassEnabled"] as? Bool ?? true
         )
@@ -679,7 +728,7 @@ final class AccountStore: ObservableObject {
                 }
                 parsed.accounts.append(Account(
                     id: id,
-                    seq: (object["seq"] as? NSNumber)?.int64Value ?? 0,
+                    seq: min(max((object["seq"] as? NSNumber)?.int64Value ?? 0, 0), Self.maxSeq),
                     // Clip every free-text field on load: a bloated
                     // or hostile file must not be re-serialized
                     // (times list/list_prev/list_corrupt) past the
@@ -706,11 +755,11 @@ final class AccountStore: ObservableObject {
                         (object["colorHex"] as? String ?? AccountPalette.colors[0])
                             .prefix(16)
                     ),
+                    // Unknown keys in legacy records (fields
+                    // of removed features) are simply not read
+                    // here and drop out on the next write.
                     tags: Array((object["tags"] as? [String] ?? [])
-                        .prefix(20).map { String($0.prefix(32)) }),
-                    proxySettings: Self.proxySettings(from: object, accountID: id),
-                    forceProxy: (object["forceProxy"] as? Bool ?? false)
-                        || Self.hasUnparseableProxyTrace(object)
+                        .prefix(20).map { String($0.prefix(32)) })
                 ))
                 continue
             }
@@ -737,112 +786,145 @@ final class AccountStore: ObservableObject {
         return parsed
     }
 
-    /// Reads structured proxy fields, falling back to the legacy full
-    /// URL. A password embedded in a legacy URL is moved to the Keychain
-    /// here so it never survives in accounts.json after the next write.
-    /// True when stored data shows a proxy was configured but it
-    /// no longer parses; such accounts must fail closed, not
-    /// silently downgrade to a direct connection.
-    private static func hasUnparseableProxyTrace(_ object: [String: Any]) -> Bool {
-        if let legacy = object["proxy"] as? String, !legacy.isEmpty {
-            return ProxySettings.parse(legacy)?.settings == nil
-        }
-        let hasStructured = object["proxyScheme"] != nil || object["proxyHost"] != nil
-        guard hasStructured else { return false }
-        guard let schemeText = object["proxyScheme"] as? String,
-              let scheme = ProxySettings.Scheme(rawValue: schemeText),
-              let host = object["proxyHost"] as? String else { return true }
-        let settings = ProxySettings(
-            scheme: scheme, host: host,
-            port: (object["proxyPort"] as? NSNumber)?.intValue ?? scheme.defaultPort,
-            username: object["proxyUsername"] as? String ?? ""
-        )
-        return !settings.isValid
-    }
-
-    private static func proxySettings(
-        from object: [String: Any],
-        accountID: UUID
-    ) -> ProxySettings? {
-        if let schemeText = object["proxyScheme"] as? String,
-           let scheme = ProxySettings.Scheme(rawValue: schemeText),
-           let host = object["proxyHost"] as? String {
-            let settings = ProxySettings(
-                scheme: scheme,
-                host: host,
-                port: (object["proxyPort"] as? NSNumber)?.intValue ?? scheme.defaultPort,
-                username: String(
-                    (object["proxyUsername"] as? String ?? "").prefix(256)
-                )
-            )
-            return settings.isValid ? settings : nil
-        }
-        guard let legacy = object["proxy"] as? String, !legacy.isEmpty,
-              let parsed = ProxySettings.parse(legacy) else {
-            return nil
-        }
-        // Migrate a legacy embedded password only into an empty
-        // Keychain slot: parsing list_prev / a backup generation
-        // must never overwrite a newer password already stored
-        // for this account with the older embedded one.
-        if !parsed.password.isEmpty,
-           ProxyCredentialStore.password(for: accountID).isEmpty {
-            ProxyCredentialStore.setPassword(parsed.password, for: accountID)
-        }
-        return parsed.settings
-    }
-
-    /// Tolerant decoders: damaged group/thread data degrades to empty
-    /// instead of blocking account loading.
-    private static func decodeWorkGroups(_ raw: String?) -> [WorkGroup] {
-        guard let raw, raw.count <= 4 * 1024 * 1024,
+    /// Tolerant per-entry decoders: one damaged group/thread
+    /// entry is skipped, never the whole list. When anything
+    /// was skipped/truncated (or the payload is not an array at
+    /// all), the raw string is returned alongside so commit can
+    /// re-emit it verbatim instead of overwriting stored data
+    /// with the partial decode; an explicit groups/threads
+    /// candidate clears the raw fallback.
+    private static func decodeWorkGroups(
+        _ raw: String?
+    ) -> (groups: [WorkGroup], rawFallback: String?) {
+        guard let raw else { return ([], nil) }
+        guard raw.count <= 4 * 1024 * 1024,
               let data = raw.data(using: .utf8),
-              let groups = try? JSONDecoder().decode([WorkGroup].self, from: data) else {
-            return []
+              let array = try? JSONSerialization.jsonObject(
+                  with: data
+              ) as? [Any] else {
+            return ([], raw)
         }
-        return Array(groups.prefix(100)).map { group in
-            var group = group
+        var groups: [WorkGroup] = []
+        var seenIDs = Set<UUID>()
+        var skipped = array.count > 100
+        for entry in array.prefix(100) {
+            guard let entryData = try? JSONSerialization.data(
+                      withJSONObject: entry
+                  ),
+                  var group = try? JSONDecoder().decode(
+                      WorkGroup.self, from: entryData
+                  ),
+                  seenIDs.insert(group.id).inserted else {
+                skipped = true
+                continue
+            }
             group.name = String(group.name.prefix(64))
+            var seenMembers = Set<UUID>()
             group.memberIDs = Array(group.memberIDs.prefix(500))
+                .filter { seenMembers.insert($0).inserted }
             group.colorHex = String(group.colorHex.prefix(16))
-            group.tags = Array(group.tags.prefix(20).map { String($0.prefix(32)) })
-            return group
+            group.tags = Array(
+                group.tags.prefix(20).map { String($0.prefix(32)) }
+            )
+            groups.append(group)
         }
+        return (groups, skipped ? raw : nil)
     }
 
-    private static func decodeMergedThreads(_ raw: String?) -> [MergedThreadRecord] {
-        guard let raw, raw.count <= 8 * 1024 * 1024,
-              let data = raw.data(using: .utf8) else { return [] }
+    private static func decodeMergedThreads(
+        _ raw: String?
+    ) -> (threads: [MergedThreadRecord], rawFallback: String?) {
+        guard let raw else { return ([], nil) }
+        guard raw.count <= 8 * 1024 * 1024,
+              let data = raw.data(using: .utf8),
+              let array = try? JSONSerialization.jsonObject(
+                  with: data
+              ) as? [Any] else {
+            return ([], raw)
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let threads = try? decoder.decode([MergedThreadRecord].self, from: data) else {
-            return []
-        }
-        return Array(threads.prefix(1000)).map { record in
-            var record = record
+        var threads: [MergedThreadRecord] = []
+        var seenIDs = Set<String>()
+        var skipped = array.count > 1000
+        for entry in array.prefix(1000) {
+            guard let entryData = try? JSONSerialization.data(
+                      withJSONObject: entry
+                  ),
+                  var record = try? decoder.decode(
+                      MergedThreadRecord.self, from: entryData
+                  ),
+                  seenIDs.insert(record.id).inserted else {
+                skipped = true
+                continue
+            }
             record.accountName = String(record.accountName.prefix(64))
             record.title = String(record.title.prefix(200))
             record.urlString = String(record.urlString.prefix(2048))
-            return record
+            threads.append(record)
         }
+        return (threads, skipped ? raw : nil)
+    }
+
+    private struct LegacyAccount: Codable {
+        var id: UUID
+        var name: String
+        var colorHex: String
+    }
+
+    /// Per-entry tolerant legacy decode: one damaged entry
+    /// skips only itself. Nil when there is no legacy payload;
+    /// `complete` false when anything was skipped/truncated,
+    /// in which case legacy keys are kept, never deleted, so
+    /// the unmigrated remainder survives.
+    private func decodeLegacyAccounts(
+    ) -> (accounts: [LegacyAccount], complete: Bool)? {
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: "accounts.v1") else {
+            return nil
+        }
+        guard data.count <= 4 * 1024 * 1024,
+              let array = try? JSONSerialization.jsonObject(
+                  with: data
+              ) as? [Any] else {
+            return ([], false)
+        }
+        var result: [LegacyAccount] = []
+        var seenIDs = Set<UUID>()
+        var complete = array.count <= Self.maxStoredAccounts
+        for entry in array.prefix(Self.maxStoredAccounts) {
+            guard let entryData = try? JSONSerialization.data(
+                      withJSONObject: entry
+                  ),
+                  let item = try? JSONDecoder().decode(
+                      LegacyAccount.self, from: entryData
+                  ),
+                  seenIDs.insert(item.id).inserted,
+                  !item.name.trimmingCharacters(
+                      in: .whitespacesAndNewlines
+                  ).isEmpty else {
+                complete = false
+                continue
+            }
+            result.append(item)
+        }
+        return (result, complete)
     }
 
     private func migrateFromUserDefaults() -> Bool {
-        struct LegacyAccount: Codable {
-            var id: UUID
-            var name: String
-            var colorHex: String
-        }
-        let defaults = UserDefaults.standard
-        guard let data = defaults.data(forKey: "accounts.v1"),
-              let legacy = try? JSONDecoder().decode([LegacyAccount].self, from: data),
-              !legacy.isEmpty else {
+        guard let legacy = decodeLegacyAccounts(),
+              !legacy.accounts.isEmpty else {
             return false
         }
-        accounts = legacy.enumerated().map { index, item in
-            Account(id: item.id, seq: Int64(index + 1), name: item.name, colorHex: item.colorHex)
+        accounts = legacy.accounts.enumerated().map { index, item in
+            Account(
+                id: item.id, seq: Int64(index + 1),
+                name: String(item.name.prefix(64)),
+                colorHex: String(item.colorHex.prefix(16))
+            )
         }
-        nextSeq = Int64(legacy.count + 1)
+        nextSeq = Int64(legacy.accounts.count + 1)
+        let defaults = UserDefaults.standard
         if let saved = defaults.string(forKey: "selectedAccountID.v1"),
            let uuid = UUID(uuidString: saved),
            accounts.contains(where: { $0.id == uuid }) {
@@ -851,17 +933,27 @@ final class AccountStore: ObservableObject {
             selectedAccountID = accounts.first?.id
         }
         needsInitialPersist = true
-        // Do NOT remove the legacy keys yet: until the migrated
-        // state has landed in accounts.json they are the only
-        // copy, and being killed in between would lose every
-        // account. commit() removes them after its first
-        // successful write; if that never happens, the next
-        // launch simply migrates again.
-        pendingLegacyCleanup = true
+        // Legacy keys are removed only after the migrated state
+        // lands AND the migration was complete; a partial
+        // migration keeps them so skipped entries are not lost.
+        pendingLegacyCleanup = legacy.complete
         return true
     }
 
     private func removeLegacyMigrationKeys() {
+        // Never delete legacy keys while unmigrated entries may
+        // remain: only when every legacy account is present in
+        // the current list (or there is no legacy payload).
+        if let legacy = decodeLegacyAccounts() {
+            let currentIDs = Set(accounts.map(\.id))
+            guard legacy.complete,
+                  legacy.accounts.allSatisfy({
+                      currentIDs.contains($0.id)
+                  }) else {
+                pendingLegacyCleanup = false
+                return
+            }
+        }
         let defaults = UserDefaults.standard
         defaults.removeObject(forKey: "accounts.v1")
         defaults.removeObject(forKey: "selectedAccountID.v1")
@@ -879,19 +971,44 @@ final class AccountStore: ObservableObject {
 
     // MARK: - Persisting
 
-    private func serializeState(
-        accounts candidateAccounts: [Account],
-        selectedID: UUID?,
-        nextSeq candidateNextSeq: Int64,
-        groups candidateGroups: [WorkGroup]? = nil,
-        threads candidateThreads: [MergedThreadRecord]? = nil,
-        taskBoard candidateTaskBoard: Bool? = nil,
-        backupFreeze: Bool = false,
+    /// Value snapshot for off-main serialization. Captured on
+    /// the main actor (cheap COW references), consumed on
+    /// `ioQueue`: JSON encoding of accounts/groups/threads and
+    /// all file IO for a commit run there, not on the main
+    /// actor. The queue is serial and commit waits for its
+    /// result, so ordering/consistency (and the Bool result
+    /// callers depend on) are exactly as before; only the
+    /// thread doing the work changed.
+    private struct SerializeInput {
+        var accounts: [Account]
+        var selectedID: UUID?
+        var nextSeq: Int64
+        var themeRaw: String
+        var languageRaw: String
+        var autoApproveLevel: Int
+        var taskBoardEnabled: Bool
+        var liquidGlassEnabled: Bool
+        var lastUpdateCheckAt: Int64
+        var groups: [WorkGroup]?
+        var groupsRaw: String?
+        var threads: [MergedThreadRecord]?
+        var threadsRaw: String?
+        var listCorrupt: String?
+        var backupFreeze: Bool
+    }
+
+    private static let ioQueue = DispatchQueue(
+        label: "muselauncher.accountstore.io", qos: .userInitiated
+    )
+
+    private nonisolated static func serializeState(
+        _ input: SerializeInput,
+        listPrev: String?,
         includeListPrev: Bool = true,
         includeListCorrupt: Bool = true
     ) -> (data: Data, list: String)? {
-        let inner: [[String: Any]] = candidateAccounts.map { account in
-            var entry: [String: Any] = [
+        let inner: [[String: Any]] = input.accounts.map { account in
+            let entry: [String: Any] = [
                 "id": account.id.uuidString,
                 "seq": NSNumber(value: account.seq),
                 "name": account.name,
@@ -902,17 +1019,8 @@ final class AccountStore: ObservableObject {
                 "avatarImageSource": account.avatarImageSource.rawValue,
                 "autoAvatarURLHash": account.autoAvatarURLHash ?? "",
                 "colorHex": account.colorHex,
-                // Sanitized URL only; the password is in the Keychain.
-                "proxy": account.proxy,
-                "forceProxy": account.forceProxy,
                 "tags": account.tags
             ]
-            if let settings = account.proxySettings {
-                entry["proxyScheme"] = settings.scheme.rawValue
-                entry["proxyHost"] = settings.host
-                entry["proxyPort"] = NSNumber(value: settings.port)
-                entry["proxyUsername"] = settings.username
-            }
             return entry
         }
         guard let innerData = try? JSONSerialization.data(withJSONObject: inner),
@@ -921,44 +1029,52 @@ final class AccountStore: ObservableObject {
         }
         var root: [String: Any] = [
             "list": listString,
-            "nextId": NSNumber(value: candidateNextSeq),
-            "currentId": selectedID?.uuidString ?? "",
-            "themeMode": themeMode.rawValue,
-            "language": languageMode.rawValue,
-            "autoApproveLevel": NSNumber(value: autoApproveLevel),
-            "autoApprove": autoApproveLevel > 0,
-            "taskBoardEnabled": candidateTaskBoard ?? taskBoardEnabled,
-            "liquidGlassEnabled": liquidGlassEnabled,
-            "lastUpdateCheckAt": NSNumber(value: lastUpdateCheckAt)
+            "nextId": NSNumber(value: input.nextSeq),
+            "currentId": input.selectedID?.uuidString ?? "",
+            "themeMode": input.themeRaw,
+            "language": input.languageRaw,
+            "autoApproveLevel": NSNumber(value: input.autoApproveLevel),
+            "autoApprove": input.autoApproveLevel > 0,
+            "taskBoardEnabled": input.taskBoardEnabled,
+            "liquidGlassEnabled": input.liquidGlassEnabled,
+            "lastUpdateCheckAt": NSNumber(value: input.lastUpdateCheckAt)
         ]
-        if let groupsData = try? JSONEncoder().encode(candidateGroups ?? workGroups),
-           let groupsString = String(data: groupsData, encoding: .utf8) {
+        // Groups/threads: a raw fallback (undecodable entries
+        // preserved from load) is re-emitted verbatim so a
+        // settings-only commit can never overwrite stored
+        // groups/threads with the partial in-memory decode.
+        // An encode failure fails the whole commit instead of
+        // silently dropping the key (which wiped them on the
+        // next load).
+        if let groupsRaw = input.groupsRaw {
+            root["workGroups"] = groupsRaw
+        } else if let groups = input.groups {
+            guard let groupsData = try? JSONEncoder().encode(groups),
+                  let groupsString = String(
+                      data: groupsData, encoding: .utf8
+                  ) else { return nil }
             root["workGroups"] = groupsString
         }
-        let threadEncoder = JSONEncoder()
-        threadEncoder.dateEncodingStrategy = .iso8601
-        if let threadsData = try? threadEncoder.encode(candidateThreads ?? mergedThreads),
-           let threadsString = String(data: threadsData, encoding: .utf8) {
+        if let threadsRaw = input.threadsRaw {
+            root["mergedThreads"] = threadsRaw
+        } else if let threads = input.threads {
+            let threadEncoder = JSONEncoder()
+            threadEncoder.dateEncodingStrategy = .iso8601
+            guard let threadsData = try? threadEncoder.encode(threads),
+                  let threadsString = String(
+                      data: threadsData, encoding: .utf8
+                  ) else { return nil }
             root["mergedThreads"] = threadsString
         }
-        if includeListPrev, let pendingListPrev {
-            root["list_prev"] = pendingListPrev
+        if includeListPrev, let listPrev {
+            root["list_prev"] = listPrev
         }
-        if includeListCorrupt, let pendingListCorrupt {
-            root["list_corrupt"] = pendingListCorrupt
+        if includeListCorrupt, let listCorrupt = input.listCorrupt {
+            root["list_corrupt"] = listCorrupt
         }
-        if backupFreeze {
-            // Persisted freeze: this main derives from an
-            // incomplete load, so no future commit (this launch
-            // or later) may rotate it into the backup
-            // generations until the data is provably complete
-            // or the user explicitly starts fresh.
+        if input.backupFreeze {
             root["backupFreeze"] = true
         }
-        // Compact (no .prettyPrinted): every settings toggle runs
-        // this on the main actor, and pretty-printing roughly
-        // doubles the bytes serialized, fsynced and later re-parsed
-        // for the backup snapshot. Parsers read either form.
         guard let data = try? JSONSerialization.data(
             withJSONObject: root,
             options: [.sortedKeys]
@@ -975,7 +1091,10 @@ final class AccountStore: ObservableObject {
     /// fsynced, as before: rename durability across power loss is
     /// not guaranteed either way, and the backup generations cover
     /// a rolled-back main.)
-    private func atomicWrite(_ data: Data, to url: URL) throws {
+    private nonisolated static func atomicWrite(
+        _ data: Data, to url: URL
+    ) throws {
+        let fileManager = FileManager.default
         let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
         do {
             guard fileManager.createFile(atPath: tmp.path, contents: nil) else {
@@ -1062,88 +1181,161 @@ final class AccountStore: ObservableObject {
         // recovering from a backup) the existing list_prev is preserved
         // untouched instead of being replaced by an incomplete list.
         let frozen = backupRotationFrozen && !clearBackupFreeze
-        let diskMain = diskMainSnapshot()
-        // clearBackupFreeze (explicit fresh start) must not let
-        // the discarded disk list back in as list_prev either.
-        if !frozen, !clearBackupFreeze,
-           let diskMain, diskMain.isComplete {
-            pendingListPrev = diskMain.list
-        }
-        // Size self-lock guard: never write a main file the loader
-        // would refuse. Shed the diagnostic list_corrupt first,
-        // then list_prev (the .bak generations still hold complete
-        // copies); if the bare state is still over the cap, fail
-        // the commit before rotating or touching the main file.
-        var droppedListCorrupt = false
-        var droppedListPrev = false
-        var serialized = serializeState(
+        // Capture value inputs, then run snapshot-read +
+        // serialize + rotation + atomic write on the serial IO
+        // queue (off the main actor). commit still waits for
+        // the outcome, so publish-on-success / fail-without-
+        // change semantics and commit ordering are unchanged.
+        let input = SerializeInput(
             accounts: candidateAccounts,
             selectedID: selectedID,
             nextSeq: candidateNextSeq,
-            groups: candidateGroups,
-            threads: candidateThreads,
-            taskBoard: candidateTaskBoard,
+            themeRaw: themeMode.rawValue,
+            languageRaw: languageMode.rawValue,
+            autoApproveLevel: autoApproveLevel,
+            taskBoardEnabled: candidateTaskBoard ?? taskBoardEnabled,
+            liquidGlassEnabled: liquidGlassEnabled,
+            lastUpdateCheckAt: lastUpdateCheckAt,
+            groups: candidateGroups
+                ?? (pendingWorkGroupsRaw == nil ? workGroups : nil),
+            groupsRaw: candidateGroups == nil
+                ? pendingWorkGroupsRaw : nil,
+            threads: candidateThreads
+                ?? (pendingMergedThreadsRaw == nil
+                    ? mergedThreads : nil),
+            threadsRaw: candidateThreads == nil
+                ? pendingMergedThreadsRaw : nil,
+            listCorrupt: pendingListCorrupt,
             backupFreeze: frozen
         )
-        if let current = serialized, current.data.count > Self.maxAccountsFileSize {
-            droppedListCorrupt = true
-            serialized = serializeState(
-                accounts: candidateAccounts,
-                selectedID: selectedID,
-                nextSeq: candidateNextSeq,
-                groups: candidateGroups,
-                threads: candidateThreads,
-                taskBoard: candidateTaskBoard,
-                backupFreeze: frozen,
-                includeListCorrupt: false
+        let mainURL = mainFileURL
+        let backupURLs = backupFileURLs
+        let cachedBefore = cachedDiskMain
+        let rotatedBefore = lastRotatedMainData
+        let listPrevBefore = pendingListPrev
+        struct CommitOutcome {
+            var success: Bool
+            var serializedData: Data?
+            var serializedList: String?
+            var droppedListCorrupt: Bool
+            var droppedListPrev: Bool
+            var updatedListPrev: String??
+            var cache: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
+            var lastRotated: Data?
+        }
+        let outcome: CommitOutcome = Self.ioQueue.sync {
+            let (diskMain, cacheAfterRead) = Self.diskMainSnapshot(
+                mainFileURL: mainURL, cached: cachedBefore
             )
-        }
-        if let current = serialized, current.data.count > Self.maxAccountsFileSize {
-            droppedListPrev = true
-            serialized = serializeState(
-                accounts: candidateAccounts,
-                selectedID: selectedID,
-                nextSeq: candidateNextSeq,
-                groups: candidateGroups,
-                threads: candidateThreads,
-                taskBoard: candidateTaskBoard,
-                backupFreeze: frozen,
-                includeListPrev: false,
-                includeListCorrupt: false
-            )
-        }
-        guard let serialized,
-              serialized.data.count <= Self.maxAccountsFileSize else {
-            saveError = t("save_failed")
-            return false
-        }
-        // Write dedupe: identical bytes already on disk (repeat
-        // persist with no intervening change) skip the backup
-        // rotation and the fsync entirely; publishing below
-        // still runs so in-memory state stays authoritative.
-        let alreadyOnDisk = diskMain?.data == serialized.data
-        do {
-            if !alreadyOnDisk {
-            // Back up the disk file byte-for-byte, never a
-            // re-serialization of memory: memory may be a truncated
-            // load, or ahead of disk (settings mutated before
-            // persist, lightweight selection). An incomplete disk
-            // main is not rotated at all, keeping every complete
-            // backup generation intact. A frozen (known-incomplete)
-            // state never rotates, however complete the disk main
-            // looks syntactically. The explicit fresh start does
-            // not rotate either: the discarded damaged main must
-            // not enter (or push out) the backup generations,
-            // which stay untouched for salvage.
-            if !frozen, !allowLoadFailureOverwrite,
+            var listPrev = listPrevBefore
+            var updatedListPrev: String?? = nil
+            if !frozen, !clearBackupFreeze,
                let diskMain, diskMain.isComplete {
-                try rotateBackups(replacingWith: diskMain.data)
+                listPrev = diskMain.list
+                updatedListPrev = diskMain.list
             }
-            try atomicWrite(serialized.data, to: mainFileURL)
+            var droppedListCorrupt = false
+            var droppedListPrev = false
+            var serialized = Self.serializeState(
+                input, listPrev: listPrev
+            )
+            if let current = serialized,
+               current.data.count > Self.maxAccountsFileSize {
+                droppedListCorrupt = true
+                serialized = Self.serializeState(
+                    input, listPrev: listPrev,
+                    includeListCorrupt: false
+                )
             }
-        } catch {
+            if let current = serialized,
+               current.data.count > Self.maxAccountsFileSize {
+                droppedListPrev = true
+                serialized = Self.serializeState(
+                    input, listPrev: listPrev,
+                    includeListPrev: false,
+                    includeListCorrupt: false
+                )
+            }
+            guard let serialized,
+                  serialized.data.count <= Self.maxAccountsFileSize
+            else {
+                return CommitOutcome(
+                    success: false, serializedData: nil,
+                    serializedList: nil,
+                    droppedListCorrupt: droppedListCorrupt,
+                    droppedListPrev: droppedListPrev,
+                    updatedListPrev: updatedListPrev,
+                    cache: cacheAfterRead,
+                    lastRotated: rotatedBefore
+                )
+            }
+            var lastRotated = rotatedBefore
+            do {
+                if diskMain?.data != serialized.data {
+                    if !frozen, !allowLoadFailureOverwrite,
+                       let diskMain, diskMain.isComplete {
+                        lastRotated = try Self.rotateBackups(
+                            replacingWith: diskMain.data,
+                            mainFileURL: mainURL,
+                            backupFileURLs: backupURLs,
+                            lastRotatedMainData: lastRotated
+                        )
+                    }
+                    try Self.atomicWrite(
+                        serialized.data, to: mainURL
+                    )
+                }
+            } catch {
+                return CommitOutcome(
+                    success: false, serializedData: nil,
+                    serializedList: nil,
+                    droppedListCorrupt: droppedListCorrupt,
+                    droppedListPrev: droppedListPrev,
+                    updatedListPrev: updatedListPrev,
+                    cache: cacheAfterRead,
+                    lastRotated: lastRotated
+                )
+            }
+            var cache = cacheAfterRead
+            if let stat = Self.diskMainStat(mainFileURL: mainURL),
+               stat.size == serialized.data.count {
+                cache = (
+                    size: stat.size, modified: stat.modified,
+                    snapshot: DiskMainSnapshot(
+                        data: serialized.data,
+                        list: serialized.list, isComplete: true
+                    )
+                )
+            } else {
+                cache = nil
+            }
+            return CommitOutcome(
+                success: true,
+                serializedData: serialized.data,
+                serializedList: serialized.list,
+                droppedListCorrupt: droppedListCorrupt,
+                droppedListPrev: droppedListPrev,
+                updatedListPrev: updatedListPrev,
+                cache: cache,
+                lastRotated: lastRotated
+            )
+        }
+        if let updatedListPrev = outcome.updatedListPrev {
+            pendingListPrev = updatedListPrev
+        }
+        cachedDiskMain = outcome.cache
+        lastRotatedMainData = outcome.lastRotated
+        guard outcome.success else {
             saveError = t("save_failed")
             return false
+        }
+        let droppedListCorrupt = outcome.droppedListCorrupt
+        let droppedListPrev = outcome.droppedListPrev
+        if candidateGroups != nil {
+            pendingWorkGroupsRaw = nil
+        }
+        if candidateThreads != nil {
+            pendingMergedThreadsRaw = nil
         }
         // Publish only real changes: a settings-only persist used
         // to fire objectWillChange half a dozen times with equal
@@ -1162,14 +1354,8 @@ final class AccountStore: ObservableObject {
             taskBoardEnabled = candidateTaskBoard
         }
         if backupRotationFrozen != frozen { backupRotationFrozen = frozen }
-        // The file just landed is the next commit's disk snapshot;
-        // cache it (keyed by size+mtime) so that commit does not
-        // re-read and re-parse the whole file on the main actor.
-        cacheDiskMainSnapshot(
-            DiskMainSnapshot(
-                data: serialized.data, list: serialized.list, isComplete: true
-            )
-        )
+        // Disk-snapshot cache was updated from the IO outcome
+        // above (stat taken on the IO queue after the write).
         if droppedListCorrupt {
             pendingListCorrupt = nil
         }
@@ -1196,7 +1382,40 @@ final class AccountStore: ObservableObject {
         // already serialized the current settings.
         pendingSettingsPersist?.cancel()
         pendingSettingsPersist = nil
+        // B1/C5 snapshot follows every successful commit
+        // (coalesced, off-main; settings/thread-scan commits
+        // collapse into the same pending write).
+        scheduleColdStartSnapshot(
+            accounts: candidateAccounts, selectedID: selectedID
+        )
         return true
+    }
+
+    private var coldSnapshotWorkItem: DispatchWorkItem?
+
+    /// B1: persist the account-list snapshot for cold start /
+    /// App Intents. Never synchronous in commit: encoding +
+    /// atomic write happen off the main actor after a 500ms
+    /// quiet window, and bursts (multi-delete, thread scans,
+    /// settings) collapse into one write of the latest state.
+    func scheduleColdStartSnapshot(
+        accounts snapshotAccounts: [Account]? = nil,
+        selectedID: UUID?? = nil
+    ) {
+        let snapshot = AccountListSnapshot(
+            accounts: snapshotAccounts ?? accounts,
+            selectedAccountID: selectedID ?? selectedAccountID
+        )
+        coldSnapshotWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            Task.detached(priority: .utility) {
+                ColdStartCache.save(snapshot: snapshot)
+            }
+        }
+        coldSnapshotWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.5, execute: work
+        )
     }
 
     /// The main file as it currently sits on disk, plus whether its
@@ -1215,8 +1434,11 @@ final class AccountStore: ObservableObject {
     /// misses the cache and re-reads exactly as before.
     private var cachedDiskMain: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
 
-    private func diskMainStat() -> (size: Int, modified: Date)? {
-        let attributes = try? fileManager.attributesOfItem(atPath: mainFileURL.path)
+    private nonisolated static func diskMainStat(
+        mainFileURL: URL
+    ) -> (size: Int, modified: Date)? {
+        let attributes = try? FileManager.default
+            .attributesOfItem(atPath: mainFileURL.path)
         guard let size = (attributes?[.size] as? NSNumber)?.intValue,
               let modified = attributes?[.modificationDate] as? Date else {
             return nil
@@ -1224,39 +1446,38 @@ final class AccountStore: ObservableObject {
         return (size: size, modified: modified)
     }
 
-    private func cacheDiskMainSnapshot(_ snapshot: DiskMainSnapshot) {
-        if let stat = diskMainStat(), stat.size == snapshot.data.count {
-            cachedDiskMain = (size: stat.size, modified: stat.modified, snapshot: snapshot)
-        } else {
-            cachedDiskMain = nil
+    /// Off-main disk snapshot read. Returns the snapshot and the
+    /// cache entry to store back on the main actor (nil clears).
+    private nonisolated static func diskMainSnapshot(
+        mainFileURL: URL,
+        cached: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
+    ) -> (
+        snapshot: DiskMainSnapshot?,
+        cache: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
+    ) {
+        let stat = diskMainStat(mainFileURL: mainFileURL)
+        if let stat, stat.size > maxAccountsFileSize {
+            return (nil, cached)
         }
-    }
-
-    private func diskMainSnapshot() -> DiskMainSnapshot? {
-        let stat = diskMainStat()
-        if let stat, stat.size > Self.maxAccountsFileSize {
-            return nil
-        }
-        if let stat, let cached = cachedDiskMain,
+        if let stat, let cached,
            cached.size == stat.size, cached.modified == stat.modified {
-            return cached.snapshot
+            return (cached.snapshot, cached)
         }
         guard let data = try? Data(contentsOf: mainFileURL),
-              data.count <= Self.maxAccountsFileSize,
+              data.count <= maxAccountsFileSize,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = root["list"] as? String else {
-            cachedDiskMain = nil
-            return nil
+            return (nil, nil)
         }
         let snapshot = DiskMainSnapshot(
             data: data,
             list: list,
-            isComplete: Self.accountListIsComplete(list)
+            isComplete: accountListIsComplete(list)
         )
         if let stat, stat.size == data.count {
-            cachedDiskMain = (size: stat.size, modified: stat.modified, snapshot: snapshot)
+            return (snapshot, (size: stat.size, modified: stat.modified, snapshot: snapshot))
         }
-        return snapshot
+        return (snapshot, cached)
     }
 
     /// Lightweight completeness mirror of `parseAccountList`'s entry
@@ -1264,7 +1485,7 @@ final class AccountStore: ObservableObject {
     /// without constructing accounts or touching the Keychain. Keep
     /// the two in sync: a list this calls complete must parse with
     /// `skipped == false`, and vice versa.
-    private static func accountListIsComplete(_ listString: String) -> Bool {
+    private nonisolated static func accountListIsComplete(_ listString: String) -> Bool {
         guard let data = listString.data(using: .utf8),
               let rawArray = try? JSONSerialization.jsonObject(with: data) as? [Any],
               rawArray.count <= maxStoredAccounts else {
@@ -1294,14 +1515,21 @@ final class AccountStore: ObservableObject {
     /// Disk-main bytes last rotated into `.bak` this launch.
     private var lastRotatedMainData: Data?
 
-    private func rotateBackups(replacingWith diskMainData: Data) throws {
-        // Same disk main as last rotation (e.g. a commit retried
-        // after a later step failed): shifting the generations
-        // again would only duplicate them. Skip while .bak
-        // still exists.
+    /// Off-main backup rotation; returns the new
+    /// lastRotatedMainData value for the caller to store back.
+    private nonisolated static func rotateBackups(
+        replacingWith diskMainData: Data,
+        mainFileURL: URL,
+        backupFileURLs: [URL],
+        lastRotatedMainData: Data?
+    ) throws -> Data? {
+        let fileManager = FileManager.default
+        guard let backupFileURL = backupFileURLs.first else {
+            return lastRotatedMainData
+        }
         if lastRotatedMainData == diskMainData,
            fileManager.fileExists(atPath: backupFileURL.path) {
-            return
+            return lastRotatedMainData
         }
         for index in stride(from: backupFileURLs.count - 1, through: 1, by: -1) {
             let source = backupFileURLs[index - 1]
@@ -1312,25 +1540,23 @@ final class AccountStore: ObservableObject {
             }
             try fileManager.moveItem(at: source, to: destination)
         }
-        try installBackupGeneration(diskMainData: diskMainData)
-        lastRotatedMainData = diskMainData
+        try installBackupGeneration(
+            diskMainData: diskMainData,
+            mainFileURL: mainFileURL,
+            backupFileURL: backupFileURL
+        )
+        return diskMainData
     }
 
-    /// Installs the current disk main as the new `.bak` generation
-    /// by hard-linking it instead of rewriting its bytes: the main
-    /// file's content was already fsynced when it was written, so
-    /// a second full write + fsync per commit bought no extra
-    /// durability. Sharing the inode is safe because the main file
-    /// is only ever replaced by rename (atomicWrite), never written
-    /// in place: the new main lands on a fresh inode and `.bak`
-    /// keeps the old one untouched; if the main write then fails,
-    /// both names still point at the same complete old file. The
-    /// link also captures the disk file byte-for-byte even if the
-    /// cached snapshot were stale. Falls back to the previous
-    /// copy-write when linking is impossible (main vanished after
-    /// the snapshot, filesystem without hard links), preserving
-    /// the old rotation semantics exactly.
-    private func installBackupGeneration(diskMainData: Data) throws {
+    /// Installs the current disk main as the new `.bak` by
+    /// hard-link (see git history for the durability argument);
+    /// falls back to a copy-write when linking is impossible.
+    private nonisolated static func installBackupGeneration(
+        diskMainData: Data,
+        mainFileURL: URL,
+        backupFileURL: URL
+    ) throws {
+        let fileManager = FileManager.default
         let tmp = backupFileURL.appendingPathExtension(
             "tmp-\(UUID().uuidString.prefix(8))"
         )
@@ -1371,6 +1597,7 @@ final class AccountStore: ObservableObject {
         // selection is restored; no account data is at risk.
         selectedAccountID = id
         persistLightweightCurrentID(id)
+        scheduleColdStartSnapshot()
     }
 
     @discardableResult
@@ -1386,9 +1613,7 @@ final class AccountStore: ObservableObject {
             nameIsCustom: !customName.isEmpty,
             avatarText: String(draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)),
             colorHex: draft.colorHex,
-            tags: draft.parsedTags,
-            proxySettings: draft.draftProxySettings,
-            forceProxy: draft.forceProxy
+            tags: draft.parsedTags
         )
         if let imageData = draft.newAvatarImageData {
             account.avatarImageFileName = saveAvatarImage(
@@ -1401,29 +1626,14 @@ final class AccountStore: ObservableObject {
             account.avatarImageSource = .custom
             account.autoAvatarURLHash = nil
         }
-        // Keychain first, config second (same rule as
-        // updateAccount): committing the proxy endpoint before the
-        // password lands -- or keeping the account when the
-        // password write fails -- leaves a persisted account whose
-        // proxy silently runs without its credential.
-        let newPassword = draft.proxyEnabled ? draft.proxyPassword : ""
-        guard ProxyCredentialStore.setPassword(newPassword, for: account.id) else {
-            saveError = t("proxy_password_save_failed")
-            if let fileName = account.avatarImageFileName {
-                deleteAvatarImage(fileName: fileName)
-            }
-            return nil
-        }
         var candidate = accounts
         candidate.append(account)
-        guard commit(accounts: candidate, selectedID: account.id, nextSeq: nextSeq + 1) else {
-            ProxyCredentialStore.clearPassword(for: account.id)
+        guard commit(accounts: candidate, selectedID: account.id, nextSeq: min(nextSeq + 1, Self.maxSeq)) else {
             if let fileName = account.avatarImageFileName {
                 deleteAvatarImage(fileName: fileName)
             }
             return nil
         }
-        proxyRevision += 1
         return account
     }
 
@@ -1450,11 +1660,6 @@ final class AccountStore: ObservableObject {
         )
         account.colorHex = draft.colorHex
         account.tags = draft.parsedTags
-        let oldProxySettings = account.proxySettings
-        let oldForceProxy = account.forceProxy
-        let oldProxyPassword = ProxyCredentialStore.password(for: id)
-        account.proxySettings = draft.draftProxySettings
-        account.forceProxy = draft.forceProxy
 
         var newFileName: String?
         if let imageData = draft.newAvatarImageData {
@@ -1483,31 +1688,7 @@ final class AccountStore: ObservableObject {
         }
         candidate[index] = account
 
-        // Keychain first, config second: persisting the new proxy
-        // host while the Keychain still holds the old password
-        // would pair (and send) the old password to the new host
-        // on the next web-view rebuild, or after a kill in
-        // between. If the password cannot be written, nothing is
-        // persisted and the old host+password pair stays intact.
-        let newPassword = draft.proxyEnabled ? draft.proxyPassword : ""
-        let passwordChanged = oldProxyPassword != newPassword
-        if passwordChanged,
-           !ProxyCredentialStore.setPassword(newPassword, for: id) {
-            saveError = t("proxy_password_save_failed")
-            if let newFileName {
-                deleteAvatarImage(fileName: newFileName)
-            }
-            return false
-        }
         guard commit(accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq) else {
-            // Roll the Keychain back so it matches the config
-            // still on disk. If even that fails, the mismatch is
-            // surfaced instead of silently pairing the new
-            // password with the old host.
-            if passwordChanged,
-               !ProxyCredentialStore.setPassword(oldProxyPassword, for: id) {
-                saveError = t("proxy_password_save_failed")
-            }
             if let newFileName {
                 deleteAvatarImage(fileName: newFileName)
             }
@@ -1517,15 +1698,18 @@ final class AccountStore: ObservableObject {
         if let old = draft.existingAvatarImageFileName, old != account.avatarImageFileName {
             deleteAvatarImage(fileName: old)
         }
-        if oldProxySettings != account.proxySettings || passwordChanged
-            || oldForceProxy != account.forceProxy {
-            proxyRevision += 1
-        }
         return true
     }
 
-    func deleteAccount(id: UUID) {
-        guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+    /// True only when the deletion commit landed. Callers must
+    /// not clear per-account feature data before this succeeds:
+    /// a failed commit leaves the account alive, and its drafts/
+    /// bookmarks/quota would already be gone.
+    @discardableResult
+    func deleteAccount(id: UUID) -> Bool {
+        guard let index = accounts.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
         let removed = accounts[index]
         var candidate = accounts
         candidate.remove(at: index)
@@ -1550,15 +1734,19 @@ final class AccountStore: ObservableObject {
             groups: candidateGroups,
             threads: candidateThreads
         ) else {
-            return
+            return false
         }
         loginStates.removeValue(forKey: id)
         // Surface credential-cleanup failures instead of silently
-        // leaving session cookies / the proxy password in the
-        // Keychain for a deleted account.
+        // leaving session cookies in the Keychain for a deleted
+        // account. The legacy credential item an older build may
+        // have stored for this account is cleared too.
         let pendingCleared = CredentialService.clearPendingCookies(for: id)
-        let passwordCleared = ProxyCredentialStore.setPassword("", for: id)
-        if !pendingCleared || !passwordCleared {
+        let legacyCleared = KeychainHelper.delete(
+            account: id.uuidString,
+            service: "com.misskey24.muselauncher.proxy-passwords"
+        )
+        if !pendingCleared || !legacyCleared {
             saveError = t("save_failed")
         }
         if let fileName = removed.avatarImageFileName {
@@ -1584,17 +1772,21 @@ final class AccountStore: ObservableObject {
                     backgroundTask = .invalid
                 }
             }
-            // Proxied accounts live on a rotated identifier;
-            // remove it and the base store, then the mapping.
-            let rotatedID = CookieService.currentIdentifier(for: id)
-            CookieService.clearCurrentIdentifier(for: id)
+            // An account an older build left on a rotated store
+            // identifier has data in both stores; remove both,
+            // then the legacy mapping and cache record.
+            let legacyID = CookieService.legacyIdentifier(for: id)
+            CookieService.clearLegacyIdentifier(for: id)
+            UserDefaults.standard.removeObject(
+                forKey: "ml.networkCacheClearedFingerprint.\(id.uuidString)"
+            )
             var removed = false
             for attempt in 0..<8 {
                 do {
                     try await WKWebsiteDataStore.remove(forIdentifier: id)
-                    if rotatedID != id {
+                    if let legacyID, legacyID != id {
                         try await WKWebsiteDataStore.remove(
-                            forIdentifier: rotatedID
+                            forIdentifier: legacyID
                         )
                     }
                     removed = true
@@ -1613,19 +1805,48 @@ final class AccountStore: ObservableObject {
                     : "The account was deleted, but its web data could not be removed and may remain on this device."
             }
         }
+        return true
     }
 
-    func moveAccounts(fromOffsets: IndexSet, toOffset: Int) {
+    @discardableResult
+    func moveAccounts(fromOffsets: IndexSet, toOffset: Int) -> Bool {
         var candidate = accounts
         candidate.move(fromOffsets: fromOffsets, toOffset: toOffset)
-        commit(accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq)
+        return commit(
+            accounts: candidate,
+            selectedID: selectedAccountID,
+            nextSeq: nextSeq
+        )
+    }
+
+    /// Single-commit reorder to an exact id order (dashboard
+    /// applyOrder): one serialize/rotate/fsync instead of N-1
+    /// move commits, and all-or-nothing on failure.
+    @discardableResult
+    func reorderAccounts(orderedIDs: [UUID]) -> Bool {
+        guard orderedIDs.count == accounts.count,
+              Set(orderedIDs) == Set(accounts.map(\.id)) else {
+            return false
+        }
+        let byID = Dictionary(
+            accounts.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let candidate = orderedIDs.compactMap { byID[$0] }
+        guard candidate.count == accounts.count else { return false }
+        if candidate == accounts { return true }
+        return commit(
+            accounts: candidate,
+            selectedID: selectedAccountID,
+            nextSeq: nextSeq
+        )
     }
 
     /// Appends imported accounts with fresh IDs; never overwrites existing
     /// accounts and keeps the current selection (unless the list was empty).
     func importAccounts(_ imported: [CredentialService.ImportedAccount]) -> [Account] {
-        // Pre-check the account cap before writing any avatar or
-        // Keychain entry: without it an over-cap import did all
+        // Pre-check the account cap before writing any avatar:
+        // without it an over-cap import did all
         // that work, failed at commit with a generic save error,
         // and the UI reported "imported: 0" with no mention of
         // the 500-account limit. All-or-nothing, as before.
@@ -1639,15 +1860,9 @@ final class AccountStore: ObservableObject {
         var created: [Account] = []
         var seq = nextSeq
         var writtenFiles: [String] = []
-        var importedPasswords: [(UUID, String)] = []
-        var sawInvalidProxy = false
 
         for item in imported.prefix(200) {
             let archive = item.archive
-            let parsedProxy = ProxySettings.parse(archive.proxy)
-            if parsedProxy == nil, !archive.proxy.isEmpty {
-                sawInvalidProxy = true
-            }
             // Archive names/tags may be far larger than the local
             // caps (validator allows 1024/100x256); clip to local
             // limits so imports cannot bloat accounts.json toward
@@ -1669,14 +1884,9 @@ final class AccountStore: ObservableObject {
                 colorHex: AccountPalette.colors[candidate.count % AccountPalette.colors.count],
                 tags: Array(archive.tags.prefix(20).map {
                     String($0.prefix(32))
-                }),
-                proxySettings: parsedProxy?.settings,
-                forceProxy: archive.forceProxy || (parsedProxy == nil && !archive.proxy.isEmpty)
+                })
             )
-            if let parsedProxy, parsedProxy.settings != nil {
-                importedPasswords.append((account.id, parsedProxy.password))
-            }
-            seq += 1
+            seq = min(seq + 1, Self.maxSeq)
             if let imageData = item.avatarImageData, imageData.count <= 5 * 1024 * 1024 {
                 let ext = archive.avatarExtension
                     .trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -1698,37 +1908,10 @@ final class AccountStore: ObservableObject {
             created.append(account)
         }
 
-        // Keychain first, config second (same rule as
-        // updateAccount): if any imported proxy password cannot be
-        // stored, abort the whole import before committing, rather
-        // than persisting accounts whose proxies run without their
-        // credentials. Roll back every password/avatar written so
-        // far on any failure.
-        var writtenPasswordIDs: [UUID] = []
-        for (accountID, password) in importedPasswords {
-            guard ProxyCredentialStore.setPassword(password, for: accountID) else {
-                writtenPasswordIDs.forEach {
-                    ProxyCredentialStore.clearPassword(for: $0)
-                }
-                writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
-                saveError = t("proxy_password_save_failed")
-                return []
-            }
-            writtenPasswordIDs.append(accountID)
-        }
         let selection = selectedAccountID ?? created.first?.id
         guard commit(accounts: candidate, selectedID: selection, nextSeq: seq) else {
-            writtenPasswordIDs.forEach {
-                ProxyCredentialStore.clearPassword(for: $0)
-            }
             writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
             return []
-        }
-        if sawInvalidProxy {
-            saveError = t("proxy_invalid_imported")
-        }
-        if !importedPasswords.isEmpty {
-            proxyRevision += 1
         }
         return created
     }
@@ -2109,6 +2292,16 @@ final class AccountStore: ObservableObject {
     // MARK: - Login state
 
     func refreshLoginStates() {
+        // Coalesce: a second call while a sweep is running does
+        // not start a parallel sweep over the same cookie store;
+        // it queues one trailing sweep so accounts added (or
+        // cookies changed) after this sweep's snapshot are still
+        // picked up.
+        guard !loginStatesRefreshInFlight else {
+            loginStatesRefreshQueued = true
+            return
+        }
+        loginStatesRefreshInFlight = true
         // Batch: one publish for the whole sweep. Per-account
         // assignment fired objectWillChange (whole-tree re-render,
         // including any open sheet) once per account as each
@@ -2120,13 +2313,24 @@ final class AccountStore: ObservableObject {
                 let state = await CookieService.loginState(for: id)
                 if next[id] != state { next[id] = state }
             }
+            // Drop entries for accounts deleted while the sweep
+            // was awaiting: writing them back resurrects stale
+            // loginStates keys that nothing else prunes.
+            let liveIDs = Set(accounts.map(\.id))
+            next = next.filter { liveIDs.contains($0.key) }
             if next != loginStates { loginStates = next }
+            loginStatesRefreshInFlight = false
+            if loginStatesRefreshQueued {
+                loginStatesRefreshQueued = false
+                refreshLoginStates()
+            }
         }
     }
 
     func refreshLoginState(id: UUID) {
         Task { @MainActor in
             let state = await CookieService.loginState(for: id)
+            guard accounts.contains(where: { $0.id == id }) else { return }
             if loginStates[id] != state { loginStates[id] = state }
         }
     }
@@ -2159,8 +2363,14 @@ final class AccountStore: ObservableObject {
     func applyAutoAvatar(
         id: UUID, imageData: Data, imageExtension: String, sourceURLHash: String
     ) {
+        // Header-only validation via ImageIO: UIImage(data:)
+        // fully decoded up to 5MB on the main actor just to
+        // answer "is this an image".
         guard imageData.count <= 5 * 1024 * 1024,
-              UIImage(data: imageData) != nil,
+              let imageSource = CGImageSourceCreateWithData(
+                  imageData as CFData, nil
+              ),
+              CGImageSourceGetCount(imageSource) > 0,
               let index = accounts.firstIndex(where: { $0.id == id }),
               accounts[index].avatarImageSource == .auto else {
             return
@@ -2247,6 +2457,32 @@ final class AccountStore: ObservableObject {
         return data
     }
 
+    /// Avatar bytes + base64 for credential export, read and
+    /// encoded off the main actor: export used to read up to
+    /// 5MB per account and base64-encode it synchronously on
+    /// the main actor inside the export loop.
+    func avatarExportPayload(
+        fileName: String
+    ) async -> (byteCount: Int, base64: String)? {
+        let url = avatarsDirectory.appendingPathComponent(
+            (fileName as NSString).lastPathComponent
+        )
+        return await Task.detached(priority: .userInitiated) {
+            let attributes = try? FileManager.default
+                .attributesOfItem(atPath: url.path)
+            if let size = (attributes?[.size] as? NSNumber)?.intValue,
+               size > 5 * 1024 * 1024 {
+                return nil
+            }
+            guard let data = try? Data(contentsOf: url),
+                  data.count <= 5 * 1024 * 1024 else {
+                return nil
+            }
+            return (byteCount: data.count,
+                    base64: data.base64EncodedString())
+        }.value
+    }
+
     /// Display avatar, downsampled to at most 192px (largest tile
     /// is 64pt) via ImageIO thumbnailing, which decodes at target
     /// size instead of materialising the full image -- imported
@@ -2269,6 +2505,14 @@ final class AccountStore: ObservableObject {
     func avatarImage(fileName: String) -> UIImage? {
         if let cached = avatarCache[fileName] {
             return cached
+        }
+        // B1: an avatar pre-decoded off-main at cold start is
+        // adopted instead of decoding synchronously in body.
+        if let predecoded = AvatarPredecodeCache.shared.image(
+            fileName: fileName
+        ) {
+            cacheAvatar(predecoded, fileName: fileName)
+            return predecoded
         }
         if missingAvatarFiles.contains(fileName) {
             return nil
@@ -2309,9 +2553,21 @@ final class AccountStore: ObservableObject {
 
     private func loadAvatarAsync(fileName: String, url: URL) {
         guard !avatarLoadsInFlight.contains(fileName) else { return }
+        // 5MB cap at entry, same as every avatar write/read path:
+        // this was the one route that read the file unbounded
+        // (avatarImage sends anything >256KB here), so a replaced
+        // oversized file was loaded whole into memory.
+        if let size = fileSize(at: url), size > 5 * 1024 * 1024 {
+            rememberMissingAvatar(fileName)
+            return
+        }
         avatarLoadsInFlight.insert(fileName)
         DispatchQueue.global(qos: .utility).async {
-            let data = try? Data(contentsOf: url)
+            // Re-check the byte count actually read (file swapped
+            // between the stat above and this read).
+            let data = (try? Data(contentsOf: url)).flatMap {
+                $0.count <= 5 * 1024 * 1024 ? $0 : nil
+            }
             let image = data.flatMap { Self.downsampledAvatar($0) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -2326,6 +2582,12 @@ final class AccountStore: ObservableObject {
                 }
             }
         }
+    }
+
+    /// B1: cold-start avatar prewarm landed; re-render tiles
+    /// so letter placeholders swap to the pre-decoded images.
+    func noteAvatarPrewarmLanded() {
+        scheduleAvatarVersionBump()
     }
 
     /// Coalesces a burst of async avatar loads (launch with many
@@ -2351,17 +2613,42 @@ final class AccountStore: ObservableObject {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 192
         ]
-        if let source = CGImageSourceCreateWithData(data as CFData, nil),
-           let thumbnail = CGImageSourceCreateThumbnailAtIndex(
-               source, 0, options as CFDictionary
-           ) {
-            return UIImage(cgImage: thumbnail, scale: 3, orientation: .up)
+        var verifiedWithinPixelCap = false
+        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            // Header-only pixel-size check before any decode: a
+            // small compressed file can still declare enormous
+            // dimensions (decompression bomb), and thumbnailing
+            // some formats decodes far more than the 192px
+            // output. Over the cap the avatar falls back to the
+            // letter placeholder, like an undecodable file.
+            if let properties = CGImageSourceCopyPropertiesAtIndex(
+                   source, 0, nil
+               ) as? [String: Any],
+               let width = (properties[kCGImagePropertyPixelWidth as String]
+                   as? NSNumber)?.intValue,
+               let height = (properties[kCGImagePropertyPixelHeight as String]
+                   as? NSNumber)?.intValue {
+                guard width > 0, height > 0,
+                      width <= 4096, height <= 4096 else {
+                    return nil
+                }
+                verifiedWithinPixelCap = true
+            }
+            if let thumbnail = CGImageSourceCreateThumbnailAtIndex(
+                   source, 0, options as CFDictionary
+               ) {
+                return UIImage(cgImage: thumbnail, scale: 3, orientation: .up)
+            }
         }
-        // Full-size fallback only for small data: UIImage(data:)
-        // on a multi-MB import materialised the whole bitmap on
-        // the main thread just to fill a 44pt tile. Large data
-        // ImageIO cannot thumbnail is treated as missing.
-        guard data.count <= 512 * 1024 else { return nil }
+        // Full-size fallback only for small data whose dimensions
+        // were verified above: UIImage(data:) on a multi-MB (or
+        // dimension-bomb) import materialised the whole bitmap on
+        // the main thread just to fill a 44pt tile. Large or
+        // unverifiable data ImageIO cannot thumbnail is treated
+        // as missing.
+        guard verifiedWithinPixelCap, data.count <= 512 * 1024 else {
+            return nil
+        }
         return UIImage(data: data)
     }
 

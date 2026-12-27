@@ -350,14 +350,49 @@ struct CredentialActionsView: View {
                     store: store,
                     password: password
                 )
-                let url = FileManager.default.temporaryDirectory
+                let directory = FileManager.default
+                    .temporaryDirectory
+                    .appendingPathComponent(
+                        "cred-export-\(UUID().uuidString)",
+                        isDirectory: true
+                    )
+                try FileManager.default.createDirectory(
+                    at: directory,
+                    withIntermediateDirectories: true
+                )
+                let url = directory
                     .appendingPathComponent(result.fileName)
                 if let previous = exportFileURL, previous != url {
-                    try? FileManager.default.removeItem(at: previous)
+                    try? FileManager.default.removeItem(
+                        at: previous.deletingLastPathComponent()
+                    )
                 }
-                do {
-                    try result.data.write(to: url, options: [.atomic])
-                } catch {
+                // Staging write + size proof off the main actor:
+                // the archive can be tens of MB and this task
+                // inherits the view's main-actor isolation.
+                let archiveData = result.data
+                let staged = await Task.detached(
+                    priority: .userInitiated
+                ) { () -> Result<Int, Error> in
+                    do {
+                        try archiveData.write(to: url, options: [.atomic])
+                    } catch {
+                        return .failure(error)
+                    }
+                    // Prove the staged file is really there and
+                    // whole before offering it: a share/save
+                    // sheet pointing at a missing or truncated
+                    // file fails silently.
+                    let size = (try? FileManager.default
+                        .attributesOfItem(atPath: url.path)[.size]
+                        as? NSNumber)?.intValue
+                    return .success(size ?? -1)
+                }.value
+                let stagedSize: Int
+                switch staged {
+                case .success(let size):
+                    stagedSize = size
+                case .failure(let error):
                     isWorking = false
                     showResult(
                         title: store.t("export_credentials"),
@@ -366,12 +401,6 @@ struct CredentialActionsView: View {
                     )
                     return
                 }
-                // Prove the staged file is really there and whole
-                // before offering it: a share/save sheet pointing
-                // at a missing or truncated file fails silently.
-                let stagedSize = (try? FileManager.default
-                    .attributesOfItem(atPath: url.path)[.size] as? NSNumber)?
-                    .intValue
                 guard !result.data.isEmpty, stagedSize == result.data.count else {
                     try? FileManager.default.removeItem(at: url)
                     isWorking = false

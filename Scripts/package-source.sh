@@ -1,5 +1,5 @@
 #!/bin/sh
-# Package MuseLauncher-1.5.6-source.zip from the WORKTREE, by manifest.
+# Package MuseLauncher-1.5.7-source.zip from the WORKTREE, by manifest.
 #
 # Why this script exists (the three-way trap): HEAD, the git index and the
 # worktree can all disagree (staged-but-then-edited files show as MM,
@@ -11,7 +11,7 @@
 #
 # Divergence is therefore an ERROR by default, not a warning that scrolls
 # past: if HEAD, the index and the worktree do not all describe the same
-# 46-file tree, this script lists exactly how they differ and exits 1.
+# 56-file tree, this script lists exactly how they differ and exits 1.
 # Packaging a diverged worktree is still supported -- that is the normal
 # "push the zip to an old main" flow -- but only when the packager says
 # so explicitly with --allow-diverged-worktree, so nobody ships a
@@ -35,10 +35,10 @@
 #   Scripts/package-source.sh [--check] [--allow-diverged-worktree] [output]
 # --check validates everything (including the divergence gate) and
 # writes nothing. Output, if given, must be a path whose basename is
-# exactly MuseLauncher-1.5.6-source.zip, in an existing directory, and
+# exactly MuseLauncher-1.5.7-source.zip, in an existing directory, and
 # either the repo root or outside the repo -- never a manifest file,
 # never a repo subdirectory (the zip would become stray tree content).
-# Default output: MuseLauncher-1.5.6-source.zip in the repo root.
+# Default output: MuseLauncher-1.5.7-source.zip in the repo root.
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
@@ -56,14 +56,14 @@ for arg in "$@"; do
       OUT="$arg" ;;
   esac
 done
-[ -n "$OUT" ] || OUT="MuseLauncher-1.5.6-source.zip"
+[ -n "$OUT" ] || OUT="MuseLauncher-1.5.7-source.zip"
 case "$OUT" in
   */*) OUT_DIR="${OUT%/*}"; OUT_BASE="${OUT##*/}" ;;
   *) OUT_DIR="."; OUT_BASE="$OUT" ;;
 esac
 [ -n "$OUT_DIR" ] || OUT_DIR="/"
-[ "$OUT_BASE" = "MuseLauncher-1.5.6-source.zip" ] \
-  || { echo "error: output basename must be MuseLauncher-1.5.6-source.zip, got $OUT_BASE" >&2; exit 2; }
+[ "$OUT_BASE" = "MuseLauncher-1.5.7-source.zip" ] \
+  || { echo "error: output basename must be MuseLauncher-1.5.7-source.zip, got $OUT_BASE" >&2; exit 2; }
 [ -d "$OUT_DIR" ] || { echo "error: output directory does not exist: $OUT_DIR" >&2; exit 2; }
 OUT_ABS="$(CDPATH= cd -- "$OUT_DIR" && pwd)/$OUT_BASE"
 case "$OUT_ABS" in
@@ -82,10 +82,10 @@ command -v python3 >/dev/null 2>&1 || { echo "error: python3 required" >&2; exit
 # privacy category<->reason pairing/permission keys/document types/
 # bilingual strings/L10n/icon/manifest-vs-tree/script exec bits).
 sh Scripts/validate-swift-syntax.sh --structured "$ROOT"
-# Manifest hygiene: sorted, unique, exactly the 1.5.6 (42) 46-file set.
+# Manifest hygiene: sorted, unique, exactly the 1.5.7 (46) 56-file set.
 LIST="$(grep -v '^#' "$MANIFEST" | grep -v '^$')"
 COUNT="$(printf '%s\n' "$LIST" | wc -l | tr -d ' ')"
-[ "$COUNT" -eq 46 ] || { echo "error: manifest has $COUNT entries, expected exactly 46 for 1.5.6 (42)" >&2; exit 1; }
+[ "$COUNT" -eq 56 ] || { echo "error: manifest has $COUNT entries, expected exactly 56 for 1.5.7 (46)" >&2; exit 1; }
 printf '%s\n' "$LIST" | LC_ALL=C sort -c 2>/dev/null \
   || { echo "error: $MANIFEST list is not sorted" >&2; exit 1; }
 DUPES="$(printf '%s\n' "$LIST" | uniq -d)"
@@ -124,12 +124,12 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
   echo "index vs HEAD: $(printf '%s' "$STAGED" | grep -c . || true) staged file(s); worktree vs index: $(printf '%s' "$UNSTAGED" | grep -c . || true) unstaged file(s)"
   if ! cmp -s "$WORKTMP/manifest.txt" "$WORKTMP/head.txt"; then
     DIVERGED=1
-    echo "DIVERGENCE: HEAD tree file set != 46-file manifest (< manifest, > HEAD):" >&2
+    echo "DIVERGENCE: HEAD tree file set != 56-file manifest (< manifest, > HEAD):" >&2
     diff "$WORKTMP/manifest.txt" "$WORKTMP/head.txt" >&2 || true
   fi
   if ! cmp -s "$WORKTMP/manifest.txt" "$WORKTMP/index.txt"; then
     DIVERGED=1
-    echo "DIVERGENCE: index file set != 46-file manifest (< manifest, > index):" >&2
+    echo "DIVERGENCE: index file set != 56-file manifest (< manifest, > index):" >&2
     diff "$WORKTMP/manifest.txt" "$WORKTMP/index.txt" >&2 || true
   fi
   if [ -n "$STAGED" ]; then
@@ -169,7 +169,7 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
       exit 1
     fi
   else
-    echo "HEAD / index / worktree agree on the 46-file manifest."
+    echo "HEAD / index / worktree agree on the 56-file manifest."
   fi
 else
   echo "WARNING: not a git worktree; divergence check skipped" >&2
@@ -188,6 +188,7 @@ names = [line.rstrip("\n") for line in sys.stdin if line.strip()]
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for name in names:
         info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
         info.create_system = 3
         info.external_attr = (0o755 if name.endswith(".sh") else 0o644) << 16
         with open(name, "rb") as fh:

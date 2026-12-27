@@ -10,8 +10,8 @@ enum KeychainHelper {
     static func save(_ data: Data, account: String, service: String = pendingCookieService) -> Bool {
         // Update in place first: delete-then-add is not atomic --
         // a kill or add failure in between loses the old value
-        // entirely (e.g. the previous proxy password, breaking
-        // rollback). SecItemUpdate swaps the value atomically;
+        // entirely (e.g. the previous pending-cookie value,
+        // breaking rollback). SecItemUpdate swaps atomically;
         // only a genuinely absent item goes through SecItemAdd.
         let identity: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

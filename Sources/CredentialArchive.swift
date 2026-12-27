@@ -46,8 +46,6 @@ enum CredentialArchive {
     struct ArchiveAccount: Codable {
         var name: String
         var avatar: String
-        var proxy: String
-        var forceProxy: Bool
         var tags: [String]
         var avatarImage: String?
         var avatarExtension: String
@@ -57,8 +55,6 @@ enum CredentialArchive {
         enum CodingKeys: String, CodingKey {
             case name = "Name"
             case avatar = "Avatar"
-            case proxy = "Proxy"
-            case forceProxy = "ForceProxy"
             case tags = "Tags"
             case avatarImage = "AvatarImage"
             case avatarExtension = "AvatarExtension"
@@ -67,14 +63,12 @@ enum CredentialArchive {
         }
 
         init(
-            name: String, avatar: String, proxy: String, forceProxy: Bool,
+            name: String, avatar: String,
             tags: [String], avatarImage: String?, avatarExtension: String,
             cookiesCaptured: Bool, cookies: [ArchiveCookie]
         ) {
             self.name = name
             self.avatar = avatar
-            self.proxy = proxy
-            self.forceProxy = forceProxy
             self.tags = tags
             self.avatarImage = avatarImage
             self.avatarExtension = avatarExtension
@@ -86,8 +80,10 @@ enum CredentialArchive {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             name = try container.decode(String.self, forKey: .name)
             avatar = try container.decode(String.self, forKey: .avatar)
-            proxy = try container.decode(String.self, forKey: .proxy)
-            forceProxy = try container.decode(Bool.self, forKey: .forceProxy)
+            // Archives written by older builds carry two extra
+            // keys for a removed feature; unknown keys are
+            // ignored here (the strict validator below still
+            // type-checks them when present).
             tags = try container.decode([String].self, forKey: .tags)
             avatarImage = try container.decodeIfPresent(String.self, forKey: .avatarImage)
             avatarExtension = try container.decode(String.self, forKey: .avatarExtension)
@@ -99,8 +95,6 @@ enum CredentialArchive {
             var container = encoder.container(keyedBy: CodingKeys.self)
             try container.encode(name, forKey: .name)
             try container.encode(avatar, forKey: .avatar)
-            try container.encode(proxy, forKey: .proxy)
-            try container.encode(forceProxy, forKey: .forceProxy)
             try container.encode(tags, forKey: .tags)
             // Must emit an explicit null; the strict importer rejects a
             // missing key.
@@ -331,16 +325,21 @@ enum CredentialArchive {
             try fail()
         }
 
+        // Exact key set, plus the two legacy keys older builds
+        // wrote for a removed feature: accepted (and ignored)
+        // so old archives still import, never written any more.
+        let requiredKeys: Set<String> = [
+            "Name", "Avatar", "Tags",
+            "AvatarImage", "AvatarExtension", "CookiesCaptured", "Cookies"
+        ]
+        let legacyKeys: Set<String> = ["Proxy", "ForceProxy"]
         var totalCookies = 0
         for account in accounts {
-            guard Set(account.keys) == [
-                "Name", "Avatar", "Proxy", "ForceProxy", "Tags",
-                "AvatarImage", "AvatarExtension", "CookiesCaptured", "Cookies"
-            ],
+            let keys = Set(account.keys)
+            guard keys == requiredKeys
+                    || keys == requiredKeys.union(legacyKeys),
             let name = account["Name"] as? String, name.count <= 1024, isClean(name),
             let avatar = account["Avatar"] as? String, avatar.count <= 128, isClean(avatar),
-            let proxy = account["Proxy"] as? String, proxy.count <= 8192, isClean(proxy),
-            account["ForceProxy"] is Bool,
             let tags = account["Tags"] as? [String], tags.count <= 100,
             tags.allSatisfy({ $0.count <= 256 && isClean($0) }),
             let avatarExtension = account["AvatarExtension"] as? String,
@@ -349,6 +348,14 @@ enum CredentialArchive {
             let cookies = account["Cookies"] as? [[String: Any]],
             cookies.count <= 1000 else {
                 try fail()
+            }
+
+            if keys.isSuperset(of: legacyKeys) {
+                guard let legacyText = account["Proxy"] as? String,
+                      legacyText.count <= 8192, isClean(legacyText),
+                      account["ForceProxy"] is Bool else {
+                    try fail()
+                }
             }
 
             if account["AvatarImage"] is NSNull {

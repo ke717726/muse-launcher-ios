@@ -26,12 +26,56 @@ enum UpdateChecker {
         await checkWithStatus().update
     }
 
+    /// In-flight check, shared by concurrent callers (launch
+    /// check + settings check racing used to issue two GitHub
+    /// requests). Guarded by a lock because check() is
+    /// nonisolated; the lock is only ever held in the
+    /// synchronous claim/clear helpers, never across an await.
+    private static let inFlightLock = NSLock()
+    private static var inFlightCheck:
+        (token: UUID,
+         task: Task<(succeeded: Bool, update: UpdateInfo?), Never>)?
+
+    private static func claimInFlightCheck()
+        -> (token: UUID,
+            task: Task<(succeeded: Bool, update: UpdateInfo?), Never>) {
+        inFlightLock.lock()
+        defer { inFlightLock.unlock() }
+        if let inFlightCheck {
+            return inFlightCheck
+        }
+        let claim = (
+            token: UUID(),
+            task: Task { await performCheckWithStatus() }
+        )
+        inFlightCheck = claim
+        return claim
+    }
+
+    private static func clearInFlightCheck(token: UUID) {
+        inFlightLock.lock()
+        defer { inFlightLock.unlock() }
+        // Token compare: an awaiter of a finished check must
+        // not drop a newer check's dedupe entry.
+        if inFlightCheck?.token == token {
+            inFlightCheck = nil
+        }
+    }
+
     /// True when the check itself succeeded (regardless of update), used to
     /// distinguish "up to date" from "check failed" in settings. A release
     /// whose tag is not a plain numeric version (e.g. "latest") counts as
     /// a failed check, never as "up to date": comparing it numerically
     /// would parse it as [0] and always report no update.
     static func checkWithStatus() async -> (succeeded: Bool, update: UpdateInfo?) {
+        let claim = claimInFlightCheck()
+        let result = await claim.task.value
+        clearInFlightCheck(token: claim.token)
+        return result
+    }
+
+    private static func performCheckWithStatus()
+        async -> (succeeded: Bool, update: UpdateInfo?) {
         guard isValidVersion(normalize(currentVersion)),
               let latest = await fetchLatestRelease() else {
             return (false, nil)
@@ -114,12 +158,15 @@ enum UpdateChecker {
     /// CI publishes releases under a plain numeric tag ("v1.5.3")
     /// matching MARKETING_VERSION; see .github/workflows/build.yml.
     static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        func split(_ version: String) -> (numbers: [Int], prerelease: [String]) {
+        func split(_ version: String) -> (numbers: [String], prerelease: [String]) {
             let parts = normalize(version).split(
                 separator: "-", maxSplits: 1, omittingEmptySubsequences: false
             )
             // "".split(...) is empty; never subscript it.
-            let numbers = (parts.first ?? "").split(separator: ".").map { Int($0) ?? 0 }
+            // Segments stay strings: converting to Int would
+            // overflow (and silently read as 0) on a hostile
+            // tag like 99999999999999999999.0.
+            let numbers = (parts.first ?? "").split(separator: ".").map(String.init)
             let prerelease = parts.count > 1
                 ? parts[1].split(separator: ".").map(String.init)
                 : []
@@ -129,10 +176,11 @@ enum UpdateChecker {
         let b = split(rhs)
         let count = max(a.numbers.count, b.numbers.count)
         for index in 0..<count {
-            let av = index < a.numbers.count ? a.numbers[index] : 0
-            let bv = index < b.numbers.count ? b.numbers[index] : 0
-            if av != bv {
-                return av < bv ? .orderedAscending : .orderedDescending
+            let av = index < a.numbers.count ? a.numbers[index] : "0"
+            let bv = index < b.numbers.count ? b.numbers[index] : "0"
+            let order = compareNumericSegments(av, bv)
+            if order != .orderedSame {
+                return order
             }
         }
         if a.prerelease.isEmpty || b.prerelease.isEmpty {
@@ -145,14 +193,51 @@ enum UpdateChecker {
             let av = a.prerelease[index]
             let bv = b.prerelease[index]
             if av == bv { continue }
-            if let ai = Int(av), let bi = Int(bv) {
-                return ai < bi ? .orderedAscending : .orderedDescending
+            let aNumeric = isNumericSegment(av)
+            let bNumeric = isNumericSegment(bv)
+            if aNumeric, bNumeric {
+                let order = compareNumericSegments(av, bv)
+                if order != .orderedSame { return order }
+                continue
             }
             // Numeric identifiers sort before alphanumeric ones.
-            if Int(av) != nil { return .orderedAscending }
-            if Int(bv) != nil { return .orderedDescending }
+            if aNumeric { return .orderedAscending }
+            if bNumeric { return .orderedDescending }
             return av < bv ? .orderedAscending : .orderedDescending
         }
         return .orderedSame
+    }
+
+    /// ASCII-digit segment (the only numeric form a valid
+    /// version carries; Int() also accepted a leading "+",
+    /// which isValidVersion already rejects).
+    private static func isNumericSegment(_ segment: String) -> Bool {
+        !segment.isEmpty && segment.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// Numeric comparison of digit strings of any length:
+    /// strip leading zeros, longer wins, equal lengths
+    /// compare lexicographically. No Int conversion, so a
+    /// segment past Int.max orders correctly instead of
+    /// overflowing to a fallback. Non-digit input (only
+    /// reachable by calling compare() on an invalid version)
+    /// still gets a deterministic order from the same rules.
+    private static func compareNumericSegments(
+        _ lhs: String, _ rhs: String
+    ) -> ComparisonResult {
+        func stripped(_ segment: String) -> Substring {
+            var rest = segment[...]
+            while rest.count > 1, rest.first == "0" {
+                rest = rest.dropFirst()
+            }
+            return rest
+        }
+        let a = stripped(lhs)
+        let b = stripped(rhs)
+        if a.count != b.count {
+            return a.count < b.count ? .orderedAscending : .orderedDescending
+        }
+        if a == b { return .orderedSame }
+        return a < b ? .orderedAscending : .orderedDescending
     }
 }

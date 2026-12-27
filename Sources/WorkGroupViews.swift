@@ -202,8 +202,216 @@ struct WorkGroupDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showingEdit = false
     @State private var showingManualContinue = false
+    @State private var showingDispatch = false
     @State private var isScanning = false
     @State private var scanMessage: String?
+    /// A7 dispatch coordinator. Owned here so the queue
+    /// survives the panel sheet being dismissed/reopened;
+    /// cancelled when the group detail itself closes, so a
+    /// dispatch never keeps sending invisibly.
+    @StateObject private var dispatchCoordinator:
+        GroupDispatchCoordinator
+    @ObservedObject private var quotaStore = AccountQuotaStore.shared
+
+    init(
+        store: AccountStore,
+        webViewStore: WebViewStore,
+        groupID: UUID,
+        activatedIDs: Set<UUID>,
+        onActivateMembers: @escaping ([Account]) -> Void,
+        onSelectAccount: @escaping (Account) -> Void,
+        onOpenThread: @escaping (Account, URL?) -> Void
+    ) {
+        _store = ObservedObject(wrappedValue: store)
+        self.webViewStore = webViewStore
+        self.groupID = groupID
+        self.activatedIDs = activatedIDs
+        self.onActivateMembers = onActivateMembers
+        self.onSelectAccount = onSelectAccount
+        self.onOpenThread = onOpenThread
+        // Serial execution (maxConcurrent 1) despite the
+        // coordinator supporting 3: the live-web-view cap is
+        // 1-2 pages, and creating a third member page evicts
+        // a streaming one mid-reply. FIFO queue + all three
+        // modes still apply; steps run one at a time.
+        _dispatchCoordinator = StateObject(
+            wrappedValue: GroupDispatchCoordinator(
+                maxConcurrent: 1,
+                quotaProvider: { accountID in
+                    await MainActor.run {
+                        Self.quotaSnapshot(
+                            accountID: accountID, store: store
+                        )
+                    }
+                },
+                executor: { step, context in
+                    await Self.executeDispatchStep(
+                        step: step, context: context,
+                        store: store, webViewStore: webViewStore,
+                        onActivateMembers: onActivateMembers
+                    )
+                }
+            )
+        )
+    }
+
+    /// A3 -> A7 quota adapter: cached AccountQuota becomes a
+    /// GroupQuotaSnapshot (fraction preferred, absolute units
+    /// as fallback; signed-out accounts are unavailable for
+    /// auto-picking, explicit @mentions still dispatch).
+    @MainActor
+    private static func quotaSnapshot(
+        accountID: UUID, store: AccountStore
+    ) -> GroupQuotaSnapshot? {
+        let available = store.loginStates[accountID] != .loggedOut
+        guard let quota = AccountQuotaStore.shared.quota(
+            for: accountID
+        ), quota.hasAnyValue else {
+            return available
+                ? nil
+                : GroupQuotaSnapshot(
+                    accountID: accountID, isAvailable: false
+                )
+        }
+        let fraction = quota.freeBarFraction
+            ?? quota.extraBarFraction
+        let units = [quota.freeRemaining, quota.extraRemaining]
+            .compactMap { $0 }
+        return GroupQuotaSnapshot(
+            accountID: accountID,
+            remainingFraction: fraction,
+            remainingUnits: units.isEmpty
+                ? nil : units.reduce(0, +),
+            resetAt: quota.resetAt,
+            isAvailable: available,
+            capturedAt: quota.updatedAt
+        )
+    }
+
+    private var quotaSnapshots: [UUID: GroupQuotaSnapshot] {
+        var result: [UUID: GroupQuotaSnapshot] = [:]
+        for member in members {
+            if let snapshot = Self.quotaSnapshot(
+                accountID: member.id, store: store
+            ) {
+                result[member.id] = snapshot
+            }
+        }
+        return result
+    }
+
+    /// A7 executor: activate the member page, fill + send via
+    /// the existing workflow send mechanism (draft-safe,
+    /// send-verified), then poll the workflow snapshot until
+    /// the reply lands and stabilises. Best-effort by design:
+    /// every failure is a localized step failure, never a
+    /// crash or a silent double-send. Cancellation is honoured
+    /// before the send (sendGate) and during the reply wait.
+    @MainActor
+    private static func executeDispatchStep(
+        step: GroupDispatchStep,
+        context: GroupStepContext,
+        store: AccountStore,
+        webViewStore: WebViewStore,
+        onActivateMembers: ([Account]) -> Void
+    ) async -> GroupStepOutcome {
+        func fail(_ key: String) -> GroupStepOutcome {
+            .failure(store.t(key))
+        }
+        guard let account = store.accounts.first(
+            where: { $0.id == step.accountID }
+        ), store.loginStates[account.id] != .loggedOut else {
+            return fail("group_dispatch_executor_not_ready")
+        }
+        onActivateMembers([account])
+        _ = webViewStore.webView(for: account)
+        // Wait for a loaded muse.ai page (first activation
+        // includes the pending-cookie gate + navigation).
+        var ready = false
+        for _ in 0..<40 {
+            if Task.isCancelled {
+                return fail("group_dispatch_executor_failed")
+            }
+            if webViewStore.loadBlockedReasons[account.id] != nil {
+                return fail("group_dispatch_executor_not_ready")
+            }
+            if let webView = webViewStore.existingWebView(
+                for: account.id
+            ), URLPolicy.isMuseHost(webView.url?.host),
+               !webView.isLoading {
+                ready = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        guard ready else {
+            return fail("group_dispatch_executor_not_ready")
+        }
+        let baseline = await webViewStore.workflowSnapshot(
+            accountID: account.id
+        )
+        let baselineCount = baseline.flatMap {
+            $0.isValid ? $0.assistantCount : nil
+        } ?? 0
+        let baselineText = baseline?.assistantText ?? ""
+        let outcome = await webViewStore.workflowSend(
+            accountID: account.id,
+            text: context.resolvedPrompt,
+            sendGate: { !Task.isCancelled }
+        )
+        switch outcome {
+        case .sent:
+            break
+        case .composerDraft:
+            return fail("group_dispatch_executor_draft")
+        case .notActivated, .notMusePage, .composerNotFound:
+            return fail("group_dispatch_executor_not_ready")
+        case .cancelled, .sendNotConfirmed:
+            return fail("group_dispatch_executor_failed")
+        }
+        // Reply wait: poll the (heavy) snapshot at 3s, never
+        // under the keyboard (workflowSnapshot itself defers
+        // then), until a new assistant message is idle and
+        // its text is stable across two polls.
+        let deadline = Date().addingTimeInterval(240)
+        var lastText = ""
+        var stablePolls = 0
+        while Date() < deadline {
+            if Task.isCancelled {
+                return fail("group_dispatch_executor_failed")
+            }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let snapshot = await webViewStore
+                .workflowSnapshot(accountID: account.id),
+                  snapshot.isValid else {
+                continue
+            }
+            let isNewReply = snapshot.assistantCount
+                > baselineCount
+                || (!snapshot.assistantText.isEmpty
+                    && snapshot.assistantText != baselineText)
+            guard isNewReply else { continue }
+            if snapshot.assistantText == lastText,
+               !snapshot.assistantText.isEmpty {
+                stablePolls += 1
+            } else {
+                stablePolls = 0
+                lastText = snapshot.assistantText
+            }
+            let finished = snapshot.status == .idle
+                || snapshot.status == .unknown
+            if finished, stablePolls >= 1,
+               !lastText.isEmpty {
+                return .success(
+                    String(lastText.prefix(20_000))
+                )
+            }
+        }
+        if !lastText.isEmpty {
+            return .success(String(lastText.prefix(20_000)))
+        }
+        return fail("group_dispatch_executor_timeout")
+    }
 
     private var group: WorkGroup? {
         store.workGroups.first { $0.id == groupID }
@@ -279,6 +487,18 @@ struct WorkGroupDetailView: View {
                         .accessibilityLabel(store.t("manual_continue"))
                         .disabled(currentMembers.count < 2)
                         Button {
+                            showingDispatch = true
+                        } label: {
+                            Image(
+                                systemName:
+                                    "bubble.left.and.bubble.right"
+                            )
+                        }
+                        .accessibilityLabel(
+                            store.t("group_dispatch_title")
+                        )
+                        .disabled(currentMembers.isEmpty)
+                        Button {
                             showingEdit = true
                         } label: {
                             Image(systemName: "pencil")
@@ -302,6 +522,28 @@ struct WorkGroupDetailView: View {
                         onSwitchTarget: { onSelectAccount($0) }
                     )
                 }
+            }
+            .sheet(isPresented: $showingDispatch) {
+                NavigationStack {
+                    GroupDispatchPanelView(
+                        members: currentMembers,
+                        coordinator: dispatchCoordinator,
+                        language: store.languageMode,
+                        quotaSnapshots: quotaSnapshots
+                    )
+                    .toolbar {
+                        ToolbarItem(
+                            placement: .cancellationAction
+                        ) {
+                            Button(store.t("done")) {
+                                showingDispatch = false
+                            }
+                        }
+                    }
+                }
+            }
+            .onDisappear {
+                dispatchCoordinator.cancelAll()
             }
             .task {
                 await scan(activateAll: false)
@@ -513,24 +755,58 @@ struct WorkGroupDetailView: View {
         guard !isScanning else { return }
         isScanning = true
         defer { isScanning = false }
-        if activateAll {
-            onActivateMembers(members)
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-        }
         var scannedAny = false
-        // Two passes: newly activated pages need time to load/hydrate
-        // before their sidebar links exist.
-        for pass in 0..<2 {
-            if pass > 0 {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
-            }
-            for account in members
-            where activateAll || activatedIDs.contains(account.id) {
-                guard webViewStore.existingWebView(for: account.id) != nil else {
-                    continue
+        // Activate members ONE at a time: building every member
+        // page at once can exceed the live-webview cap and evict
+        // the page the user is looking at.
+        var retry: [Account] = []
+        for account in members
+        where activateAll || activatedIDs.contains(account.id) {
+            if activateAll,
+               webViewStore.existingWebView(for: account.id) == nil {
+                onActivateMembers([account])
+                // Wait for the page to exist and settle (bounded).
+                for _ in 0..<24 {
+                    try? await Task.sleep(
+                        nanoseconds: 250_000_000
+                    )
+                    if let webView = webViewStore.existingWebView(
+                        for: account.id
+                    ), !webView.isLoading,
+                       URLPolicy.isMuseHost(webView.url?.host) {
+                        break
+                    }
                 }
-                let result = await webViewStore.scanConversations(accountID: account.id)
-                scannedAny = true
+            }
+            guard webViewStore.existingWebView(
+                for: account.id
+            ) != nil else { continue }
+            let result = await webViewStore.scanConversations(
+                accountID: account.id
+            )
+            scannedAny = true
+            store.recordScannedThreads(
+                groupID: groupID,
+                account: account,
+                scanned: result.threads,
+                pageNotFound: result.pageNotFound,
+                currentURLString: result.currentURLString
+            )
+            if activateAll, result.threads.isEmpty {
+                retry.append(account)
+            }
+        }
+        // Second pass only for members that produced nothing
+        // (sidebar may hydrate late); no new pages are built.
+        if activateAll, !retry.isEmpty {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            for account in retry {
+                guard webViewStore.existingWebView(
+                    for: account.id
+                ) != nil else { continue }
+                let result = await webViewStore.scanConversations(
+                    accountID: account.id
+                )
                 store.recordScannedThreads(
                     groupID: groupID,
                     account: account,
@@ -538,9 +814,6 @@ struct WorkGroupDetailView: View {
                     pageNotFound: result.pageNotFound,
                     currentURLString: result.currentURLString
                 )
-            }
-            if !activateAll {
-                break
             }
         }
         scanMessage = scannedAny ? nil : store.t("group_scan_none")
@@ -636,7 +909,7 @@ struct ManualContinuationView: View {
                 ToolbarItem(placement: .primaryAction) {
                     HStack(spacing: 16) {
                         Button {
-                            UIPasteboard.general.string = text
+                            LocalPasteboard.setString(text)
                             resultMessage = store.t("manual_continue_copied")
                         } label: {
                             Image(systemName: "doc.on.doc")
@@ -703,7 +976,7 @@ struct ManualContinuationView: View {
             if filled {
                 resultMessage = store.t("manual_continue_filled")
             } else {
-                UIPasteboard.general.string = text
+                LocalPasteboard.setString(text)
                 resultMessage = store.t("manual_continue_fill_failed")
             }
         }

@@ -1,6 +1,7 @@
 import Combine
 import CryptoKit
 import Foundation
+import ImageIO
 import UIKit
 import WebKit
 
@@ -52,11 +53,10 @@ final class WebViewStore: ObservableObject {
     @Published private(set) var selectedNavigationState = BrowserNavigationState()
     let progressModel = NavigationProgressModel()
     @Published private(set) var terminatedAccountIDs: Set<UUID> = []
-    /// Why an account's first load was withheld (fail-closed proxy
-    /// / pending-cookie cleanup failure). Set in makeWebView,
-    /// cleared once a load is actually issued; the UI overlays
-    /// the reason with retry / edit-proxy actions instead of
-    /// leaving a silent blank page.
+    /// Why an account's first load was withheld (pending-cookie
+    /// cleanup failure). Set in makeWebView, cleared once a load
+    /// is actually issued; the UI overlays the reason with a
+    /// retry action instead of leaving a silent blank page.
     @Published private(set) var loadBlockedReasons: [UUID: LoadBlockedReason] = [:]
     private var recentAccountIDs: [UUID] = []
     private var resumeURLs: [UUID: URL] = [:]
@@ -72,45 +72,45 @@ final class WebViewStore: ObservableObject {
     /// queues during this window instead of navigating around
     /// the cookie timing.
     private var initialLoadPending: Set<UUID> = []
-    /// Serializes data-store cookie migration per account:
-    /// rapid proxy edits must not run two migrations from
-    /// the same source store (the first deletes it, the
-    /// second would copy emptiness over the session).
+    /// Serializes the legacy data-store cookie migration per
+    /// account across web-view rebuilds: two migrations from
+    /// the same source store must not race (the first deletes
+    /// it, the second would copy emptiness over the session).
     private var storeMigrationTasks: [UUID: Task<Void, Never>] = [:]
+    /// Identity of the task currently registered in
+    /// storeMigrationTasks per account. A finishing migration
+    /// only clears the registration when its token still
+    /// matches, so a superseded task completing late cannot
+    /// unregister the newer task that replaced it.
+    private var storeMigrationTokens: [UUID: UUID] = [:]
     /// Live web-view cap, adaptive to physical memory: <=3 GiB
     /// devices keep only the foreground page (a second WebContent
     /// process is what gets the app jetsammed there), larger
     /// devices keep current + most recent.
     static var maxLiveWebViews: Int {
-        ProcessInfo.processInfo.physicalMemory <= 3 * 1024 * 1024 * 1024 ? 1 : 2
+        // Low Power Mode also drops to one live page: a second
+        // WebContent process is pure background burn there
+        // (idea: NX VideoPrewarmManager low-power gating).
+        if ProcessInfo.processInfo.isLowPowerModeEnabled { return 1 }
+        return ProcessInfo.processInfo.physicalMemory <= 3 * 1024 * 1024 * 1024 ? 1 : 2
     }
 
     enum LoadBlockedReason: Equatable {
-        case proxyUnusable
         case cookieCleanupFailed
+        case cookieMigrationFailed
+        case initialLoadTimedOut
 
         var localizationKey: String {
             switch self {
-            case .proxyUnusable: return "load_blocked_proxy"
             case .cookieCleanupFailed: return "load_blocked_cookie"
+            case .cookieMigrationFailed, .initialLoadTimedOut:
+                return "load_blocked_migration"
             }
         }
     }
 
     private var webViews: [UUID: WKWebView] = [:]
     private var delegates: [UUID: BrowserWebViewDelegate] = [:]
-    /// Hash of the proxy settings+password each live web view was built
-    /// with; a mismatch forces a rebuild so the new proxy takes effect.
-    private var appliedProxyFingerprints: [UUID: String] = [:]
-    /// Latest proxy fingerprint this store has been told about
-    /// per account (via invalidateStaleProxyWebViews / webView /
-    /// makeWebView), as opposed to the fingerprint a live page
-    /// was built with above. The hidden Meta probe re-checks
-    /// both against the fingerprint it started under, so a
-    /// configuration change that has not rebuilt the source page
-    /// yet still aborts the probe instead of letting it keep
-    /// loading under the old configuration.
-    private var latestKnownProxyFingerprints: [UUID: String] = [:]
     /// Incremented by explicit loads so a pending initial navigation
     /// cannot overwrite a conversation the user just opened.
     private var loadGenerations: [UUID: Int] = [:]
@@ -127,7 +127,11 @@ final class WebViewStore: ObservableObject {
     /// Page-finished account whose probe restart was deferred for
     /// the keyboard; replayed when the deferred apply runs.
     private var taskProbePendingRestartID: UUID?
-    private var memoryWarningObserver: NSObjectProtocol?
+    /// nonisolated(unsafe): written once on the MainActor in
+    /// makeWebView and read only in deinit, where no live
+    /// reference to self remains, so unregistering there
+    /// needs no isolation hop.
+    nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
 
     /// Set by the UI layer whenever theme / auto-approve / selection change.
     var themeDark: Bool = false {
@@ -154,6 +158,10 @@ final class WebViewStore: ObservableObject {
     }
 
     init() {
+        // B3/C4: compile enabled rule lists now so the first
+        // web view can install them synchronously (applyCached)
+        // instead of navigating before the async compile lands.
+        ContentRuleLists.prewarm()
         // Stop an already-injected auto-approve scanner the
         // moment the keyboard comes up (its interval/mutation
         // scans otherwise keep running under typing, only
@@ -171,6 +179,18 @@ final class WebViewStore: ObservableObject {
                     self?.handleKeyboardVisibilityChange(visible)
                 }
             }
+    }
+
+    deinit {
+        // The block observer otherwise outlives the store in
+        // NotificationCenter's registry (its closure holds
+        // self weakly, so it would only ever no-op, but the
+        // registration itself must not leak).
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(
+                memoryWarningObserver
+            )
+        }
     }
 
     /// Republishes the selected account's stored navigation state
@@ -210,10 +230,9 @@ final class WebViewStore: ObservableObject {
         // recovery paths fail closed too, not just load().
         delegates[accountID]?.loadBlocked = reason != nil
         // A newly blocked account must not keep a hidden Meta
-        // probe loading: its data store proxy configuration is
-        // being torn down (or was never usable), so continuing
-        // could go direct. The probe's own re-checks are the
-        // backstop; this stops the in-flight load now.
+        // probe loading around the block. The probe's own
+        // re-checks are the backstop; this stops the in-flight
+        // load now.
         if reason != nil {
             cancelHiddenMeta(accountID: accountID, reason: "load-blocked")
         }
@@ -234,79 +253,21 @@ final class WebViewStore: ObservableObject {
     var onPageFinished: ((UUID) -> Void)?
 
     static let homeURL = URLPolicy.homeURL
-    static let safariUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
 
     func webView(for account: Account) -> WKWebView {
         touch(account.id)
-        let currentFingerprint = proxyFingerprint(for: account)
-        latestKnownProxyFingerprints[account.id] = currentFingerprint
         if let existingWebView = webViews[account.id] {
-            if appliedProxyFingerprints[account.id] == currentFingerprint {
-                return existingWebView
-            }
-            // Proxy changed: rebuild so the new configuration is set on
-            // the data store before the replacement web view loads.
-            // removeWebView cancels a running hidden Meta probe for
-            // this account first: it shares the source data store,
-            // so it must not keep loading (old proxy, new proxy, or
-            // direct while blocked) across the change.
-            let resumeURL = existingWebView.url
-                ?? queuedLoadURLs[account.id] ?? resumeURLs[account.id]
-            removeWebView(
-                for: account.id, hiddenMetaCancelReason: "proxy-changed"
-            )
-            return makeWebView(for: account, initialURL: resumeURL ?? Self.homeURL)
+            return existingWebView
         }
-        return makeWebView(for: account, initialURL: resumeURLs[account.id] ?? Self.homeURL)
-    }
-
-    /// Tears down every non-selected live web view whose applied
-    /// proxy fingerprint no longer matches its account's current
-    /// configuration (endpoint, password or forceProxy). The
-    /// selected account is left for `webView(for:)` to rebuild in
-    /// place; a background page must not keep loading under the
-    /// old configuration (e.g. direct after forceProxy was just
-    /// switched on) until the user happens to select it. The
-    /// resume URL is kept, so selecting it later rebuilds with
-    /// the new configuration on the same page. Evicted accounts
-    /// have no live view and need nothing.
-    func invalidateStaleProxyWebViews(accounts: [Account]) {
-        // Record every account's current fingerprint and cancel
-        // a running hidden Meta probe whose account's proxy
-        // configuration changed (or whose account is gone),
-        // including the selected account: its visible page is
-        // rebuilt by webView(for:) right after this, but the
-        // hidden probe shares the data store and must stop
-        // before that rebuild rewrites its proxy configuration,
-        // not whenever its next poll happens to notice.
-        for account in accounts {
-            latestKnownProxyFingerprints[account.id] =
-                proxyFingerprint(for: account)
-        }
-        if let reservation = hiddenMetaReservation {
-            if let account = accounts.first(where: {
-                $0.id == reservation.accountID
-            }) {
-                if reservation.proxyFingerprint
-                    != latestKnownProxyFingerprints[account.id] {
-                    cancelHiddenMeta(reason: "proxy-changed")
-                }
-            } else {
-                cancelHiddenMeta(reason: "account-removed")
-            }
-        }
-        for account in accounts where account.id != selectedAccountID {
-            guard let webView = webViews[account.id],
-                  appliedProxyFingerprints[account.id]
-                    != proxyFingerprint(for: account) else {
-                continue
-            }
-            if let url = webView.url { resumeURLs[account.id] = url }
-            removeWebView(
-                for: account.id, hiddenMetaCancelReason: "proxy-changed"
-            )
-            recentAccountIDs.removeAll { $0 == account.id }
-        }
+        // A9: seed from the persisted last chat URL when this
+        // launch has no in-memory resume URL yet (validated
+        // https muse.ai chat URLs only; see LastChatURLStore).
+        return makeWebView(
+            for: account,
+            initialURL: resumeURLs[account.id]
+                ?? LastChatURLStore.load(accountID: account.id)
+                ?? Self.homeURL
+        )
     }
 
     private func touch(_ id: UUID) {
@@ -366,7 +327,7 @@ final class WebViewStore: ObservableObject {
         }
     }
 
-    /// Forces a rebuild (e.g. after a proxy edit) preserving the page.
+    /// Forces a rebuild (e.g. blocked retry) preserving the page.
     @discardableResult
     func rebuildWebView(for account: Account) -> WKWebView {
         // A blocked page never loaded, so its web view URL is nil:
@@ -375,68 +336,11 @@ final class WebViewStore: ObservableObject {
         // blocked) instead of dropping the user back home.
         let resumeURL = webViews[account.id]?.url
             ?? queuedLoadURLs[account.id] ?? resumeURLs[account.id]
-        // A rebuild rewrites the shared data store's proxy
-        // configuration; a hidden probe running under the old
-        // one is cancelled by removeWebView/makeWebView rather
-        // than carried across.
-        latestKnownProxyFingerprints[account.id] =
-            proxyFingerprint(for: account)
-        removeWebView(
-            for: account.id, hiddenMetaCancelReason: "proxy-changed"
-        )
+        removeWebView(for: account.id)
         return makeWebView(for: account, initialURL: resumeURL ?? Self.homeURL)
     }
 
-    /// Stable data-store identifier for a proxied account:
-    /// derived only from account + proxy fingerprint, with no
-    /// per-launch salt. The forwarder's loopback port is
-    /// likewise fingerprint-stable, so the ProxyConfiguration
-    /// is identical across launches and the same persistent
-    /// store (cookies, localStorage, IndexedDB) is reused --
-    /// no re-login per launch. Only a fingerprint change
-    /// yields a new identifier, and makeWebView's initial-load
-    /// task migrates cookies from the previous store then.
-    private func dataStoreIdentifier(
-        for account: Account, fingerprint: String
-    ) -> UUID {
-        guard account.proxySettings != nil else { return account.id }
-        let material = account.id.uuidString + "|" + fingerprint
-        var bytes = Array(SHA256.hash(data: Data(material.utf8)).prefix(16))
-        bytes[6] = (bytes[6] & 0x0F) | 0x40
-        bytes[8] = (bytes[8] & 0x3F) | 0x80
-        return UUID(uuid: (
-            bytes[0], bytes[1], bytes[2], bytes[3],
-            bytes[4], bytes[5], bytes[6], bytes[7],
-            bytes[8], bytes[9], bytes[10], bytes[11],
-            bytes[12], bytes[13], bytes[14], bytes[15]
-        ))
-    }
-
-    private func proxyFingerprint(for account: Account) -> String {
-        // forceProxy is part of the fingerprint: toggling it with
-        // no proxy settings must still rebuild, or the existing
-        // direct web view would keep loading fail-open.
-        let material = (account.proxySettings?.fingerprintMaterial(
-            password: ProxyCredentialStore.password(for: account.id)
-        ) ?? "direct") + "|force=\(account.forceProxy)"
-        let digest = SHA256.hash(data: Data(material.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
-
     private func makeWebView(for account: Account, initialURL: URL) -> WKWebView {
-        // Final guard before this account's data-store proxy
-        // configuration is rewritten below: a hidden Meta probe
-        // shares that store, so one running under a different
-        // fingerprint is cancelled here even if a rebuild path
-        // forgot to cancel it first. (Same-fingerprint rebuilds
-        // still cancel via removeWebView's source-removed path.)
-        let currentFingerprint = proxyFingerprint(for: account)
-        latestKnownProxyFingerprints[account.id] = currentFingerprint
-        if let reservation = hiddenMetaReservation,
-           reservation.accountID == account.id,
-           reservation.proxyFingerprint != currentFingerprint {
-            cancelHiddenMeta(reason: "proxy-changed")
-        }
         if memoryWarningObserver == nil {
             memoryWarningObserver = NotificationCenter.default.addObserver(
                 forName: UIApplication.didReceiveMemoryWarningNotification,
@@ -460,42 +364,11 @@ final class WebViewStore: ObservableObject {
         // iOS 17+ persistent, per-account website data store. Cookies,
         // local storage, IndexedDB and cache are isolated by account UUID.
         // MainActor only: creating a data store off-main traps in WebKit.
-        let storeIdentifier = dataStoreIdentifier(
-            for: account, fingerprint: currentFingerprint
-        )
-        let previousStoreIdentifier =
-            CookieService.currentIdentifier(for: account.id)
-        let dataStore = WKWebsiteDataStore(forIdentifier: storeIdentifier)
-        var proxyUsable = true
-        if let settings = account.proxySettings {
-            if let proxy = settings.makeConfiguration(
-                password: ProxyCredentialStore.password(for: account.id)
-            ) {
-                dataStore.proxyConfigurations = [proxy]
-            } else {
-                // Configured but unusable proxy: fail closed by not
-                // navigating at all rather than silently going direct.
-                proxyUsable = false
-                dataStore.proxyConfigurations = []
-                setLoadBlockedReason(.proxyUnusable, for: account.id)
-                // Persist where this page was headed so fixing the
-                // proxy and retrying returns there, not home. A
-                // queued explicit load is newer and wins.
-                resumeURLs[account.id] = queuedLoadURLs[account.id] ?? initialURL
-            }
-        } else if account.forceProxy {
-            // forceProxy with no proxy configured: fail closed
-            // exactly like an unusable proxy. Loading direct here
-            // would silently expose the real IP the user asked to
-            // hide; block with the same reason/overlay instead.
-            proxyUsable = false
-            dataStore.proxyConfigurations = []
-            setLoadBlockedReason(.proxyUnusable, for: account.id)
-            resumeURLs[account.id] = queuedLoadURLs[account.id] ?? initialURL
-        } else {
-            dataStore.proxyConfigurations = []
-        }
-        appliedProxyFingerprints[account.id] = currentFingerprint
+        // The account's own id is the stable store identifier.
+        // A legacy rotated-store mapping (older builds) is
+        // migrated back by the initial-load task below, before
+        // the first navigation.
+        let dataStore = WKWebsiteDataStore(forIdentifier: account.id)
         configuration.websiteDataStore = dataStore
         configuration.allowsInlineMediaPlayback = true
         // No autoplay: [] let any page start audio/video (and its
@@ -506,10 +379,37 @@ final class WebViewStore: ObservableObject {
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         installUserScripts(on: configuration.userContentController)
+        // B3/C4: install already-compiled rule lists now; if
+        // prewarm has not landed yet, compile+install async
+        // (the first navigation is still gated on the pending-
+        // cookie task below, so this normally lands first).
+        ContentRuleLists.applyCached(
+            to: configuration.userContentController
+        )
+        let ruleListsPending =
+            (FeatureFlags.domainLockEnabled
+                && ContentRuleListCache.shared.cached(
+                    identifier: ContentRuleLists.domainLockIdentifier
+                ) == nil)
+            || (FeatureFlags.trackerBlockingEnabled
+                && ContentRuleListCache.shared.cached(
+                    identifier: ContentRuleLists.trackerBlockingIdentifier
+                ) == nil)
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.customUserAgent = Self.safariUserAgent
+        // A1 + C1: desktop-UA preference (default off = mobile
+        // Safari UA, the previous hard-coded value) and native
+        // find-in-page. reload: false -- nothing loaded yet.
+        FeatureWeb.configure(webView: webView, reloadForUA: false)
         webView.allowsBackForwardNavigationGestures = true
+        if ruleListsPending {
+            Task { @MainActor [weak webView] in
+                guard let webView else { return }
+                await ContentRuleLists.apply(
+                    to: webView.configuration.userContentController
+                )
+            }
+        }
         webView.overrideUserInterfaceStyle = themeDark ? .dark : .light
         webView.backgroundColor = themeBackgroundColor
         webView.isOpaque = true
@@ -519,6 +419,17 @@ final class WebViewStore: ObservableObject {
             onStateChange: { [weak self] accountID, state in
                 Task { @MainActor in
                     guard let self else { return }
+                    // A9: persist the last chat URL on real URL
+                    // changes only (progress ticks carry the
+                    // same URL; validated + deduped in the store
+                    // helper, so this is not a defaults write
+                    // per tick).
+                    if self.navigationStates[accountID]?.currentURL
+                        != state.currentURL {
+                        self.saveLastChatURL(
+                            state.currentURL, accountID: accountID
+                        )
+                    }
                     if self.navigationStates[accountID] != state {
                         self.navigationStates[accountID] = state
                         // Only the selected account is published;
@@ -545,8 +456,8 @@ final class WebViewStore: ObservableObject {
             delegate,
             name: BrowserWebViewDelegate.downloadMessageHandlerName
         )
-        // Block may already be set (unusable proxy) before the
-        // delegate exists; later changes sync via the setter.
+        // A block may already be set before the delegate
+        // exists; later changes sync via the setter.
         // Until the initial-load task below issues the first
         // navigation, the delegate stays fail-closed either way:
         // termination/refresh recovery must not navigate around
@@ -567,29 +478,34 @@ final class WebViewStore: ObservableObject {
         initialLoadPending.insert(accountID)
         // 8s timeout: pending-cookie replay must never hang first load.
         var initialLoadFinished = false
-        let finishInitialLoad: @MainActor (Bool) -> Void = { [weak self] cleared in
+        // Weak webView: this closure is retained by the
+        // migration task registered in storeMigrationTasks, so
+        // a strong capture would keep a removed page (and its
+        // WebContent process) alive for as long as the
+        // registration lingers. A deallocated page is a
+        // superseded page; the identity guard below already
+        // treats it as such.
+        let finishInitialLoad: @MainActor (
+            Bool, LoadBlockedReason
+        ) -> Void = { [weak self, weak webView] cleared, blockedReason in
             guard let self, !initialLoadFinished else { return }
             initialLoadFinished = true
             // A newer web view superseded this one; it owns the
             // pending/blocked state now. (Explicit loads during
             // the pending window queue instead of bumping the
             // generation, so they never supersede this task.)
-            guard (self.loadGenerations[accountID] ?? 0) == generation,
+            guard let webView,
+                  (self.loadGenerations[accountID] ?? 0) == generation,
                   self.webViews[accountID] === webView else { return }
             self.initialLoadPending.remove(accountID)
             if !cleared {
-                // Pending imported cookies could not be cleared:
-                // navigating would risk replay, so stay blocked
-                // (proxy reason, if any, takes precedence). Save
-                // the target so the retry rebuild lands on it.
-                if proxyUsable {
-                    self.setLoadBlockedReason(.cookieCleanupFailed, for: accountID)
-                }
-                self.resumeURLs[accountID] =
-                    self.queuedLoadURLs[accountID] ?? initialURL
-                return
-            }
-            guard proxyUsable else {
+                // Fail-closed: pending cookies not cleared, legacy
+                // migration failed, or the gate timed out. The web
+                // view's store is account.id; navigating now would
+                // fork the session away from the legacy store (or
+                // replay pending cookies). Stay blocked with a
+                // retry overlay; save the target for the rebuild.
+                self.setLoadBlockedReason(blockedReason, for: accountID)
                 self.resumeURLs[accountID] =
                     self.queuedLoadURLs[accountID] ?? initialURL
                 return
@@ -599,102 +515,97 @@ final class WebViewStore: ObservableObject {
             // requested in the window after a fixing rebuild but
             // before this task cleared the old reason) wins over
             // the initial URL and is not swallowed.
-            let target = self.queuedLoadURLs.removeValue(forKey: accountID)
-                ?? initialURL
+            let requested = self.queuedLoadURLs.removeValue(
+                forKey: accountID
+            ) ?? initialURL
+            let target = Self.validatedLoadURL(requested) ?? Self.homeURL
             self.resumeURLs[accountID] = target
             webView.load(URLRequest(url: target))
         }
-        // Stale-route purge: WebKit keeps hosts it has already
-        // reached on their old route after proxyConfigurations
-        // changes, so a store whose pages (or service worker)
-        // were fetched direct can keep sending API hosts direct
-        // -- requests never reach the forwarder, the shell
-        // loads from cache, and the page hangs warming up.
-        // Once per proxy fingerprint (first proxy enable, any
-        // fingerprint change, and the first launch after this
-        // purge shipped, when no record exists yet) the
-        // network-cache data types are cleared before the
-        // first navigation; cookies/localStorage/IndexedDB
-        // are kept, so the login survives. The cleared
-        // fingerprint is recorded only after the purge
-        // completes, so a hang/crash retries next launch
-        // instead of skipping it forever.
-        let clearedFingerprintKey =
-            "ml.networkCacheClearedFingerprint.\(accountID.uuidString)"
-        let needsNetworkCacheClear = account.proxySettings != nil
-            && UserDefaults.standard.string(forKey: clearedFingerprintKey)
-                != currentFingerprint
-        var migrationFinished = previousStoreIdentifier == storeIdentifier
-            && !needsNetworkCacheClear
+        // Legacy store migration: an account an older build
+        // left on a rotated store identifier gets its cookies
+        // copied back into the account.id store (and the old
+        // store + mapping deleted) before the first navigation,
+        // so the session survives the identifier change. A
+        // failed copy keeps the mapping for the next attempt and
+        // blocks navigation (fail-closed) instead of forking the
+        // session between the legacy store and account.id store.
+        // True only once migration AND pending-cookie apply have
+        // both finished; the timeout below keys off this, so it
+        // can never load ahead of either gate.
+        var gateFinished = false
         let previousMigration = storeMigrationTasks[accountID]
-        let migrationTask = Task { @MainActor [weak self] in
+        let migrationToken = UUID()
+        // Weak self/webView: the task is registered in
+        // storeMigrationTasks, so strong captures would retain
+        // the page (via the identity check and, transitively,
+        // finishInitialLoad) until a later rebuild happened to
+        // replace the registration. The page is owned by
+        // webViews while it is current; once removed, this
+        // task has nothing left to load into.
+        let migrationTask = Task { @MainActor [weak self, weak webView] in
             await previousMigration?.value
-            // Superseded before migrating: the newer web
-            // view's task owns migration from the persisted
-            // mapping; copying here could delete its source.
-            if let self, self.webViews[accountID] === webView,
-               previousStoreIdentifier != storeIdentifier {
-                // Re-read the mapping: a serialized earlier
-                // migration may have moved the session to an
-                // intermediate store since makeWebView ran.
-                let sourceIdentifier =
-                    CookieService.currentIdentifier(for: accountID)
-                if sourceIdentifier != storeIdentifier {
-                    let copied = await CookieService.copyCookies(
-                        from: sourceIdentifier, to: storeIdentifier
-                    )
-                    if copied {
-                        // Mapping first, deletion second: a
-                        // crash between them leaves an orphan
-                        // store, never a lost session.
-                        CookieService.setCurrentIdentifier(
-                            storeIdentifier, for: accountID
-                        )
-                        await CookieService.removeStore(
-                            identifier: sourceIdentifier
-                        )
-                    }
-                }
-            }
-            // Purge after cookie migration, before first load:
-            // the store being loaded from is the one whose
-            // stale routes must go. A superseded web view
-            // leaves the record unwritten; its replacement
-            // recomputes needsNetworkCacheClear and purges.
-            if needsNetworkCacheClear, let self,
+            // Superseded before migrating: the newer web view's
+            // task owns the migration; running it here too is
+            // serialized inside CookieService, but skipping
+            // keeps the ordering obvious.
+            var migrationOK = true
+            if let self, let webView,
                self.webViews[accountID] === webView {
-                await Self.clearNetworkCache(of: dataStore)
-                // Record only if this purge actually gated the
-                // first load: if the ~32s timeout already fired
-                // it (purge/migration chain ran long) or the
-                // account was deleted mid-purge, leave the
-                // record unwritten so the next launch purges
-                // again instead of skipping it forever.
-                if !initialLoadFinished,
-                   self.webViews[accountID] === webView {
-                    UserDefaults.standard.set(
-                        currentFingerprint, forKey: clearedFingerprintKey
+                migrationOK = await CookieService
+                    .migrateLegacyStoreIfNeeded(for: accountID)
+            }
+            guard migrationOK else {
+                gateFinished = true
+                finishInitialLoad(false, .cookieMigrationFailed)
+                if let self,
+                   self.storeMigrationTokens[accountID]
+                       == migrationToken {
+                    self.storeMigrationTokens.removeValue(
+                        forKey: accountID
+                    )
+                    self.storeMigrationTasks.removeValue(
+                        forKey: accountID
                     )
                 }
+                return
             }
-            migrationFinished = true
             let cleared = await CredentialService.applyPendingCookies(for: accountID)
-            finishInitialLoad(cleared)
+            gateFinished = true
+            finishInitialLoad(cleared, .cookieCleanupFailed)
+            // Self-clear the registration so a completed task
+            // (and the previous task it captured for
+            // serialization) is released instead of lingering
+            // until the next rebuild. The token check keeps a
+            // superseded task finishing late from unregistering
+            // the newer task that replaced it.
+            if let self,
+               self.storeMigrationTokens[accountID] == migrationToken {
+                self.storeMigrationTokens.removeValue(forKey: accountID)
+                self.storeMigrationTasks.removeValue(forKey: accountID)
+            }
         }
+        storeMigrationTokens[accountID] = migrationToken
         storeMigrationTasks[accountID] = migrationTask
-        // Timeout must not load ahead of cookie migration
-        // (logged-out flash, then stale cookies overwriting
-        // a manual login): extend while migration runs, up
-        // to ~32s total, then fall back to loading anyway.
+        // Timeout must not load ahead of the migration/pending
+        // gate (logged-out flash, session fork, pending replay):
+        // extend while the gate runs, up to ~32s total, then go
+        // blocked with a retry instead of loading anyway. The
+        // delegate stays loadBlocked and load() queues meanwhile,
+        // so nothing navigates before the gate completes.
         var timeoutAttempts = 0
         func scheduleInitialLoadTimeout() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
                 MainActor.assumeIsolated {
-                    if !migrationFinished, timeoutAttempts < 3 {
+                    if gateFinished {
+                        return
+                    } else if timeoutAttempts < 3 {
                         timeoutAttempts += 1
                         scheduleInitialLoadTimeout()
                     } else {
-                        finishInitialLoad(true)
+                        finishInitialLoad(
+                            false, .initialLoadTimedOut
+                        )
                     }
                 }
             }
@@ -703,30 +614,51 @@ final class WebViewStore: ObservableObject {
         return webView
     }
 
-    /// Clears only the network-cache data types (disk/memory/
-    /// fetch cache + service-worker registrations) that can
-    /// pin already-reached hosts to a stale direct route.
-    /// Cookies, localStorage and IndexedDB are untouched.
-    private static func clearNetworkCache(
-        of dataStore: WKWebsiteDataStore
-    ) async {
-        let types: Set<String> = [
-            WKWebsiteDataTypeDiskCache,
-            WKWebsiteDataTypeMemoryCache,
-            WKWebsiteDataTypeFetchCache,
-            WKWebsiteDataTypeServiceWorkerRegistrations,
-        ]
-        await withCheckedContinuation { continuation in
-            dataStore.removeData(
-                ofTypes: types, modifiedSince: .distantPast
-            ) {
-                continuation.resume()
-            }
+    func existingWebView(for accountID: UUID) -> WKWebView? {
+        webViews[accountID]
+    }
+
+    /// A9 dedupe cache: last URL actually written per account,
+    /// so SPA route churn to the same conversation does not
+    /// rewrite UserDefaults.
+    private var lastSavedChatURLs: [UUID: URL] = [:]
+
+    private func saveLastChatURL(_ url: URL?, accountID: UUID) {
+        guard let validated = LastChatURLStore.validatedURL(url),
+              lastSavedChatURLs[accountID] != validated else {
+            return
+        }
+        if LastChatURLStore.save(validated, accountID: accountID) {
+            lastSavedChatURLs[accountID] = validated
         }
     }
 
-    func existingWebView(for accountID: UUID) -> WKWebView? {
-        webViews[accountID]
+    /// A1 settings toggle: apply the new UA to every live web
+    /// view (reloads only pages whose UA actually changed).
+    func applyDesktopUserAgent(enabled: Bool) {
+        for webView in webViews.values {
+            DesktopUserAgent.apply(
+                to: webView, enabled: enabled, reload: true
+            )
+        }
+    }
+
+    /// B3/C4 settings toggles: re-apply rule lists to every
+    /// live web view, then reload the selected page so the
+    /// change takes effect immediately (background pages pick
+    /// it up on their next navigation; reloading them too
+    /// would burn WebContent CPU for invisible pages).
+    func applyContentRuleListsToLiveWebViews() {
+        let controllers = webViews.values.map {
+            $0.configuration.userContentController
+        }
+        let selected = selectedAccountID.flatMap { webViews[$0] }
+        Task { @MainActor in
+            for controller in controllers {
+                await ContentRuleLists.apply(to: controller)
+            }
+            selected?.reload()
+        }
     }
 
     /// Toolbar back. Muse is an SPA: tapping a message opens
@@ -840,18 +772,32 @@ final class WebViewStore: ObservableObject {
         hiddenMetaCancelReason: String = "source-removed"
     ) {
         // The hidden Meta probe is bound to this account's live
-        // page and data store: tearing the source down (proxy
-        // rebuild, eviction, deletion) abandons the probe now
-        // instead of leaving it loading under a configuration
-        // that is being replaced. Its poll loops observe the
-        // cancellation and tear the hidden page down.
+        // page and data store: tearing the source down (rebuild,
+        // eviction, deletion) abandons the probe now instead of
+        // leaving it loading from a replaced page. Its poll
+        // loops observe the cancellation and tear it down.
         cancelHiddenMeta(
             accountID: accountID, reason: hiddenMetaCancelReason
         )
+        // Unregister the initial-load migration: the page it
+        // would load into is going away, and a rebuild right
+        // after this registers its own task/token. Cancelling
+        // is advisory (the cookie work itself does not check
+        // cancellation and CookieService serializes the store
+        // migration internally); the stale task's
+        // finishInitialLoad is already fenced by the
+        // generation bump below and its weak web view.
+        storeMigrationTokens.removeValue(forKey: accountID)
+        storeMigrationTasks.removeValue(forKey: accountID)?.cancel()
+        // Detach before stopLoading so the resulting KVO
+        // ticks cannot publish state for the dying page, and
+        // so no trailing publish or recovery reload can fire
+        // after teardown. No auto-approve/task-probe stop
+        // scripts are evaluated into the page being destroyed:
+        // its JS context dies with it.
+        delegates[accountID]?.detach()
         if let webView = webViews.removeValue(forKey: accountID) {
             webView.stopLoading()
-            webView.evaluateJavaScript(InjectedScripts.autoApproveStopScript, completionHandler: nil)
-            webView.evaluateJavaScript(InjectedScripts.taskProbeStopScript, completionHandler: nil)
             webView.navigationDelegate = nil
             webView.uiDelegate = nil
             // The controller retains the message handler; drop it
@@ -869,7 +815,6 @@ final class WebViewStore: ObservableObject {
         if accountID == selectedAccountID {
             publishSelectedNavigationState()
         }
-        appliedProxyFingerprints.removeValue(forKey: accountID)
         assistantAvatarLastProbeAt.removeValue(forKey: accountID)
         if autoApproveAppliedAccountID == accountID {
             autoApproveAppliedAccountID = nil
@@ -892,7 +837,7 @@ final class WebViewStore: ObservableObject {
 
     /// Full per-account teardown for account deletion: the live
     /// web view plus every resume/recent/terminated/navigation/
-    /// fingerprint/load-generation/avatar/identity trace, so a
+    /// load-generation/avatar/identity trace, so a
     /// deleted account leaves nothing behind (and a re-created
     /// account with a recycled UUID inherits no stale gating).
     /// Plain eviction/rebuild must use removeWebView instead:
@@ -904,7 +849,12 @@ final class WebViewStore: ObservableObject {
         removeWebView(
             for: accountID, hiddenMetaCancelReason: "account-removed"
         )
-        latestKnownProxyFingerprints.removeValue(forKey: accountID)
+        // removeWebView already unregistered/cancelled the
+        // migration task; repeat defensively so account
+        // deletion can never leave a registration behind even
+        // if the teardown path above changes.
+        storeMigrationTokens.removeValue(forKey: accountID)
+        storeMigrationTasks.removeValue(forKey: accountID)?.cancel()
         resumeURLs.removeValue(forKey: accountID)
         queuedLoadURLs.removeValue(forKey: accountID)
         initialLoadPending.remove(accountID)
@@ -937,6 +887,9 @@ final class WebViewStore: ObservableObject {
         UserDefaults.standard.removeObject(
             forKey: "ml.networkCacheClearedFingerprint.\(accountID.uuidString)"
         )
+        // A9: a deleted account leaves no conversation URL.
+        LastChatURLStore.clear(accountID: accountID)
+        lastSavedChatURLs.removeValue(forKey: accountID)
         if selectedAccountID == accountID {
             selectedAccountID = nil
         }
@@ -957,6 +910,9 @@ final class WebViewStore: ObservableObject {
         // the apply functions no-op for background finishes.
         applyAutoApprove(restarting: accountID)
         applyTaskProbe(restarting: accountID)
+        // A9: page-finish is the other reliable save point
+        // (covers loads whose state-change URL was transient).
+        saveLastChatURL(webViews[accountID]?.url, accountID: accountID)
         onPageFinished?(accountID)
     }
 
@@ -1003,6 +959,12 @@ final class WebViewStore: ObservableObject {
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
+        // B2 reading-position restore; installed here (not
+        // one-off) because removeAllUserScripts above wipes
+        // everything on every theme change. Muse-host gated
+        // inside the script; per-account localStorage keeps
+        // positions isolated by the data store.
+        controller.addUserScript(ReadingPosition.userScript())
     }
 
     private func applyThemeToAll() {
@@ -1235,14 +1197,19 @@ final class WebViewStore: ObservableObject {
     }
 
     func scanConversations(accountID: UUID) async -> ConversationScan {
-        guard let webView = webViews[accountID] else { return ConversationScan() }
+        guard let webView = webViews[accountID],
+              URLPolicy.isMuseHost(webView.url?.host) else {
+            return ConversationScan()
+        }
         let current = webView.url?.absoluteString
         guard let raw = try? await webView.evaluateJavaScript(
                   InjectedScripts.conversationScanScript
               ),
               let json = raw as? String,
               let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              webViews[accountID] === webView,
+              URLPolicy.isMuseHost(webView.url?.host)
         else {
             return ConversationScan(currentURLString: current)
         }
@@ -1783,9 +1750,26 @@ final class WebViewStore: ObservableObject {
         return .sendNotConfirmed
     }
 
+    /// Only http(s) URLs with a real host may be loaded through
+    /// the store (http is upgraded, matching the navigation
+    /// delegate). javascript:/data:/file:/blob: and credentialed
+    /// URLs from bookmarks, threads or queued requests are
+    /// refused instead of reaching webView.load.
+    static func validatedLoadURL(_ url: URL) -> URL? {
+        let candidate = URLPolicy.upgradedHTTPSURL(url) ?? url
+        guard candidate.scheme?.lowercased() == "https",
+              let host = candidate.host, !host.isEmpty,
+              candidate.user == nil, candidate.password == nil,
+              candidate.absoluteString.count <= 8192 else {
+            return nil
+        }
+        return candidate
+    }
+
     func load(accountID: UUID, url: URL) {
-        // Cannot navigate yet — fail-closed block (unusable proxy
-        // / cookie cleanup), pending-cookie cleanup still in
+        guard let url = Self.validatedLoadURL(url) else { return }
+        // Cannot navigate yet — fail-closed block (cookie
+        // cleanup), pending-cookie cleanup still in
         // flight, or no live web view: queue the request instead
         // of bypassing the gate or swallowing it. The initial-
         // load task (or the next creation/retry rebuild, via the
@@ -2346,13 +2330,8 @@ final class WebViewStore: ObservableObject {
     /// live cap (see liveWebViewCount / evictExcessWebViews)
     /// instead of becoming an uncounted extra WebContent
     /// process when the user switches accounts mid-probe.
-    /// `proxyFingerprint` is the configuration the probe
-    /// started under; any later mismatch (applied or latest
-    /// known) aborts it, because the hidden page shares the
-    /// source account's data store and its proxy settings.
     private var hiddenMetaReservation: (
-        accountID: UUID, generation: Int, webView: WKWebView,
-        proxyFingerprint: String
+        accountID: UUID, generation: Int, webView: WKWebView
     )?
     private var hiddenMetaNextGeneration = 0
     private var hiddenMetaCancelReasons: [Int: String] = [:]
@@ -2360,8 +2339,8 @@ final class WebViewStore: ObservableObject {
     /// Abandons the running hidden probe: stops its load now;
     /// its poll loops observe the cancellation and tear down
     /// (the reservation clears when the probe function exits).
-    /// The first reason wins, so a proxy-change cancellation
-    /// is not overwritten by the source teardown that follows.
+    /// The first reason wins, so an early cancellation is not
+    /// overwritten by the source teardown that follows.
     private func cancelHiddenMeta(reason: String) {
         guard let reservation = hiddenMetaReservation else { return }
         if hiddenMetaCancelReasons[reservation.generation] == nil {
@@ -2371,7 +2350,7 @@ final class WebViewStore: ObservableObject {
     }
 
     /// Cancels the running hidden probe only if it belongs to
-    /// this account (proxy rebuild / block / removal paths).
+    /// this account (rebuild / block / removal paths).
     private func cancelHiddenMeta(accountID: UUID, reason: String) {
         guard hiddenMetaReservation?.accountID == accountID else {
             return
@@ -2383,17 +2362,14 @@ final class WebViewStore: ObservableObject {
     /// it may continue. Re-checked at every candidate, load
     /// wait, poll, scan adoption and entry click, and by the
     /// navigation delegate before any (redirect/click)
-    /// navigation is allowed: proactive cancellation on proxy
-    /// change is the fast path, this is the backstop for a
-    /// change that landed during an await. Fail-closed on
-    /// every axis: a set cancel reason, a load block, the
-    /// pending-cookie gate, a replaced/removed source page,
-    /// or either proxy fingerprint (the one the live page was
-    /// built with, or the latest configuration this store was
-    /// told about) differing from the probe's starting one.
+    /// navigation is allowed: proactive cancellation is the
+    /// fast path, this is the backstop for a change that
+    /// landed during an await. Fail-closed on every axis: a
+    /// set cancel reason, a load block, the pending-cookie
+    /// gate, or a replaced/removed source page.
     private func hiddenMetaAbortReason(
         accountID: UUID, sourceWebView: WKWebView,
-        generation: Int, proxyFingerprint: String
+        generation: Int
     ) -> String? {
         if let reason = hiddenMetaCancelReason(generation: generation) {
             return reason
@@ -2409,11 +2385,6 @@ final class WebViewStore: ObservableObject {
         if webViews[accountID] !== sourceWebView {
             return "source-removed"
         }
-        if appliedProxyFingerprints[accountID] != proxyFingerprint
-            || (latestKnownProxyFingerprints[accountID]
-                .map { $0 != proxyFingerprint } ?? false) {
-            return "proxy-changed"
-        }
         return nil
     }
 
@@ -2423,7 +2394,7 @@ final class WebViewStore: ObservableObject {
 
     /// Loads Meta Accounts Center candidates in a hidden web view
     /// sharing the account's exact data store (so it carries the
-    /// same sign-in state and proxy configuration) and deep-scans
+    /// same sign-in state) and deep-scans
     /// each for the account email/phone: visible DOM plus script
     /// text and whole HTML, polled every 1.5s for up to 5s per
     /// candidate because hydration can lag the load event well
@@ -2443,33 +2414,17 @@ final class WebViewStore: ObservableObject {
     private func hiddenMetaAccountIdentity(
         accountID: UUID, sourceWebView: WKWebView, force: Bool = false
     ) async -> HiddenMetaOutcome {
-        // Fail closed exactly like the visible page: when the
-        // account's load is blocked (unusable proxy / forceProxy
-        // with no proxy / cookie cleanup) its data store has NO
-        // proxy configuration, so a hidden load here would go
-        // direct and expose the real IP. Same while the first
-        // navigation is still behind the pending-cookie gate,
-        // and if the source page was already replaced.
+        // Fail closed exactly like the visible page: while the
+        // account's load is blocked (cookie cleanup), while the
+        // first navigation is still behind the pending-cookie
+        // gate, and if the source page was already replaced, a
+        // hidden load must not run around the gate.
         guard loadBlockedReasons[accountID] == nil,
               !initialLoadPending.contains(accountID),
               webViews[accountID] === sourceWebView else {
             identityMetaFallbackResults[accountID] =
                 "skipped:load-blocked"
             return .skipped("load-blocked")
-        }
-        // Bind the probe to the proxy fingerprint the source
-        // page was built with. Unknown fingerprint, or a newer
-        // configuration already known to this store that the
-        // source page has not been rebuilt with yet, means the
-        // hidden page would load under a stale configuration:
-        // skip (not a failure) and let the rebuild's probe run.
-        guard let startProxyFingerprint =
-                appliedProxyFingerprints[accountID],
-              latestKnownProxyFingerprints[accountID]
-                .map({ $0 == startProxyFingerprint }) ?? true else {
-            identityMetaFallbackResults[accountID] =
-                "skipped:proxy-changed"
-            return .skipped("proxy-changed")
         }
         // Single-flight across accounts: a second hidden web
         // view would be another unbudgeted WebContent process.
@@ -2535,16 +2490,18 @@ final class WebViewStore: ObservableObject {
             frame: CGRect(x: 0, y: 0, width: 390, height: 600),
             configuration: configuration
         )
-        hidden.customUserAgent = Self.safariUserAgent
+        hidden.customUserAgent = DesktopUserAgent.userAgent(
+            enabled: DesktopUserAgent.isEnabled
+        )
         hidden.isHidden = true
         // Restrict every navigation (redirects, window.open,
         // entry clicks) to Meta identity hosts over https;
         // without a delegate an off-host redirect would load
         // unchecked in this hidden page. The gate additionally
-        // re-checks load-blocked / proxy fingerprint at
+        // re-checks load-blocked / source identity at
         // navigation-decision time, so a redirect or entry
-        // click landing after a proxy change is refused even
-        // if it was triggered before the change.
+        // click landing after a teardown is refused even if it
+        // was triggered before it.
         hiddenMetaNextGeneration += 1
         let generation = hiddenMetaNextGeneration
         let hiddenDelegate = HiddenMetaNavigationDelegate()
@@ -2552,8 +2509,7 @@ final class WebViewStore: ObservableObject {
             guard let self, let sourceWebView else { return false }
             return self.hiddenMetaAbortReason(
                 accountID: accountID, sourceWebView: sourceWebView,
-                generation: generation,
-                proxyFingerprint: startProxyFingerprint
+                generation: generation
             ) == nil
         }
         hidden.navigationDelegate = hiddenDelegate
@@ -2565,7 +2521,7 @@ final class WebViewStore: ObservableObject {
         // this registration, so it cannot race another probe.
         hiddenMetaReservation = (
             accountID: accountID, generation: generation,
-            webView: hidden, proxyFingerprint: startProxyFingerprint
+            webView: hidden
         )
         defer {
             hidden.stopLoading()
@@ -2587,8 +2543,7 @@ final class WebViewStore: ObservableObject {
         func abortIfNeeded() -> HiddenMetaOutcome? {
             guard let reason = hiddenMetaAbortReason(
                 accountID: accountID, sourceWebView: sourceWebView,
-                generation: generation,
-                proxyFingerprint: startProxyFingerprint
+                generation: generation
             ) else { return nil }
             cancelHiddenMeta(reason: reason)
             attempts.append("cancelled:\(reason)")
@@ -2606,8 +2561,8 @@ final class WebViewStore: ObservableObject {
                     attempts.joined(separator: "; ")
                 return .cancelled("keyboard")
             }
-            // Per-candidate load-blocked / proxy-fingerprint
-            // re-check, immediately before this candidate loads.
+            // Per-candidate load-blocked / source re-check,
+            // immediately before this candidate loads.
             if let outcome = abortIfNeeded() { return outcome }
             if Date() > deadline {
                 attempts.append("\(label):timeout")
@@ -2651,8 +2606,8 @@ final class WebViewStore: ObservableObject {
             var clicked = false
             var identity: String?
             while true {
-                // Per-poll load-blocked / proxy-fingerprint
-                // re-check before each deep scan.
+                // Per-poll load-blocked / source re-check
+                // before each deep scan.
                 if let outcome = abortIfNeeded() { return outcome }
                 // Per-poll keyboard re-check before each deep scan;
                 // a keyboard cancellation, not a failure.
@@ -2667,10 +2622,10 @@ final class WebViewStore: ObservableObject {
                 ) else { break }
                 polls += 1
                 let scan = await runMetaDeepScan(webView: hidden)
-                // The scan awaited: a proxy change / load block
+                // The scan awaited: a teardown / load block
                 // landing during it discards the result instead
-                // of adopting an identity read under a
-                // configuration that is being replaced.
+                // of adopting an identity read from a page that
+                // is being replaced.
                 if let outcome = abortIfNeeded() { return outcome }
                 htmlSize = scan.htmlSize
                 emailHits = scan.emailHits
@@ -2685,7 +2640,7 @@ final class WebViewStore: ObservableObject {
                 if !clicked, polls >= 2 {
                     // Re-check immediately before the click: it
                     // can navigate the hidden page, so it must
-                    // not fire after a proxy change / load block.
+                    // not fire after a teardown / load block.
                     // (The navigation delegate re-checks again
                     // when that navigation is decided.)
                     if let outcome = abortIfNeeded() { return outcome }
@@ -2751,10 +2706,14 @@ final class WebViewStore: ObservableObject {
         identity: String?, htmlSize: Int, emailHits: Int,
         candidateValues: [String]
     ) {
+        guard URLPolicy.isMetaIdentityHost(webView.url?.host) else {
+            return (nil, 0, 0, [])
+        }
         let raw = try? await webView.evaluateJavaScript(
             InjectedScripts.identityMetaAccountDeepProbeScript
         )
-        guard let json = raw as? String,
+        guard URLPolicy.isMetaIdentityHost(webView.url?.host),
+              let json = raw as? String,
               let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any] else {
@@ -2813,6 +2772,9 @@ final class WebViewStore: ObservableObject {
 
     /// One cautious account-entry click in the hidden Meta page.
     private func runMetaEntryClick(webView: WKWebView) async -> Bool {
+        guard URLPolicy.isMetaIdentityHost(webView.url?.host) else {
+            return false
+        }
         let raw = try? await webView.evaluateJavaScript(
             InjectedScripts.identityMetaAccountEntryClickScript
         )
@@ -2831,6 +2793,14 @@ final class WebViewStore: ObservableObject {
                                    accountID: UUID,
                                    asyncBody: Bool,
                                    requireLiveWebView: Bool = true) async -> String? {
+        // Host re-check before and after: identity scripts must
+        // only run on muse.ai / Meta identity pages, never on
+        // wherever the page navigated while queued.
+        func hostOK() -> Bool {
+            URLPolicy.isMuseHost(webView.url?.host)
+                || URLPolicy.isMetaIdentityHost(webView.url?.host)
+        }
+        guard hostOK() else { return nil }
         let raw: Any?
         if asyncBody {
             raw = try? await webView.callAsyncJavaScript(
@@ -2841,7 +2811,8 @@ final class WebViewStore: ObservableObject {
         }
         // The hidden Meta fallback web view is not the live one;
         // every other route must still be on the account's page.
-        guard !requireLiveWebView || webViews[accountID] === webView,
+        guard hostOK(),
+              !requireLiveWebView || webViews[accountID] === webView,
               let json = raw as? String,
               let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2890,28 +2861,19 @@ final class WebViewStore: ObservableObject {
     /// avatar is cached, every 30 minutes once one is (to pick up
     /// a changed avatar), unless forced. The page script is
     /// polled a few times because the header/message avatar can
-    /// hydrate after navigation finishes. Download order for an
-    /// https source: an account with a proxy configured (or
-    /// forceProxy on) only ever uses the page-context fetch, so
-    /// the request rides the account proxy and never exposes the
-    /// real IP; only a proxy-less account may try a native
-    /// download first, and native downloads never carry cookies
-    /// (session cookies must not leave through a direct
-    /// connection). blob:/data: sources go straight to page
-    /// fetch / decoding.
-    /// Returns nil when nothing trustworthy was found or the
-    /// source is unchanged; the caller applies the result through
-    /// AccountStore, which re-checks custom-avatar priority.
-    /// Re-validates an in-flight avatar probe against the
-    /// account's *latest* record, not the snapshot it started
-    /// with: the live web view must still be the same instance
-    /// on a Muse host, and its applied proxy fingerprint must
-    /// still match the latest proxy settings/password/forceProxy.
-    /// Any proxy edit during the probe's awaits therefore aborts
-    /// the round (the rebuild's page finish re-triggers it)
-    /// instead of letting a native download or page fetch ride
-    /// the old, possibly direct, configuration. Returns the
-    /// latest account for the download-route decision.
+    /// hydrate after navigation finishes. For an https source a
+    /// native download is tried first (never carrying cookies,
+    /// so session cookies never leave through it); blob:/data:
+    /// sources and native failures fall back to the page-context
+    /// fetch. Returns nil when nothing trustworthy was found or
+    /// the source is unchanged; the caller applies the result
+    /// through AccountStore, which re-checks custom priority.
+    /// Re-validates an in-flight probe against the account's
+    /// *latest* record, not the snapshot it started with: the
+    /// live web view must still be the same instance on a Muse
+    /// host. Any teardown during the probe's awaits therefore
+    /// aborts the round instead of adopting a result read from
+    /// a replaced page. Returns the latest account.
     private func avatarProbeCurrentAccount(
         accountID: UUID,
         webView: WKWebView,
@@ -2920,9 +2882,7 @@ final class WebViewStore: ObservableObject {
         guard let latest = currentAccount(),
               latest.id == accountID,
               webViews[accountID] === webView,
-              URLPolicy.isMuseHost(webView.url?.host),
-              appliedProxyFingerprints[accountID]
-                == proxyFingerprint(for: latest) else {
+              URLPolicy.isMuseHost(webView.url?.host) else {
             return nil
         }
         return latest
@@ -2950,21 +2910,12 @@ final class WebViewStore: ObservableObject {
               URLPolicy.isMuseHost(host) else {
             return nil
         }
-        // The live web view must have been built with the
-        // account's current proxy configuration; a stale one
-        // (proxy just added/changed, rebuild pending) could
-        // page-fetch direct. Skip this round; the rebuild's
-        // page finish re-triggers the probe.
-        guard appliedProxyFingerprints[accountID]
-                == proxyFingerprint(for: account) else {
-            return nil
-        }
         if KeyboardActivityCenter.shared.isVisible {
             await KeyboardActivityCenter.shared.waitUntilIdle(timeout: 3)
             if KeyboardActivityCenter.shared.isVisible { return nil }
         }
-        // The keyboard wait is an await: a proxy edit in between
-        // invalidates the entry fingerprint check above.
+        // The keyboard wait is an await: a teardown in between
+        // invalidates the entry checks above.
         guard avatarProbeCurrentAccount(
             accountID: accountID, webView: webView,
             currentAccount: currentAccount
@@ -3033,7 +2984,7 @@ final class WebViewStore: ObservableObject {
         }
         guard let candidate else { return nil }
         // The probe script itself awaited: re-check the latest
-        // account proxy state before adopting anything from the
+        // account/page state before adopting anything from the
         // page or starting any download route below.
         guard avatarProbeCurrentAccount(
             accountID: accountID, webView: webView,
@@ -3056,7 +3007,7 @@ final class WebViewStore: ObservableObject {
                 return nil
             }
             // Background decode awaited: re-validate latest
-            // account/proxy state before adopting, as below.
+            // account/page state before adopting, as below.
             guard avatarProbeCurrentAccount(
                 accountID: accountID, webView: webView,
                 currentAccount: currentAccount
@@ -3088,27 +3039,21 @@ final class WebViewStore: ObservableObject {
 
         var downloaded: Data?
         var route = "none"
-        // Native download is a direct connection: forbidden when
-        // the account has a proxy (it would bypass it and expose
-        // the real IP), and it never carries cookies either way.
-        // The decision uses the latest account record re-checked
-        // immediately before the download, never the snapshot
-        // from probe entry: a proxy/forceProxy edit during the
-        // probe awaits must not let this go direct. Proxied
-        // accounts fall through to the page fetch below, which
-        // rides the account's proxy configuration.
+        // Native download first for https sources; it never
+        // carries cookies. The decision uses the latest account
+        // record re-checked immediately before the download,
+        // never the snapshot from probe entry.
         if url.scheme == "https",
-           let latest = avatarProbeCurrentAccount(
+           avatarProbeCurrentAccount(
                accountID: accountID, webView: webView,
                currentAccount: currentAccount
-           ),
-           latest.proxySettings == nil, !latest.forceProxy {
+           ) != nil {
             downloaded = await downloadAvatar(url: url)
             if downloaded != nil { route = "native" }
         }
         // Re-check again before the page fetch: the native
         // attempt above awaited, and the page must still be the
-        // live one built with the latest proxy configuration.
+        // live one.
         // The page fetch runs JS in the page, so it also waits
         // for a keyboard-free moment (native download above does
         // not touch the page and is not gated).
@@ -3123,9 +3068,9 @@ final class WebViewStore: ObservableObject {
             )
             if downloaded != nil { route = "page-fetch" }
         }
-        // A proxy edit during the download itself cannot be
+        // A teardown during the download itself cannot be
         // undone, but its result is discarded rather than
-        // applied under the new configuration.
+        // applied to a replaced page.
         if downloaded != nil,
            avatarProbeCurrentAccount(
                accountID: accountID, webView: webView,
@@ -3147,7 +3092,7 @@ final class WebViewStore: ObservableObject {
         }
         // Decode/redraw/encode off the MainActor; that await
         // is a new suspension point, so re-validate the
-        // latest account/proxy state before adopting the
+        // latest account/page state before adopting the
         // result, exactly like after the download itself.
         guard let normalized = await Self.normalizedAvatarImage(downloaded)
         else {
@@ -3266,7 +3211,7 @@ final class WebViewStore: ObservableObject {
     /// no credentials, no non-standard port, no localhost /
     /// private-IP literal hosts (the source string comes from
     /// page DOM and must not become a LAN probe).
-    private static func isDownloadableAvatarURL(_ url: URL) -> Bool {
+    static func isDownloadableAvatarURL(_ url: URL) -> Bool {
         if url.scheme == "blob" {
             return true
         }
@@ -3291,29 +3236,82 @@ final class WebViewStore: ObservableObject {
         return true
     }
 
-    /// Direct native download for proxy-less accounts only
-    /// (caller enforces); never sends cookies.
+    /// Direct native download; never sends cookies. Streamed
+    /// with a hard 5MB cap (declared length checked first, then
+    /// byte-by-byte accumulation aborts past the cap) so a huge
+    /// or lying response is never materialised whole. Redirects
+    /// are re-validated against the same URL policy.
     private func downloadAvatar(url: URL) async -> Data? {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 15
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
-        let session = URLSession(configuration: configuration)
+        let redirectGuard = AvatarRedirectGuard()
+        let session = URLSession(
+            configuration: configuration,
+            delegate: redirectGuard, delegateQueue: nil
+        )
         defer { session.finishTasksAndInvalidate() }
         var request = URLRequest(
             url: url, cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: 10
         )
-        request.setValue(Self.safariUserAgent, forHTTPHeaderField: "User-Agent")
+        // No User-Agent header: URLSession's default is honest
+        // for this OS version; a pinned Safari UA goes stale.
         request.setValue(
             "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8",
             forHTTPHeaderField: "Accept"
         )
-        guard let (data, response) = try? await session.data(for: request),
+        let maxBytes = 5 * 1024 * 1024
+        let governed: (Data, URLResponse)? = try? await
+            RequestGovernor.sharedAvatarFetch.runWithRetry(
+                key: "avatar:\(url.host?.lowercased() ?? "unknown")",
+                maxAttempts: 3, baseDelay: 0.5, maxDelay: 8,
+                retryAfter: { error in
+                    (error as? GovernedHTTPError)?.retryAfterSeconds
+                }
+            ) {
+                let (bytes, response) = try await session.bytes(
+                    for: request
+                )
+                if let http = response as? HTTPURLResponse,
+                   http.statusCode != 200 {
+                    throw GovernedHTTPError(
+                        statusCode: http.statusCode,
+                        retryAfterSeconds: RequestGovernor
+                            .retryAfterSeconds(
+                                headerValue: http.value(
+                                    forHTTPHeaderField: "Retry-After"
+                                )
+                            )
+                    )
+                }
+                if response.expectedContentLength > Int64(maxBytes) {
+                    throw GovernedHTTPError(
+                        statusCode: 413, retryAfterSeconds: nil
+                    )
+                }
+                var data = Data()
+                data.reserveCapacity(
+                    min(maxBytes, max(0, Int(
+                        response.expectedContentLength
+                    )))
+                )
+                for try await byte in bytes {
+                    data.append(byte)
+                    if data.count > maxBytes {
+                        throw GovernedHTTPError(
+                            statusCode: 413, retryAfterSeconds: nil
+                        )
+                    }
+                }
+                return (data, response)
+            }
+        guard let (data, response) = governed,
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
-              data.count >= 100, data.count <= 5 * 1024 * 1024 else {
+              data.count >= 100, data.count <= maxBytes else {
             return nil
         }
         if let contentType = http.value(forHTTPHeaderField: "Content-Type")?
@@ -3364,7 +3362,7 @@ final class WebViewStore: ObservableObject {
     /// the whole pipeline -- including the result hash --
     /// runs at utility priority off-main and only the small
     /// encoded bytes come back. Callers must re-validate
-    /// account/proxy state after the await, like after any
+    /// account/page state after the await, like after any
     /// other suspension in the probe. The PNG cap is 512KB
     /// (was 2MB): the caller (AccountStore.applyAutoAvatar,
     /// MainActor) still re-validates, hashes and atomically
@@ -3401,7 +3399,27 @@ final class WebViewStore: ObservableObject {
         _ data: Data
     ) -> NormalizedAvatarImage? {
         autoreleasepool {
+            // ImageIO header check BEFORE any bitmap decode: a
+            // small file can declare enormous dimensions (decode
+            // bomb), and UIImage(data:) would allocate for them
+            // before the size guard below ever ran.
             guard data.count <= 5 * 1024 * 1024,
+                  let source = CGImageSourceCreateWithData(
+                      data as CFData, nil
+                  ),
+                  CGImageSourceGetCount(source) >= 1,
+                  let properties = CGImageSourceCopyPropertiesAtIndex(
+                      source, 0, nil
+                  ) as? [String: Any],
+                  let pixelWidth = (properties[
+                      kCGImagePropertyPixelWidth as String
+                  ] as? NSNumber)?.intValue,
+                  let pixelHeight = (properties[
+                      kCGImagePropertyPixelHeight as String
+                  ] as? NSNumber)?.intValue,
+                  pixelWidth >= 16, pixelHeight >= 16,
+                  pixelWidth <= 4096, pixelHeight <= 4096,
+                  pixelWidth * pixelHeight <= 16_777_216,
                   let image = UIImage(data: data) else {
                 return nil
             }
@@ -3763,7 +3781,56 @@ final class WebViewStore: ObservableObject {
                 + " dom=\(domDescriptions.isEmpty ? "miss" : "candidate")"
                 + " meta=\(metaHit ? "hit/candidate" : "miss")"
         )
-        return lines.joined(separator: "\n")
+        // Whole-report masking: identities, candidates, storage
+        // keys and paths may embed email/phone/long ids anywhere.
+        return Self.maskDiagnosticText(
+            lines.joined(separator: "\n")
+        )
+    }
+
+    /// Masks emails (first char + domain), phone-like digit
+    /// runs (last 2 digits), and long id path segments.
+    nonisolated static func maskDiagnosticText(
+        _ text: String
+    ) -> String {
+        var result = text
+        let patterns: [(String, (String) -> String)] = [
+            ("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+             { match in
+                 guard let at = match.firstIndex(of: "@") else {
+                     return "***"
+                 }
+                 let first = match.first.map(String.init) ?? "*"
+                 return "\(first)***\(match[at...])"
+             }),
+            ("\+?\d[\d \-]{6,}\d",
+             { match in
+                 let digits = match.filter(\.isNumber)
+                 return "***\(digits.suffix(2))"
+             }),
+            ("/[A-Za-z0-9_-]{16,}",
+             { _ in "/***" }),
+        ]
+        for (pattern, mask) in patterns {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern
+            ) else { continue }
+            var output = ""
+            var lastEnd = result.startIndex
+            for match in regex.matches(
+                in: result,
+                range: NSRange(result.startIndex..., in: result)
+            ) {
+                guard let range = Range(match.range, in: result)
+                else { continue }
+                output += result[lastEnd..<range.lowerBound]
+                output += mask(String(result[range]))
+                lastEnd = range.upperBound
+            }
+            output += result[lastEnd...]
+            result = output
+        }
+        return result
     }
 
     private struct DiagCandidate {
@@ -3834,9 +3901,9 @@ final class WebViewStore: ObservableObject {
 /// Meta identity hosts only, no downloads, no external-app
 /// schemes, no popups loading elsewhere. `navigationGate`
 /// additionally refuses every navigation once the probe must
-/// abort (load blocked / proxy fingerprint changed / source
-/// removed), so a redirect or entry click triggered before
-/// the change cannot load after it. Delegate callbacks arrive
+/// abort (load blocked / source removed), so a redirect or
+/// entry click triggered before the change cannot load after
+/// it. Delegate callbacks arrive
 /// on the main thread, hence the assumeIsolated gate call.
 private final class HiddenMetaNavigationDelegate: NSObject,
     WKNavigationDelegate, WKUIDelegate {
@@ -3891,5 +3958,27 @@ private final class HiddenMetaNavigationDelegate: NSObject,
             webView.load(navigationAction.request)
         }
         return nil
+    }
+}
+
+/// Redirect policy for native avatar downloads: every redirect
+/// target must pass the same downloadable-URL policy as the
+/// original (https, public host name, no credentials/port), so
+/// a public URL cannot bounce the fetcher onto a LAN address.
+private final class AvatarRedirectGuard: NSObject,
+    URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url,
+              WebViewStore.isDownloadableAvatarURL(url) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }

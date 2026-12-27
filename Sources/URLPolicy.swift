@@ -18,7 +18,7 @@ enum URLPolicy {
     /// upgradedHTTPSURL) instead of being allowed here and
     /// then failing silently at the network layer, and they
     /// are never handed to Safari, which would drop the
-    /// per-account proxy/data-store isolation.
+    /// per-account data-store isolation.
     static let inAppSchemes: Set<String> = ["https", "about", "blob", "data", "javascript"]
 
     /// https version of a cleartext http URL, or nil when the

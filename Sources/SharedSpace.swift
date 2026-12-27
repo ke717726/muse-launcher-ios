@@ -131,6 +131,13 @@ final class SharedSpaceStore: ObservableObject {
     /// Import progress 0...1 while copying, nil when idle.
     @Published private(set) var importProgress: Double?
     @Published private(set) var importingName: String?
+    /// Ownership token for the progress fields above: each
+    /// import claims a new generation, and only the current
+    /// generation may publish progress or clear it, so a
+    /// late callback (or completion) from a superseded
+    /// concurrent import cannot overwrite/clear a newer
+    /// import's progress.
+    private var importProgressGeneration = 0
 
     /// Reference-design cap for a single stored file.
     nonisolated static let maxFileSize: Int64 = 256 * 1024 * 1024
@@ -138,6 +145,21 @@ final class SharedSpaceStore: ObservableObject {
     nonisolated static let maxFeedSize: Int64 = 10 * 1024 * 1024
     static let maxSpaces = 100
     static let maxEntriesPerSpace = 500
+    /// Mobile archive cap: total file bytes in one space
+    /// export/import bundle (manifest counted separately).
+    /// Lowered from 512MB: staging + commit copies multiply
+    /// disk use, and extraction is now streamed per entry.
+    nonisolated static let maxArchiveFileTotal: Int64 =
+        256 * 1024 * 1024
+
+    /// Shared by the feed-bundle and space-export manifests
+    /// (the export loop formatted one date per entry, each
+    /// allocating a fresh formatter). Default options, never
+    /// mutated after creation; ISO8601DateFormatter string
+    /// conversion is thread-safe, and both callers run in
+    /// detached tasks.
+    private nonisolated static let exportISO8601Formatter =
+        ISO8601DateFormatter()
 
     private let fileManager = FileManager.default
 
@@ -180,10 +202,18 @@ final class SharedSpaceStore: ObservableObject {
         // Staged feed/export copies live in Documents (visible in
         // Files) for manual picking; they are not an archive.
         // Prune stale ones at launch so sensitive file copies do
-        // not accumulate indefinitely.
-        Self.pruneStagedCopies(in: manualPickDirectory)
-        // Import staging left by a killed/crashed import session.
-        Self.pruneImportStaging()
+        // not accumulate indefinitely. Both prunes are directory
+        // scans + deletes and only ever remove stale (>24h /
+        // beyond the newest 20) items, so they run detached
+        // instead of blocking first frame; a copy staged in the
+        // meantime is newest and kept, and import staging only
+        // loses >24h-old directories.
+        let pickDirectory = manualPickDirectory
+        Task.detached(priority: .utility) {
+            Self.pruneStagedCopies(in: pickDirectory)
+            // Import staging left by a killed/crashed session.
+            Self.pruneImportStaging()
+        }
     }
 
     // MARK: Loading
@@ -228,7 +258,13 @@ final class SharedSpaceStore: ObservableObject {
                             from: manifestFileURL(space.id).appendingPathExtension("bak")) {
                 entriesBySpace[space.id] = Array(
                     manifest.entries.prefix(Self.maxEntriesPerSpace)
-                )
+                ).map { entry in
+                    var entry = entry
+                    entry.size = min(
+                        max(entry.size, 0), Self.maxFileSize
+                    )
+                    return entry
+                }
             } else if fileManager.fileExists(atPath: manifestFileURL(space.id).path) {
                 // Manifest present but unreadable: keep the space and
                 // its files, flag it, never wipe anything at launch.
@@ -243,7 +279,9 @@ final class SharedSpaceStore: ObservableObject {
     private func readJSON<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
         let attributes = try? fileManager.attributesOfItem(atPath: url.path)
         if let size = attributes?[.size] as? NSNumber,
-           size.intValue > 16 * 1024 * 1024 {
+           // int64Value: intValue truncates past 2GB and could
+           // wrap a huge file under this cap, reading it whole.
+           size.int64Value > 16 * 1024 * 1024 {
             return nil
         }
         guard let data = try? Data(contentsOf: url),
@@ -268,13 +306,13 @@ final class SharedSpaceStore: ObservableObject {
     /// .bak rotation; a stat match proves the disk file is still
     /// the valid one we wrote. Any mismatch falls back to the
     /// read+decode check below.
-    private var committedCache: [URL: (size: Int, modified: Date, data: Data)] = [:]
+    private var committedCache: [URL: (size: Int64, modified: Date, data: Data)] = [:]
     /// Bytes last rotated into each file's `.bak` this launch.
     private var lastBackupData: [URL: Data] = [:]
 
-    private func stat(of url: URL) -> (size: Int, modified: Date)? {
+    private func stat(of url: URL) -> (size: Int64, modified: Date)? {
         let attributes = try? fileManager.attributesOfItem(atPath: url.path)
-        guard let size = (attributes?[.size] as? NSNumber)?.intValue,
+        guard let size = (attributes?[.size] as? NSNumber)?.int64Value,
               let modified = attributes?[.modificationDate] as? Date else {
             return nil
         }
@@ -351,7 +389,7 @@ final class SharedSpaceStore: ObservableObject {
                 }
             }
             try atomicWrite(data, to: url)
-            if let stat = stat(of: url), stat.size == data.count {
+            if let stat = stat(of: url), stat.size == Int64(data.count) {
                 committedCache[url] = (size: stat.size, modified: stat.modified, data: data)
             } else {
                 committedCache[url] = nil
@@ -485,8 +523,27 @@ final class SharedSpaceStore: ObservableObject {
         return sorted
     }
 
+    /// Saturating size sum: manifest entry sizes are clamped
+    /// on load, but no sum of them may ever overflow/trap.
+    nonisolated static func saturatingTotal(
+        _ sizes: [Int64]
+    ) -> Int64 {
+        var total: Int64 = 0
+        for size in sizes {
+            let clamped = min(max(size, 0), maxFileSize)
+            let (sum, overflow) = total.addingReportingOverflow(
+                clamped
+            )
+            if overflow { return Int64.max }
+            total = sum
+        }
+        return total
+    }
+
     func totalSize(for spaceID: UUID) -> Int64 {
-        (entriesBySpace[spaceID] ?? []).reduce(0) { $0 + $1.size }
+        Self.saturatingTotal(
+            (entriesBySpace[spaceID] ?? []).map(\.size)
+        )
     }
 
     /// Creates a space with a locked binding. At least one bound
@@ -551,11 +608,38 @@ final class SharedSpaceStore: ObservableObject {
     /// Deletes a space, its manifest and all of its files. This is the
     /// only way to dissolve a binding.
     func deleteSpace(id: UUID) {
+        let removedSpaces = spaces
+        let removedEntries = entriesBySpace[id]
+        let wasDegraded = degradedSpaceIDs.contains(id)
         spaces.removeAll { $0.id == id }
         entriesBySpace.removeValue(forKey: id)
         degradedSpaceIDs.remove(id)
-        persistIndex()
-        try? fileManager.removeItem(at: spaceDirectory(id))
+        // Drop every per-space cache: a stale sorted-entries
+        // entry would retain the deleted file list, and stale
+        // manifest write caches would keep its bytes (and
+        // could false-hit if the path were ever recreated).
+        // Persist the index BEFORE deleting any file: if the
+        // persist fails, restore in-memory state and keep the
+        // directory, instead of leaving an index that still
+        // lists a space whose files are gone.
+        guard persistIndex() else {
+            spaces = removedSpaces
+            entriesBySpace[id] = removedEntries
+            if wasDegraded { degradedSpaceIDs.insert(id) }
+            return
+        }
+        sortedEntriesCache.removeValue(forKey: id)
+        let manifestURL = manifestFileURL(id)
+        committedCache.removeValue(forKey: manifestURL)
+        lastBackupData.removeValue(forKey: manifestURL)
+        // Directory removal (potentially hundreds of MB of
+        // files) off the main actor; the space is already
+        // gone from the index and every cache above, so
+        // nothing can observe or resurrect it meanwhile.
+        let directory = spaceDirectory(id)
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: directory)
+        }
     }
 
     // MARK: Binding validation
@@ -835,6 +919,8 @@ final class SharedSpaceStore: ObservableObject {
 
         let mime = Self.mimeType(forFileName: cleanName)
         let kind = SharedFileKind.detect(fileName: cleanName, mimeType: mime)
+        importProgressGeneration &+= 1
+        let progressGeneration = importProgressGeneration
         importingName = cleanName
         importProgress = 0
         let writtenSize: Int64?
@@ -846,14 +932,21 @@ final class SharedSpaceStore: ObservableObject {
                 expectedSize: expectedSize
             ) { [weak self] fraction in
                 Task { @MainActor in
-                    self?.importProgress = fraction
+                    guard let self,
+                          self.importProgressGeneration
+                            == progressGeneration else {
+                        return
+                    }
+                    self.importProgress = fraction
                 }
             }
         case .data(let data):
             writtenSize = await Self.writeData(data, to: destination)
         }
-        importProgress = nil
-        importingName = nil
+        if importProgressGeneration == progressGeneration {
+            importProgress = nil
+            importingName = nil
+        }
         guard let writtenSize else {
             await Self.removeFileDetached(destination)
             return .failure(.unreadable)
@@ -1057,7 +1150,14 @@ final class SharedSpaceStore: ObservableObject {
         }
         let entry = entries.remove(at: index)
         entriesBySpace[spaceID] = entries
-        persistManifest(spaceID: spaceID)
+        guard persistManifest(spaceID: spaceID) else {
+            // Manifest still lists the entry: keep the file and
+            // restore the in-memory list.
+            var restored = entries
+            restored.insert(entry, at: min(index, restored.count))
+            entriesBySpace[spaceID] = restored
+            return
+        }
         try? fileManager.removeItem(at: fileURL(spaceID: spaceID, entry: entry))
     }
 
@@ -1197,7 +1297,7 @@ final class SharedSpaceStore: ObservableObject {
         // selections should be fed one file at a time.
         let bundleCap: Int64 = 64 * 1024 * 1024
         guard selected.allSatisfy({ $0.size >= 0 }) else { return nil }
-        let declaredTotal = selected.reduce(Int64(0)) { $0 + $1.size }
+        let declaredTotal = Self.saturatingTotal(selected.map(\.size))
         guard declaredTotal <= bundleCap else { return nil }
         var zipEntries: [(path: String, data: Data)] = []
         zipEntries.reserveCapacity(job.files.count + 2)
@@ -1251,7 +1351,7 @@ final class SharedSpaceStore: ObservableObject {
         let manifest: [String: Any] = [
             "version": 1,
             "space": space.name,
-            "exportedAt": ISO8601DateFormatter().string(from: Date()),
+            "exportedAt": exportISO8601Formatter.string(from: Date()),
             "entries": manifestEntries
         ]
         guard let manifestData = try? JSONSerialization.data(
@@ -1501,7 +1601,7 @@ final class SharedSpaceStore: ObservableObject {
         // Export cap (matches the import cap, so an export always
         // re-imports); oversized spaces export via per-file
         // sharing instead.
-        guard spaceEntries.reduce(Int64(0), { $0 + $1.size }) <= 512 * 1024 * 1024 else {
+        guard Self.saturatingTotal(spaceEntries.map(\.size)) <= Self.maxArchiveFileTotal else {
             return nil
         }
         return ExportJob(
@@ -1529,7 +1629,7 @@ final class SharedSpaceStore: ObservableObject {
         // archive at its recorded size, under a path no sibling
         // shares, or the export fails outright. A partial archive
         // under a complete-looking manifest is never staged.
-        let exportCap: Int64 = 512 * 1024 * 1024
+        let exportCap: Int64 = maxArchiveFileTotal
         var fileEntries: [(path: String, url: URL, size: Int64)] = []
         fileEntries.reserveCapacity(job.files.count)
         var manifestEntries: [[String: Any]] = []
@@ -1565,7 +1665,7 @@ final class SharedSpaceStore: ObservableObject {
                 "mimeType": file.entry.mimeType,
                 "summary": file.entry.summary,
                 "sourceAccountName": sanitizedSourceAccountName(file.entry.sourceAccountName),
-                "createdAt": ISO8601DateFormatter().string(from: file.entry.createdAt),
+                "createdAt": exportISO8601Formatter.string(from: file.entry.createdAt),
                 "file": path
             ])
         }
@@ -1576,7 +1676,7 @@ final class SharedSpaceStore: ObservableObject {
             "space": [
                 "name": space.name,
                 "colorHex": space.colorHex,
-                "createdAt": ISO8601DateFormatter().string(from: space.createdAt)
+                "createdAt": exportISO8601Formatter.string(from: space.createdAt)
             ],
             "entries": manifestEntries
         ]
@@ -1687,7 +1787,7 @@ final class SharedSpaceStore: ObservableObject {
                     size = expectedSize
                 }
                 guard !nameBytes.isEmpty, nameBytes.count <= 512,
-                      size >= 0, size <= 512 * 1024 * 1024,
+                      size >= 0, size <= 256 * 1024 * 1024,
                       offset <= Int64(UInt32.max) - 30
                           - Int64(nameBytes.count) - size else {
                     return false
@@ -1942,36 +2042,26 @@ final class SharedSpaceStore: ObservableObject {
         return .success(total)
     }
 
-    /// Parses and validates an archive without committing anything.
-    /// Safety limits: entries ≤500, single ≤256MB, file total
-    /// ≤512MB plus a manifest ≤8MB counted separately (both
-    /// enforced inside `ZipArchive.read` before/during extraction
-    /// via a 512MB+8MB extracted cap, so a zip bomb never
-    /// materializes; the split below then rejects file bytes
-    /// over 512MB). Counting the manifest inside the 512MB made
-    /// a full-size own export un-re-importable. Zip-slip
+    /// Parses and validates an archive without committing
+    /// anything. Limits: entries ≤500, single ≤256MB, file
+    /// total ≤256MB plus a manifest ≤8MB counted separately.
+    /// Extraction is streamed entry-by-entry into staging
+    /// files (`ZipArchive.extractToDirectory`): peak memory is
+    /// one chunk, never the whole extracted archive. Zip-slip
     /// rejected, referenced files must all be present, no two
     /// manifest entries may resolve to the same archive file,
-    /// and a declared manifest size must match the actual bytes.
-    ///
-    /// Memory: the picked file is stream-copied to a staging file
-    /// (bounded, chunked) and parsed through a memory mapping of
-    /// that own copy -- file-backed pages, not heap, and no other
-    /// app can truncate it under the mapping. `ZipArchive.read`
-    /// still materializes the extracted entries (bounded by the
-    /// caps above) for the duration of the parse; referenced
-    /// files are then spilled to staging files and the extracted
-    /// bytes released, so the returned pending import and the
-    /// later commit hold no file bytes at all. Any failure removes
-    /// the whole staging directory.
+    /// and a declared manifest size must match the actual
+    /// bytes. Any failure removes the whole staging directory.
     nonisolated static func parseSpaceArchive(url: URL) -> Result<PendingSpaceImport, SpaceImportError> {
         let fm = FileManager.default
         let staging = importStagingRoot
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let extractedDir = staging.appendingPathComponent(
+            "files", isDirectory: true
+        )
         do {
             try fm.createDirectory(
-                at: staging.appendingPathComponent("files", isDirectory: true),
-                withIntermediateDirectories: true
+                at: extractedDir, withIntermediateDirectories: true
             )
         } catch {
             return .failure(.saveFailed)
@@ -1996,10 +2086,14 @@ final class SharedSpaceStore: ObservableObject {
         ) else {
             return .failure(.invalidArchive)
         }
-        let archive: [ZipArchive.Entry]
         var limits = ZipArchive.ReadLimits()
-        limits.maxTotalSize = 512 * 1024 * 1024 + 8 * 1024 * 1024
-        switch ZipArchive.read(data: data, limits: limits) {
+        limits.maxTotalSize = Int(maxArchiveFileTotal)
+            + 8 * 1024 * 1024
+        limits.maxEntrySize = Int(maxFileSize)
+        let archive: [ZipArchive.ExtractedEntry]
+        switch ZipArchive.extractToDirectory(
+            data: data, limits: limits, directory: extractedDir
+        ) {
         case .success(let entries):
             archive = entries
         case .failure(.tooLarge):
@@ -2007,11 +2101,18 @@ final class SharedSpaceStore: ObservableObject {
         case .failure(.invalid):
             return .failure(.invalidArchive)
         }
+        // Archive copy no longer needed once entries are staged.
+        try? fm.removeItem(at: archiveURL)
         guard archive.count <= 501 else { return .failure(.tooLarge) }
         guard let manifestEntry = archive.first(where: {
             ($0.path as NSString).lastPathComponent == "manifest.json"
-        }), manifestEntry.data.count <= 8 * 1024 * 1024,
-              let root = try? JSONSerialization.jsonObject(with: manifestEntry.data) as? [String: Any]
+        }), manifestEntry.size <= 8 * 1024 * 1024,
+              let manifestData = ZipArchive.readBounded(
+                  url: manifestEntry.url, limit: 8 * 1024 * 1024
+              ),
+              let root = try? JSONSerialization.jsonObject(
+                  with: manifestData
+              ) as? [String: Any]
         else {
             return .failure(.invalidArchive)
         }
@@ -2020,17 +2121,19 @@ final class SharedSpaceStore: ObservableObject {
             if entry.path.contains("..") || entry.path.hasPrefix("/") {
                 return .failure(.invalidArchive)
             }
-            if Int64(entry.data.count) > maxFileSize {
+            if entry.size > maxFileSize {
                 return .failure(.tooLarge)
             }
-            // Only the manifest itself is exempt from the file
-            // total (capped at 8MB above); every other entry,
-            // referenced or not, counts against 512MB.
             if entry.path != manifestEntry.path {
-                total += Int64(entry.data.count)
-                if total > 512 * 1024 * 1024 {
+                // Saturating add: entry sizes are capped, but a
+                // hostile manifest must never overflow the total.
+                let (sum, overflow) = total.addingReportingOverflow(
+                    entry.size
+                )
+                if overflow || sum > maxArchiveFileTotal {
                     return .failure(.tooLarge)
                 }
+                total = sum
             }
         }
         let spaceObject = root["space"] as? [String: Any]
@@ -2042,21 +2145,16 @@ final class SharedSpaceStore: ObservableObject {
             ?? (root["items"] as? [[String: Any]])
             ?? (root["files"] as? [[String: Any]])
             ?? []
-        guard rawEntries.count <= maxEntriesPerSpace else { return .failure(.tooLarge) }
-
-        // Archive paths are already unique (ZipArchive rejects
-        // duplicates), so this map cannot silently pick a winner.
-        // Values are the extracted bytes themselves (no copies);
-        // they are released once the spill below completes.
-        var byPath: [String: Data] = [:]
+        guard rawEntries.count <= maxEntriesPerSpace else {
+            return .failure(.tooLarge)
+        }
+        var byPath: [String: ZipArchive.ExtractedEntry] = [:]
         byPath.reserveCapacity(archive.count)
         for entry in archive where byPath[entry.path] == nil {
-            byPath[entry.path] = entry.data
+            byPath[entry.path] = entry
         }
-        // Validate and resolve every manifest entry before
-        // spilling any bytes, so an invalid archive writes nothing.
-        var resolved: [(displayName: String, path: String, summary: String, sourceAccountName: String?)] = []
-        resolved.reserveCapacity(rawEntries.count)
+        var files: [(displayName: String, url: URL, size: Int64, summary: String, sourceAccountName: String?)] = []
+        files.reserveCapacity(rawEntries.count)
         var resolvedPaths: Set<String> = []
         resolvedPaths.reserveCapacity(rawEntries.count)
         for raw in rawEntries {
@@ -2066,10 +2164,6 @@ final class SharedSpaceStore: ObservableObject {
                   !filePath.contains(".."), !filePath.hasPrefix("/") else {
                 return .failure(.invalidArchive)
             }
-            // Exact path first. The bare-name fallback (legacy
-            // manifests that record just the file name) applies
-            // only to bare names — never substitute a same-named
-            // file from another directory for a missing path.
             let resolvedPath: String
             if byPath[filePath] != nil {
                 resolvedPath = filePath
@@ -2079,21 +2173,23 @@ final class SharedSpaceStore: ObservableObject {
             } else {
                 return .failure(.missingFiles)
             }
-            // Two manifest entries resolving to one archive file
-            // means one entry's real bytes are missing and the
-            // other's would be duplicated under both names.
-            guard resolvedPaths.insert(resolvedPath.lowercased()).inserted,
-                  let fileData = byPath[resolvedPath] else {
+            guard resolvedPaths.insert(
+                      resolvedPath.lowercased()
+                  ).inserted,
+                  let extracted = byPath[resolvedPath] else {
                 return .failure(.invalidArchive)
             }
             if let declaredSize = raw["size"] as? NSNumber,
-               declaredSize.int64Value != Int64(fileData.count) {
+               declaredSize.int64Value != extracted.size {
                 return .failure(.invalidArchive)
             }
-            resolved.append((
+            files.append((
                 displayName: sanitizedFileName(name),
-                path: resolvedPath,
-                summary: String(((raw["summary"] as? String) ?? "").prefix(500)),
+                url: extracted.url,
+                size: extracted.size,
+                summary: String(
+                    ((raw["summary"] as? String) ?? "").prefix(500)
+                ),
                 sourceAccountName: {
                     let sanitized = sanitizedSourceAccountName(
                         raw["sourceAccountName"] as? String
@@ -2102,36 +2198,6 @@ final class SharedSpaceStore: ObservableObject {
                 }()
             ))
         }
-        // Spill the referenced files to staging under index names
-        // (display names never become paths). Unreferenced archive
-        // entries are dropped with the extracted bytes. No fsync:
-        // staging is transient, and commit fsyncs the copies it
-        // lands in the space.
-        var files: [(displayName: String, url: URL, size: Int64, summary: String, sourceAccountName: String?)] = []
-        files.reserveCapacity(resolved.count)
-        for (index, item) in resolved.enumerated() {
-            guard let fileData = byPath[item.path] else {
-                return .failure(.invalidArchive)
-            }
-            let destination = staging
-                .appendingPathComponent("files", isDirectory: true)
-                .appendingPathComponent("\(index)")
-            do {
-                try fileData.write(to: destination, options: [])
-            } catch {
-                return .failure(.saveFailed)
-            }
-            files.append((
-                displayName: item.displayName,
-                url: destination,
-                size: Int64(fileData.count),
-                summary: item.summary,
-                sourceAccountName: item.sourceAccountName
-            ))
-        }
-        // The archive copy has served its purpose; only the
-        // spilled files stay until commit or discard.
-        try? fm.removeItem(at: archiveURL)
         keepStaging = true
         return .success(PendingSpaceImport(
             suggestedName: String(suggestedName.prefix(32)),

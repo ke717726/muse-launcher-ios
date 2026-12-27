@@ -23,7 +23,7 @@ enum CredentialService {
         // Preflight against the importer's own limits (see
         // CredentialArchive.validatePayloadJSON): an export the
         // importer would reject -- too many accounts, oversized
-        // proxy/tags/cookies, plaintext over the file cap -- must
+        // tags/cookies, plaintext over the file cap -- must
         // fail here with a clear error, not produce a file that
         // only fails later on the other device.
         guard accounts.count <= 200 else {
@@ -82,11 +82,12 @@ enum CredentialService {
             var avatarImage: String?
             var avatarExtension = ""
             if let fileName = account.avatarImageFileName,
-               let data = store.avatarImageData(fileName: fileName),
-               data.count <= 5 * 1024 * 1024,
-               totalAvatarBytes + data.count <= 24 * 1024 * 1024 {
-                totalAvatarBytes += data.count
-                avatarImage = data.base64EncodedString()
+               let payload = await store.avatarExportPayload(
+                   fileName: fileName
+               ),
+               totalAvatarBytes + payload.byteCount <= 24 * 1024 * 1024 {
+                totalAvatarBytes += payload.byteCount
+                avatarImage = payload.base64
                 let ext = (fileName as NSString).pathExtension.lowercased()
                 // Importer only accepts these extensions; anything
                 // else would make the whole archive unimportable.
@@ -94,26 +95,16 @@ enum CredentialService {
                     avatarExtension = "." + ext
                 } else {
                     avatarImage = nil
-                    totalAvatarBytes -= data.count
+                    totalAvatarBytes -= payload.byteCount
                 }
             }
 
-            let proxyURL = account.proxySettings?.exportURLString(
-                password: ProxyCredentialStore.password(for: account.id)
-            ) ?? ""
-            guard proxyURL.count <= 8192 else {
-                throw CredentialArchive.ArchiveError.tooLarge
-            }
             archiveAccounts.append(CredentialArchive.ArchiveAccount(
                 // Archive name cap is 16 chars: never the full
                 // email. Custom name as-is; auto accounts export
                 // the email local part / phone truncated.
                 name: account.credentialExportName,
                 avatar: String(account.avatarText.prefix(2)),
-                // Full proxy URL including credentials, recombined from
-                // the sanitized endpoint + Keychain password for export.
-                proxy: proxyURL,
-                forceProxy: account.forceProxy,
                 tags: Array(account.tags.prefix(100)).map {
                     String($0.prefix(256))
                 },
@@ -180,15 +171,22 @@ enum CredentialService {
     // MARK: - Import
 
     static func parseImport(data: Data, password: String) async throws -> [ImportedAccount] {
-        let payload = try await Task.detached(priority: .userInitiated) {
-            try CredentialArchive.decrypt(data: data, password: password)
-        }.value
-        return payload.accounts.map { archive in
-            ImportedAccount(
-                archive: archive,
-                avatarImageData: archive.avatarImage.flatMap { Data(base64Encoded: $0) }
+        // Base64 avatar decoding (up to 5MB per account) joins
+        // the detached decrypt instead of running on the
+        // caller's actor after it.
+        try await Task.detached(priority: .userInitiated) {
+            let payload = try CredentialArchive.decrypt(
+                data: data, password: password
             )
-        }
+            return payload.accounts.map { archive in
+                ImportedAccount(
+                    archive: archive,
+                    avatarImageData: archive.avatarImage.flatMap {
+                        Data(base64Encoded: $0)
+                    }
+                )
+            }
+        }.value
     }
 
     /// Injects imported cookies into the account's data store and verifies
@@ -237,26 +235,38 @@ enum CredentialService {
         // session would silently vanish on relaunch while the
         // import reported success.
         let sessionCookies = usable.filter(\.isSession)
-        if sessionCookies.isEmpty {
-            // No session cookie to replay: drop any stale pending
-            // copy from an earlier import instead of letting it
-            // resurrect a superseded login on first open.
-            guard KeychainHelper.delete(account: accountID.uuidString) else {
+        // Keychain writes can stall; keep them off the main
+        // actor (the cookie-store work above must stay on it).
+        let pendingSaved = await Task.detached(
+            priority: .userInitiated
+        ) { () -> Bool in
+            if sessionCookies.isEmpty {
+                // No session cookie to replay: drop any stale
+                // pending copy from an earlier import instead of
+                // letting it resurrect a superseded login on
+                // first open.
+                return KeychainHelper.delete(
+                    account: accountID.uuidString
+                )
+            }
+            guard let pendingData = try? JSONEncoder()
+                .encode(sessionCookies) else {
                 return false
             }
-        } else if let pendingData = try? JSONEncoder().encode(sessionCookies) {
-            guard KeychainHelper.save(
+            return KeychainHelper.save(
                 pendingData, account: accountID.uuidString
-            ) else {
-                return false
-            }
-        } else {
-            return false
-        }
+            )
+        }.value
+        guard pendingSaved else { return false }
         return verified
     }
 
     static func httpCookie(from archive: CredentialArchive.ArchiveCookie) -> HTTPCookie? {
+        // Attributes are restored as archived; only hatch_sess
+        // is forced Secure+HttpOnly so a weakened archive entry
+        // cannot downgrade the session cookie.
+        let isSession = archive.name == CookieService.sessionCookieName
+            && CookieService.isMuseCookieDomain(archive.domain)
         var properties: [HTTPCookiePropertyKey: Any] = [
             .name: archive.name,
             .value: archive.value,
@@ -264,10 +274,10 @@ enum CredentialService {
             .path: archive.path,
             .sameSitePolicy: archive.sameSite
         ]
-        if archive.isSecure {
+        if archive.isSecure || isSession {
             properties[.secure] = "TRUE"
         }
-        if archive.isHttpOnly {
+        if archive.isHttpOnly || isSession {
             // Not a documented public key; WebKit honours it on current iOS.
             // If ignored, the cookie is still set and usable by the page.
             properties[HTTPCookiePropertyKey(rawValue: "HttpOnly")] = "TRUE"
@@ -296,12 +306,36 @@ enum CredentialService {
     /// @MainActor for the same WebKit threading reason as restoreCookies.
     @MainActor
     static func applyPendingCookies(for accountID: UUID) async -> Bool {
-        guard let data = KeychainHelper.load(account: accountID.uuidString) else {
-            return true
+        // Keychain read + decode off the main actor: this runs
+        // on every account's first navigation, and a slow
+        // Keychain used to hitch the page swap. Only the
+        // cookie-store work below needs the main actor.
+        enum PendingLoad {
+            case absent
+            case undecodable
+            case decoded([CredentialArchive.ArchiveCookie])
         }
-        guard let decoded = try? JSONDecoder().decode(
-            [CredentialArchive.ArchiveCookie].self, from: data
-        ) else {
+        let load = await Task.detached(priority: .userInitiated) {
+            () -> PendingLoad in
+            guard let data = KeychainHelper.load(
+                account: accountID.uuidString
+            ) else {
+                return .absent
+            }
+            guard let decoded = try? JSONDecoder().decode(
+                [CredentialArchive.ArchiveCookie].self, from: data
+            ) else {
+                return .undecodable
+            }
+            return .decoded(decoded)
+        }.value
+        let decoded: [CredentialArchive.ArchiveCookie]
+        switch load {
+        case .absent:
+            return true
+        case .decoded(let cookies):
+            decoded = cookies
+        case .undecodable:
             // Undecodable is not proof the login is gone: a
             // future build may read what this one cannot. Keep
             // the only copy and stay blocked rather than delete.
@@ -341,7 +375,7 @@ enum CredentialService {
             guard CookieService.hasUsableSessionCookie(existing) else {
                 return false
             }
-            return KeychainHelper.delete(account: accountID.uuidString)
+            return await deletePendingOffMain(accountID: accountID)
         }
 
         func isVerified(in storeCookies: [HTTPCookie]) -> Bool {
@@ -374,7 +408,7 @@ enum CredentialService {
         // imported copy to be discarded unapplied.
         let existing = await CookieService.allCookies(for: accountID)
         if isVerified(in: existing) {
-            return KeychainHelper.delete(account: accountID.uuidString)
+            return await deletePendingOffMain(accountID: accountID)
         }
 
         // Construct every cookie before injecting any: a cookie
@@ -402,7 +436,15 @@ enum CredentialService {
         // A failed delete keeps it and returns false, so the
         // caller stays blocked and the retry re-verifies (exact
         // match above) and retries the delete.
-        return KeychainHelper.delete(account: accountID.uuidString)
+        return await deletePendingOffMain(accountID: accountID)
+    }
+
+    private static func deletePendingOffMain(
+        accountID: UUID
+    ) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            KeychainHelper.delete(account: accountID.uuidString)
+        }.value
     }
 
     /// Returns false when the pending copy could not be removed

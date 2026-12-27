@@ -9,7 +9,7 @@ struct BrowserWebView: UIViewRepresentable {
 
     // The representable vends a container, never the WKWebView
     // itself: WebViewStore rebuilds an account's web view in
-    // place (blocked retry, proxy edit, eviction) and removes
+    // place (blocked retry, eviction) and removes
     // the old instance from its superview. If the WKWebView
     // were the representable's view, SwiftUI would keep handing
     // back that detached old instance in updateUIView and the
@@ -141,9 +141,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// overlay never covers a page that is reloading fine.
     var onTerminated: ((UUID) -> Void)?
     /// Mirrors WebViewStore.loadBlockedReasons for this account
-    /// (fail-closed proxy / cookie cleanup). While true, no
+    /// (fail-closed cookie cleanup). While true, no
     /// recovery path here may navigate: reloading or loading
-    /// home would go direct and defeat the block. Kept in sync
+    /// home would defeat the block. Kept in sync
     /// by the store, which owns the reason.
     var loadBlocked = false
     /// Last main-frame failure as "domain/code"; cleared on
@@ -341,6 +341,24 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         publishState(from: webView)
     }
 
+    /// Tears down everything attach() armed, for
+    /// WebViewStore.removeWebView: a trailing throttled
+    /// publish must not fire for the removed page, KVO must
+    /// stop observing it now instead of at deinit (the
+    /// delegate can outlive teardown while a download
+    /// self-retains it), and a pending recovery reload must
+    /// not navigate a page that is being destroyed (the
+    /// backoff closure re-checks awaitingRecovery). Download
+    /// state is deliberately untouched: an in-flight transfer
+    /// still finishes through its self-retain.
+    func detach() {
+        pendingPublish?.cancel()
+        pendingPublish = nil
+        observations.forEach { $0.invalidate() }
+        observations = []
+        awaitingRecovery = false
+    }
+
     @objc private func handleRefresh(_ sender: UIRefreshControl) {
         guard let webView, !loadBlocked else {
             sender.endRefreshing()
@@ -417,8 +435,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         let scheme = url.scheme?.lowercased() ?? ""
         if loadBlocked {
             // Fail closed for every frame, main included: while
-            // blocked (unusable proxy / pending-cookie cleanup)
-            // no navigation may go direct — not a link tap, not
+            // blocked (pending-cookie cleanup) no navigation
+            // may proceed — not a link tap, not
             // a redirect or script navigation, not the toolbar's
             // back/forward/reload (those reach this policy too),
             // and not a non-web scheme handed to the system.
@@ -441,17 +459,17 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // ATS grants no cleartext exception and URLPolicy
             // no longer lists http as in-app, so policy and
             // ATS agree: upgrade to https in place (same web
-            // view, proxy and data store preserved) instead of
+            // view and data store preserved) instead of
             // allowing a load ATS then blocks, or handing the
-            // link to Safari and leaking the real egress IP.
+            // link to Safari and dropping account isolation.
             handleCleartextHTTP(navigationAction, in: webView)
             decisionHandler(.cancel)
         } else if navigationAction.shouldPerformDownload,
            ["https", "blob", "data"].contains(scheme) {
             // Explicit download intent (a[download] / context-menu
             // download). WKDownload fetches through this web
-            // view's own data store, so the per-account proxy and
-            // cookies apply exactly as for the page; never fetch
+            // view's own data store, so the account cookies
+            // apply exactly as for the page; never fetch
             // the URL natively. blob:/data: a[download] clicks
             // are intercepted earlier by the injected hook
             // (muse.ai always, external https main frames on
@@ -468,7 +486,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // Only a real user tap may hand a non-web scheme
             // (tel:, mailto:, another app) to the system. A page
             // redirect/script must never auto-open an external app
-            // -- that escapes this account's proxy/data-store
+            // -- that escapes this account's data-store
             // isolation without the user choosing it.
             UIApplication.shared.open(url, options: [:], completionHandler: nil)
             decisionHandler(.cancel)
@@ -491,7 +509,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     /// Cleartext http navigation/download, upgraded to https.
     /// Downloads start as a real WKDownload on the https URL
-    /// (same data store, so proxy + cookies apply); main-frame
+    /// (same data store, so cookies apply); main-frame
     /// navigations load the https URL in this web view,
     /// preserving method/body/headers from the original
     /// request. A cleartext subframe is dropped silently:
@@ -554,8 +572,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         }
         if loadBlocked {
             // The block may have been set after this navigation
-            // started (async cookie cleanup / proxy failure).
-            // Cancelling at response time keeps the direct page
+            // started (async cookie cleanup failure).
+            // Cancelling at response time keeps the page
             // from committing and running script; downloads get
             // the same visible failure as the action policy.
             decisionHandler(.cancel)
@@ -777,7 +795,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             )
             return
         }
-        // Other cancellations (eviction, proxy rebuild, system
+        // Other cancellations (eviction, rebuild, system
         // reclaim) used to vanish silently with the partial
         // file; tell the user it did not finish. There is no
         // cancel button in the UI, so this is never noise from
@@ -864,8 +882,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         // Fail-closed account: the blank page was withheld on
         // purpose. Auto-reloading (or loading home when url is
-        // nil) would navigate direct, bypassing the unusable
-        // proxy / cookie-replay block. The blocked overlay
+        // nil) would bypass the cookie-replay block. The
+        // blocked overlay
         // already explains and offers retry via rebuild.
         guard !loadBlocked else {
             awaitingRecovery = false
@@ -919,8 +937,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         let scheme = url.scheme?.lowercased() ?? ""
         if loadBlocked {
             // A popup must not become the one navigation path
-            // around the fail-closed block (proxy unusable /
-            // cookie cleanup): loading it here would go direct.
+            // around the fail-closed block (cookie cleanup):
+            // loading it here would bypass the gate.
             if navigationAction.shouldPerformDownload {
                 presentDownloadAlert(
                     title: t("download_failed"),
@@ -942,7 +960,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
            ["https", "blob", "data"].contains(scheme) {
             // target=_blank / window.open download: start a real
             // WKDownload on this web view (same data store, so
-            // proxy + cookies apply) instead of loading the file
+            // cookies apply) instead of loading the file
             // URL into the current page, which replaced the chat
             // and lost the download. blob:/data: anchors are
             // intercepted by the injected hook before they can
@@ -960,8 +978,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // Muse, sign-in and ordinary external popups all stay
             // inside this account's web view (the return bar
             // appears for external pages). Never auto-open Safari:
-            // that would drop the per-account proxy and data-store
-            // isolation and expose the real egress IP, including
+            // that would drop the per-account data-store
+            // isolation, including
             // for window.open calls the user never tapped. The
             // explicit "open in Safari" button remains available.
             webView.load(navigationAction.request)
@@ -1053,7 +1071,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     /// Receives chunked base64 from the injected download hook.
     /// WKDownload cannot reliably save blob:/data: URLs, so the
-    /// page reads its own blob (no network, proxy untouched) and
+    /// page reads its own blob (no network involved) and
     /// streams it here. Restricted to https main frames --
     /// muse.ai and external sites alike (D1): subframes and
     /// cleartext frames are rejected here, and on external

@@ -662,7 +662,7 @@ final class WorkflowStore: ObservableObject {
 
     /// Decodes a store file, or nil when it is missing, oversized,
     /// undecodable, or from an unsupported format version.
-    private static func decodeStoreFile(_ data: Data) -> StoreFile? {
+    private nonisolated static func decodeStoreFile(_ data: Data) -> StoreFile? {
         guard data.count <= maxStoreFileBytes else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -675,16 +675,18 @@ final class WorkflowStore: ObservableObject {
 
     /// On-disk size via stat, without reading the file. Nil when
     /// the attributes cannot be read (treated as corrupt by load).
-    private func fileSize(at url: URL) -> Int? {
-        let attributes = try? fileManager.attributesOfItem(atPath: url.path)
-        return (attributes?[.size] as? NSNumber)?.intValue
+    private nonisolated static func fileSize(at url: URL) -> Int64? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        // int64Value: intValue truncates past 2GB, which could
+        // wrap an oversized file under the size ceiling.
+        return (attributes?[.size] as? NSNumber)?.int64Value
     }
 
     /// Whether `url` holds a decodable store file within the size
     /// ceiling. Stats first so an oversized file is rejected
     /// without being read into memory.
     private func isValidStoreFile(at url: URL) -> Bool {
-        guard let size = fileSize(at: url), size <= Self.maxStoreFileBytes,
+        guard let size = Self.fileSize(at: url), size <= Int64(Self.maxStoreFileBytes),
               let data = try? Data(contentsOf: url) else {
             return false
         }
@@ -704,7 +706,7 @@ final class WorkflowStore: ObservableObject {
             // Size-check via stat BEFORE reading: an oversized
             // file (legacy write, corruption) must be quarantined
             // without first loading it whole into memory.
-            if let size = fileSize(at: url), size <= Self.maxStoreFileBytes,
+            if let size = Self.fileSize(at: url), size <= Int64(Self.maxStoreFileBytes),
                let data = try? Data(contentsOf: url),
                let file = Self.decodeStoreFile(data) {
                 return file
@@ -818,24 +820,36 @@ final class WorkflowStore: ObservableObject {
         }
     }
 
-    private var committedCache: (size: Int, modified: Date, data: Data)?
+    private var committedCache: (size: Int64, modified: Date, data: Data)?
     private var lastBackupData: Data?
 
-    private func diskStat() -> (size: Int, modified: Date)? {
-        let attributes = try? fileManager.attributesOfItem(atPath: fileURL.path)
-        guard let size = (attributes?[.size] as? NSNumber)?.intValue,
+    private nonisolated static func diskStat(
+        fileURL: URL
+    ) -> (size: Int64, modified: Date)? {
+        let attributes = try? FileManager.default
+            .attributesOfItem(atPath: fileURL.path)
+        guard let size = (attributes?[.size] as? NSNumber)?.int64Value,
               let modified = attributes?[.modificationDate] as? Date else {
             return nil
         }
         return (size: size, modified: modified)
     }
 
-    private func encodeStore() -> Data? {
+    /// Serial IO queue: encode + rotation + fsync for persist
+    /// run here, off the main actor. persist waits for the
+    /// outcome, so its Bool contract (durable before send) and
+    /// write ordering are unchanged.
+    private static let ioQueue = DispatchQueue(
+        label: "muselauncher.workflow.io", qos: .userInitiated
+    )
+
+    private nonisolated static func encodeStore(
+        templates: [WorkflowTemplate],
+        runs: [WorkflowRun],
+        breakers: [WorkflowBreaker]
+    ) -> Data? {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        // Compact: persist() runs on the main actor at every
-        // engine transition; pretty-printing inflates serialize +
-        // fsync + the next decode. Parsers read either form.
         encoder.outputFormatting = [.sortedKeys]
         return try? encoder.encode(StoreFile(
             version: 1,
@@ -843,6 +857,17 @@ final class WorkflowStore: ObservableObject {
             runs: runs,
             breakers: breakers
         ))
+    }
+
+    private func encodeStoreOffMain() -> Data? {
+        let templates = templates
+        let runs = runs
+        let breakers = breakers
+        return Self.ioQueue.sync {
+            Self.encodeStore(
+                templates: templates, runs: runs, breakers: breakers
+            )
+        }
     }
 
     /// Prefix cap that avoids scanning/copying short strings:
@@ -1047,88 +1072,131 @@ final class WorkflowStore: ObservableObject {
             saveError = "save_failed"
             return false
         }
-        guard var data = encodeStore() else {
+        guard var data = encodeStoreOffMain() else {
             saveError = "save_failed"
             return false
         }
-        // Never write a file load() would refuse: slim the
-        // in-memory state (oldest finished history first, active
-        // runs last) until it fits. If even that cannot fit it,
-        // fail without touching the last good file on disk —
-        // an unsaved transition is recoverable, an oversized
-        // workflows.json quarantined at next launch is not.
         var slimStage = 0
         while data.count > Self.maxStoreFileBytes {
             guard slimStoreForPersist(
                 excessBytes: data.count - Self.maxStoreFileBytes,
                 stage: &slimStage
-            ), let slimmed = encodeStore() else {
+            ), let slimmed = encodeStoreOffMain() else {
                 saveError = "save_failed"
                 return false
             }
             data = slimmed
         }
-        // Write dedupe: identical bytes already committed (stat
-        // proves the disk file is still that write) skip the
-        // .bak rotation and both fsyncs.
-        if let stat = diskStat(),
-           let cached = committedCache,
-           cached.size == stat.size, cached.modified == stat.modified,
-           cached.data == data {
+        // Dedupe + rotation + write on the serial IO queue.
+        let url = fileURL
+        let cachedBefore = committedCache
+        let backupBefore = lastBackupData
+        struct PersistOutcome {
+            var success: Bool
+            var cache: (size: Int64, modified: Date, data: Data)?
+            var lastBackup: Data?
+        }
+        let outcome: PersistOutcome = Self.ioQueue.sync {
+            if let stat = Self.diskStat(fileURL: url),
+               let cached = cachedBefore,
+               cached.size == stat.size,
+               cached.modified == stat.modified,
+               cached.data == data {
+                return PersistOutcome(
+                    success: true, cache: cachedBefore,
+                    lastBackup: backupBefore
+                )
+            }
+            var lastBackup = backupBefore
+            do {
+                let committed: Data?
+                if let stat = Self.diskStat(fileURL: url),
+                   let cached = cachedBefore,
+                   cached.size == stat.size,
+                   cached.modified == stat.modified {
+                    committed = cached.data
+                } else if let size = Self.fileSize(at: url),
+                          size <= Int64(Self.maxStoreFileBytes),
+                          let onDisk = try? Data(contentsOf: url),
+                          Self.decodeStoreFile(onDisk) != nil {
+                    committed = onDisk
+                } else {
+                    committed = nil
+                }
+                if let committed,
+                   lastBackup != committed
+                    || !FileManager.default.fileExists(
+                        atPath: url.appendingPathExtension("bak").path
+                    ) {
+                    do {
+                        try Self.atomicLinkBackup(
+                            from: url,
+                            to: url.appendingPathExtension("bak")
+                        )
+                    } catch {
+                        try Self.atomicWrite(
+                            committed,
+                            to: url.appendingPathExtension("bak")
+                        )
+                    }
+                    lastBackup = committed
+                }
+                try Self.atomicWrite(data, to: url)
+                var cache: (size: Int64, modified: Date, data: Data)?
+                if let stat = Self.diskStat(fileURL: url),
+                   stat.size == Int64(data.count) {
+                    cache = (
+                        size: stat.size, modified: stat.modified,
+                        data: data
+                    )
+                }
+                return PersistOutcome(
+                    success: true, cache: cache,
+                    lastBackup: lastBackup
+                )
+            } catch {
+                return PersistOutcome(
+                    success: false, cache: cachedBefore,
+                    lastBackup: lastBackup
+                )
+            }
+        }
+        committedCache = outcome.cache
+        lastBackupData = outcome.lastBackup
+        if outcome.success {
             if saveError != nil { saveError = nil }
             return true
         }
+        saveError = "save_failed"
+        return false
+    }
+
+    /// Atomically points `url` at the same inode as `source`
+    /// via a hard link staged under a temp name, then renames
+    /// it over `url`. See persist() for why no data copy or
+    /// fsync is needed for the backup to be durable.
+    private nonisolated static func atomicLinkBackup(
+        from source: URL, to url: URL
+    ) throws {
+        let fileManager = FileManager.default
+        let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
         do {
-            // Rotate the on-disk main into .bak only when it still
-            // decodes as a valid store. After a corrupt-main load
-            // recovered from .bak, the old code copied the corrupt
-            // main over the good backup before writing, so one
-            // failed write (or crash) destroyed both copies. A
-            // corrupt/missing main now leaves .bak untouched and
-            // the new state lands in main alone.
-            // Rotation source: the bytes we last committed, when
-            // stat proves the disk file is still that file. The
-            // old path re-read and fully decoded workflows.json
-            // (runs carry node outputs) on the main actor at
-            // every engine transition just to validate it.
-            let committed: Data?
-            if let stat = diskStat(),
-               let cached = committedCache,
-               cached.size == stat.size, cached.modified == stat.modified {
-                committed = cached.data
-            } else if let size = fileSize(at: fileURL),
-                      size <= Self.maxStoreFileBytes,
-                      let onDisk = try? Data(contentsOf: fileURL),
-                      Self.decodeStoreFile(onDisk) != nil {
-                // Stat first: never read an oversized main whole
-                // just to discover it cannot be rotated.
-                committed = onDisk
+            try fileManager.linkItem(at: source, to: tmp)
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
             } else {
-                committed = nil
+                try fileManager.moveItem(at: tmp, to: url)
             }
-            if let committed,
-               lastBackupData != committed
-                || !fileManager.fileExists(
-                    atPath: fileURL.appendingPathExtension("bak").path
-                ) {
-                try atomicWrite(committed, to: fileURL.appendingPathExtension("bak"))
-                lastBackupData = committed
-            }
-            try atomicWrite(data, to: fileURL)
-            if let stat = diskStat(), stat.size == data.count {
-                committedCache = (size: stat.size, modified: stat.modified, data: data)
-            } else {
-                committedCache = nil
-            }
-            if saveError != nil { saveError = nil }
-            return true
         } catch {
-            saveError = "save_failed"
-            return false
+            try? fileManager.removeItem(at: tmp)
+            throw error
         }
     }
 
-    private func atomicWrite(_ data: Data, to url: URL) throws {
+    private nonisolated static func atomicWrite(
+        _ data: Data, to url: URL
+    ) throws {
+        let fileManager = FileManager.default
         let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
         do {
             try data.write(to: tmp, options: [])

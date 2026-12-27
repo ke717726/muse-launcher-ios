@@ -35,14 +35,14 @@ enum ZipArchive {
     struct ReadLimits {
         var maxEntries: Int = 501
         var maxEntrySize: Int = 256 * 1024 * 1024
-        var maxTotalSize: Int = 512 * 1024 * 1024
+        var maxTotalSize: Int = 256 * 1024 * 1024
         var maxInputSize: Int = ZipArchive.maxInputSize
     }
 
     /// Largest archive file worth loading at all (a stored export at
     /// the total cap plus header overhead). Callers should check the
     /// file size against this before reading it into memory.
-    static let maxInputSize: Int = 560 * 1024 * 1024
+    static let maxInputSize: Int = 288 * 1024 * 1024
 
     enum ReadError: Error, Equatable {
         case invalid
@@ -180,6 +180,151 @@ enum ZipArchive {
         data: Data,
         limits: ReadLimits = ReadLimits()
     ) -> Result<[Entry], ReadError> {
+        let records: [Record]
+        switch parseRecords(data: data, limits: limits) {
+        case .success(let parsed): records = parsed
+        case .failure(let error): return .failure(error)
+        }
+        var result: [Entry] = []
+        result.reserveCapacity(records.count)
+        var extractedTotal = 0
+        for record in records {
+            guard record.uncompressedSize
+                    <= limits.maxTotalSize - extractedTotal else {
+                return .failure(.tooLarge)
+            }
+            let compressed = data[
+                (data.startIndex + record.dataRange.lowerBound)
+                    ..< (data.startIndex + record.dataRange.upperBound)
+            ]
+            let extracted: Data?
+            switch record.method {
+            case 0:
+                extracted = Data(compressed)
+            case 8:
+                extracted = inflate(
+                    compressed,
+                    expectedSize: record.uncompressedSize
+                )
+            default:
+                return .failure(.invalid)
+            }
+            guard let extracted,
+                  extracted.count == record.uncompressedSize,
+                  crc32(extracted) == record.crc else {
+                return .failure(.invalid)
+            }
+            extractedTotal += extracted.count
+            result.append(Entry(path: record.path, data: extracted))
+        }
+        return .success(result)
+    }
+
+    struct ExtractedEntry {
+        var path: String
+        var url: URL
+        var size: Int64
+    }
+
+    /// Streaming extraction: each entry is written to
+    /// `directory/<index>` in chunks (stored copies slice the
+    /// mapped archive; deflate inflates chunk-by-chunk), with
+    /// incremental CRC and the same declared/actual caps as
+    /// `read`. Peak memory is one chunk regardless of archive
+    /// size, instead of every extracted entry at once. On any
+    /// failure the caller discards the whole directory.
+    static func extractToDirectory(
+        data: Data,
+        limits: ReadLimits = ReadLimits(),
+        directory: URL
+    ) -> Result<[ExtractedEntry], ReadError> {
+        let records: [Record]
+        switch parseRecords(data: data, limits: limits) {
+        case .success(let parsed): records = parsed
+        case .failure(let error): return .failure(error)
+        }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(
+                at: directory, withIntermediateDirectories: true
+            )
+        } catch {
+            return .failure(.invalid)
+        }
+        var result: [ExtractedEntry] = []
+        result.reserveCapacity(records.count)
+        var extractedTotal = 0
+        for (index, record) in records.enumerated() {
+            guard record.uncompressedSize
+                    <= limits.maxTotalSize - extractedTotal else {
+                return .failure(.tooLarge)
+            }
+            let destination = directory
+                .appendingPathComponent("\(index)")
+            let compressed = data[
+                (data.startIndex + record.dataRange.lowerBound)
+                    ..< (data.startIndex + record.dataRange.upperBound)
+            ]
+            let written: Int?
+            switch record.method {
+            case 0:
+                written = writeStored(
+                    compressed, to: destination,
+                    expectedSize: record.uncompressedSize,
+                    expectedCRC: record.crc
+                )
+            case 8:
+                written = inflateToFile(
+                    compressed, to: destination,
+                    expectedSize: record.uncompressedSize,
+                    expectedCRC: record.crc
+                )
+            default:
+                return .failure(.invalid)
+            }
+            guard let written,
+                  written == record.uncompressedSize else {
+                return .failure(.invalid)
+            }
+            extractedTotal += written
+            result.append(ExtractedEntry(
+                path: record.path, url: destination,
+                size: Int64(written)
+            ))
+        }
+        return .success(result)
+    }
+
+    private static func writeStored(
+        _ data: Data, to destination: URL,
+        expectedSize: Int, expectedCRC: UInt32
+    ) -> Int? {
+        let fm = FileManager.default
+        guard fm.createFile(atPath: destination.path, contents: nil),
+              let writer = try? FileHandle(forWritingTo: destination)
+        else { return nil }
+        defer { try? writer.close() }
+        var crc: UInt32 = 0xFFFF_FFFF
+        var offset = 0
+        while offset < data.count {
+            let end = min(offset + 1024 * 1024, data.count)
+            let chunk = data[
+                (data.startIndex + offset)..<(data.startIndex + end)
+            ]
+            do { try writer.write(contentsOf: chunk) }
+            catch { return nil }
+            crc = crc32Update(crc, chunk)
+            offset = end
+        }
+        guard offset == expectedSize,
+              (crc ^ 0xFFFF_FFFF) == expectedCRC else { return nil }
+        return offset
+    }
+
+    private static func parseRecords(
+        data: Data,
+        limits: ReadLimits
+    ) -> Result<[Record], ReadError> {
         guard data.count >= 22 else { return .failure(.invalid) }
         guard data.count <= limits.maxInputSize else {
             return .failure(.tooLarge)
@@ -377,70 +522,89 @@ enum ZipArchive {
             return .failure(.invalid)
         }
 
-        // Pass 2: extract, re-checking the running total as bytes
-        // actually materialize. Any failure discards everything
-        // extracted so far.
-        var result: [Entry] = []
-        result.reserveCapacity(records.count)
-        var extractedTotal = 0
-        for record in records {
-            guard record.uncompressedSize <= limits.maxTotalSize - extractedTotal else {
-                return .failure(.tooLarge)
-            }
-            let compressed = data[
-                (data.startIndex + record.dataRange.lowerBound)
-                    ..< (data.startIndex + record.dataRange.upperBound)
-            ]
-            let extracted: Data?
-            switch record.method {
-            case 0:
-                // Copy out of the archive buffer; the size was
-                // already capped in pass 1.
-                extracted = Data(compressed)
-            case 8:
-                extracted = inflate(
-                    compressed,
-                    expectedSize: record.uncompressedSize
-                )
-            default:
-                return .failure(.invalid)
-            }
-            // CRC-32 from the central directory must match the
-            // extracted bytes: a corrupted or substituted entry
-            // (bit rot, tampered archive, inflate fallback picking
-            // the wrong stream) is rejected whole instead of
-            // being imported as if intact.
-            guard let extracted, extracted.count == record.uncompressedSize,
-                  crc32(extracted) == record.crc else {
-                return .failure(.invalid)
-            }
-            extractedTotal += extracted.count
-            result.append(Entry(path: record.path, data: extracted))
-        }
-        return .success(result)
+        return .success(records)
     }
 
     /// Raw DEFLATE inflate via the Compression framework. Apple's
     /// COMPRESSION_ZLIB consumes a raw deflate stream; if a producer
     /// wrapped it in a zlib header instead, retry past the header.
     private static func inflate(_ data: Data, expectedSize: Int) -> Data? {
-        if let raw = inflateRaw(data, expectedSize: expectedSize) {
-            return raw
+        var output = Data()
+        output.reserveCapacity(min(expectedSize, 1024 * 1024))
+        let collect: (Data) -> Bool = { chunk in
+            output.append(chunk)
+            return true
         }
-        if data.count > 6 {
-            return inflateRaw(data.dropFirst(2), expectedSize: expectedSize)
+        if inflateRaw(data, expectedSize: expectedSize, sink: collect) {
+            return output
+        }
+        output.removeAll()
+        if data.count > 6,
+           inflateRaw(
+               data.dropFirst(2), expectedSize: expectedSize,
+               sink: collect
+           ) {
+            return output
         }
         return nil
     }
 
-    /// Streaming inflate with a hard output cap: output is produced
-    /// in fixed-size chunks and the stream is aborted the moment it
-    /// would exceed `expectedSize`, so a header that understates the
-    /// real decompressed size can never force a larger allocation.
-    /// The full expected size is not pre-allocated either; the buffer
-    /// only grows by what the stream actually produced.
-    private static func inflateRaw(_ data: Data, expectedSize: Int) -> Data? {
-        guard !data.isEmpty else { return nil }
+    /// Streaming inflate straight to a file: chunks are written
+    /// and CRC'd as produced, never accumulated. A failed raw
+    /// attempt truncates the file before the zlib-header retry.
+    private static func inflateToFile(
+        _ data: Data, to destination: URL,
+        expectedSize: Int, expectedCRC: UInt32
+    ) -> Int? {
+        func attempt(_ input: Data) -> Int? {
+            let fm = FileManager.default
+            try? fm.removeItem(at: destination)
+            guard fm.createFile(
+                      atPath: destination.path, contents: nil
+                  ),
+                  let writer = try? FileHandle(
+                      forWritingTo: destination
+                  ) else { return nil }
+            defer { try? writer.close() }
+            var crc: UInt32 = 0xFFFF_FFFF
+            var written = 0
+            var writeFailed = false
+            let ok = inflateRaw(
+                input, expectedSize: expectedSize
+            ) { chunk in
+                do {
+                    try writer.write(contentsOf: chunk)
+                } catch {
+                    writeFailed = true
+                    return false
+                }
+                crc = crc32Update(crc, chunk)
+                written += chunk.count
+                return true
+            }
+            guard ok, !writeFailed, written == expectedSize,
+                  (crc ^ 0xFFFF_FFFF) == expectedCRC else {
+                return nil
+            }
+            return written
+        }
+        if let written = attempt(data) { return written }
+        if data.count > 6 {
+            return attempt(data.dropFirst(2))
+        }
+        return nil
+    }
+
+    /// Streaming inflate with a hard output cap: output is
+    /// produced in fixed-size chunks handed to `sink` (false
+    /// aborts), and the stream stops the moment it would exceed
+    /// `expectedSize`, so a header that understates the real
+    /// decompressed size can never force a larger allocation.
+    private static func inflateRaw(
+        _ data: Data, expectedSize: Int,
+        sink: (Data) -> Bool
+    ) -> Bool {
+        guard !data.isEmpty else { return false }
         let placeholder = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
         defer { placeholder.deallocate() }
         var stream = compression_stream(
@@ -453,12 +617,11 @@ enum ZipArchive {
         guard compression_stream_init(
             &stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB
         ) == COMPRESSION_STATUS_OK else {
-            return nil
+            return false
         }
         defer { compression_stream_destroy(&stream) }
 
-        var output = Data()
-        output.reserveCapacity(min(expectedSize, 1024 * 1024))
+        var producedTotal = 0
         let chunkSize = 256 * 1024
         var chunk = [UInt8](repeating: 0, count: chunkSize)
         var succeeded = false
@@ -475,30 +638,26 @@ enum ZipArchive {
                 chunk.withUnsafeMutableBufferPointer { dstBuffer in
                     stream.dst_ptr = dstBuffer.baseAddress ?? placeholder
                     stream.dst_size = chunkSize
-                    // Flag 1 = COMPRESSION_STREAM_FINALIZE: all input
-                    // is already provided, so the stream must end
-                    // within it.
                     status = compression_stream_process(&stream, 1)
                     produced = chunkSize - stream.dst_size
                 }
                 if produced > 0 {
-                    guard output.count + produced <= expectedSize else {
+                    guard producedTotal + produced <= expectedSize,
+                          sink(Data(chunk[..<produced])) else {
                         return
                     }
-                    output.append(contentsOf: chunk[..<produced])
+                    producedTotal += produced
                 }
                 if status == COMPRESSION_STATUS_END {
-                    succeeded = output.count == expectedSize
+                    succeeded = producedTotal == expectedSize
                     return
                 }
-                // Error, or no progress with input exhausted
-                // (truncated stream): abort.
                 guard status == COMPRESSION_STATUS_OK, produced > 0 else {
                     return
                 }
             }
         }
-        return succeeded ? output : nil
+        return succeeded
     }
 
     // MARK: CRC-32 (IEEE)
@@ -512,11 +671,17 @@ enum ZipArchive {
     }
 
     static func crc32(_ data: Data) -> UInt32 {
-        var crc: UInt32 = 0xFFFF_FFFF
+        crc32Update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+    }
+
+    /// Incremental CRC-32: feed chunks with the running value
+    /// (start 0xFFFF_FFFF, xor with 0xFFFF_FFFF at the end).
+    static func crc32Update(_ crc: UInt32, _ data: Data) -> UInt32 {
+        var crc = crc
         for byte in data {
             crc = crcTable[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
         }
-        return crc ^ 0xFFFF_FFFF
+        return crc
     }
 
     // MARK: Little-endian helpers

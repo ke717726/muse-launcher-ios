@@ -1,5 +1,5 @@
 #!/bin/sh
-# Static validation for MuseLauncher 1.5.6 (42). No iOS SDK required for
+# Static validation for MuseLauncher 1.5.7 (46). No iOS SDK required for
 # the structured checks; the default mode additionally parses every Swift
 # source with swiftc when available.
 #
@@ -9,7 +9,7 @@
 #   validate-swift-syntax.sh --structured [repo-root]
 #       Structured checks only (python3 stdlib): Info.plist / privacy
 #       manifest exact category<->reason pairing / InfoPlist.strings
-#       parsing / project.yml + codemagic.yaml exact values / 46-file
+#       parsing / project.yml + codemagic.yaml exact values / 56-file
 #       manifest vs actual tree / icon PNG / Localization.swift key
 #       completeness / required-reason API symbol scan / workflow
 #       action SHA pins / script exec bits. This replaces the old
@@ -31,7 +31,7 @@
 #       `xcodebuild -showBuildSettings` output checks (resolved values,
 #       not just project.yml declarations).
 #
-# There is no unit/UI test target (adding one would change the 46-file
+# There is no unit/UI test target (adding one would change the 56-file
 # manifest); these static checks plus the Release compile are the CI
 # gate. They do not prove iOS 17 runtime behaviour -- see README.
 set -eu
@@ -55,11 +55,10 @@ from pathlib import Path
 
 MODE, DEFAULT_ROOT = sys.argv[1], Path(sys.argv[2])
 ARGS = sys.argv[3:]
-VERSION, BUILD, BUNDLE = "1.5.6", "42", "com.misskey24.muselauncher"
+VERSION, BUILD, BUNDLE = "1.5.7", "46", "com.misskey24.muselauncher"
 USAGE_KEYS = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
               "NSPhotoLibraryUsageDescription",
-              "NSPhotoLibraryAddUsageDescription",
-              "NSLocalNetworkUsageDescription"]
+              "NSPhotoLibraryAddUsageDescription"]
 PRIVACY = {
     "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
     "NSPrivacyAccessedAPICategoryFileTimestamp": ["C617.1"],
@@ -363,6 +362,23 @@ def check_localization(root):
         for m in re.finditer(r'(?:\bt|\.t|L10n\.text)\(\s*"([A-Za-z0-9_]+)"', body):
             used.setdefault(m.group(1), []).append(f.name)
     missing = sorted(set(used) - set(keys))
+    # fdText keys resolve against FeatureData's fdTable first,
+    # then the main L10n table; every fdText literal must exist
+    # in one of them.
+    fd_body = (root / "Sources/FeatureData.swift").read_text(
+        encoding="utf-8")
+    fd_keys = set(re.findall(
+        r'^\s*"([A-Za-z0-9_]+)":\s*FDEntry\(', fd_body, re.M))
+    fd_used = {}
+    for f in sorted((root / "Sources").glob("*.swift")):
+        body = f.read_text(encoding="utf-8")
+        for m in re.finditer(r'\bfdText\(\s*"([A-Za-z0-9_]+)"', body):
+            fd_used.setdefault(m.group(1), []).append(f.name)
+    fd_missing = sorted(set(fd_used) - fd_keys - set(keys))
+    check(not fd_missing,
+          f"fdText keys used but not defined: {fd_missing}")
+    print(f"fdText: {len(fd_keys)} fdTable keys, "
+          f"{len(fd_used)} literal uses")
     check(not missing, f"L10n keys used but not defined: {missing}")
     unused = sorted(set(keys) - set(used))
     print(f"L10n: {len(keys)} keys, {len(used)} literal uses, "
@@ -393,6 +409,65 @@ def check_privacy_api_symbols(root):
           f"required-reason API symbols for undeclared categories {undeclared}; "
           "manual privacy review required before shipping")
 
+def check_share_overlay(root):
+    # B6: the share extension is an OPTIONAL overlay. The
+    # default project.yml must stay extension-free (zero
+    # compile/signing risk for the unsigned build), while
+    # project-share.yml carries the extension target with
+    # versions/bundle ids in sync and matching app-group
+    # entitlements on both targets.
+    project = (root / "project.yml").read_text(encoding="utf-8")
+    for forbidden in ("ShareExtension", "app-extension",
+                      "CODE_SIGN_ENTITLEMENTS",
+                      "MuseShareExtension"):
+        check(forbidden not in project,
+              f"project.yml must not reference the optional "
+              f"share extension: found {forbidden}")
+    share = (root / "project-share.yml").read_text(encoding="utf-8")
+    for needle in ("MuseShareExtension", "type: app-extension",
+                   "com.misskey24.muselauncher.share",
+                   f'MARKETING_VERSION: "{VERSION}"',
+                   f'CURRENT_PROJECT_VERSION: "{BUILD}"',
+                   "CODE_SIGN_ENTITLEMENTS: MuseLauncher.entitlements",
+                   "CODE_SIGN_ENTITLEMENTS: "
+                   "ShareExtension/ShareExtension.entitlements",
+                   "INFOPLIST_FILE: ShareExtension/Info.plist",
+                   "embed: true"):
+        check(needle in share,
+              f"project-share.yml lacks {needle!r}")
+    check(share.count(f'CURRENT_PROJECT_VERSION: "{BUILD}"') == 2,
+          "project-share.yml app+extension build must both be "
+          f"{BUILD}")
+    info = plistlib.loads(
+        (root / "ShareExtension/Info.plist").read_bytes())
+    ext = info.get("NSExtension", {})
+    check(ext.get("NSExtensionPointIdentifier")
+          == "com.apple.share-services",
+          "ShareExtension NSExtensionPointIdentifier wrong")
+    check(str(ext.get("NSExtensionPrincipalClass", ""))
+          .endswith(".ShareViewController"),
+          "ShareExtension principal class wrong")
+    group = "group.com.misskey24.muselauncher"
+    for rel in ("MuseLauncher.entitlements",
+                "ShareExtension/ShareExtension.entitlements"):
+        ent = plistlib.loads((root / rel).read_bytes())
+        check(ent.get("com.apple.security.application-groups")
+              == [group], f"{rel} app group != [{group}]")
+    privacy = plistlib.loads(
+        (root / "ShareExtension/PrivacyInfo.xcprivacy")
+        .read_bytes())
+    got = {e["NSPrivacyAccessedAPIType"]:
+           e["NSPrivacyAccessedAPITypeReasons"]
+           for e in privacy.get("NSPrivacyAccessedAPITypes", [])}
+    check(got == {"NSPrivacyAccessedAPICategoryUserDefaults":
+                  ["CA92.1"]},
+          f"ShareExtension privacy pairing wrong: {got}")
+    for rel in ("Sources/FeatureSystem.swift",
+                "ShareExtension/ShareViewController.swift"):
+        body = (root / rel).read_text(encoding="utf-8")
+        check(group in body and "ml.pendingShare.v1" in body,
+              f"{rel} pending-share group/key out of sync")
+
 def structured(root):
     check((root / "project.yml").is_file(), f"{root} is not the repo root")
     check(not (root / "hidden").exists() and not (root / "hidden").is_symlink(),
@@ -400,9 +475,9 @@ def structured(root):
     manifest_text = (root / "Scripts/source-manifest.txt").read_text(encoding="utf-8")
     manifest = [ln.strip() for ln in manifest_text.splitlines()
                 if ln.strip() and not ln.startswith("#")]
-    check(len(manifest) == 46, f"manifest has {len(manifest)} entries, expected 46")
+    check(len(manifest) == 56, f"manifest has {len(manifest)} entries, expected 56")
     check(manifest == sorted(manifest), "manifest is not sorted")
-    check(len(set(manifest)) == 46, "manifest has duplicates")
+    check(len(set(manifest)) == 56, "manifest has duplicates")
     for rel in manifest:
         p = root / rel
         check(not p.is_symlink() and p.is_file() and p.stat().st_size > 0,
@@ -412,7 +487,7 @@ def structured(root):
     # Actual tree vs manifest (build junk excluded; anything else extra
     # would be silently omitted from the source package).
     junk_dirs = {".git", "build", "Payload", "DerivedData", ".build", "xcuserdata"}
-    junk_files = {".DS_Store", "MuseLauncher-1.5.6-source.zip"}
+    junk_files = {".DS_Store", "MuseLauncher-1.5.7-source.zip"}
     actual = []
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = Path(dirpath).relative_to(root)
@@ -424,7 +499,7 @@ def structured(root):
                 continue
             actual.append(rel)
     check(sorted(actual) == manifest,
-          f"tree file set != 46-file manifest; extra={sorted(set(actual)-set(manifest))} "
+          f"tree file set != 56-file manifest; extra={sorted(set(actual)-set(manifest))} "
           f"missing={sorted(set(manifest)-set(actual))}")
     swift = sorted(p.name for p in (root / "Sources").glob("*.swift"))
     manifest_swift = sorted(Path(m).name for m in manifest if m.startswith("Sources/"))
@@ -445,6 +520,7 @@ def structured(root):
     zh = parse_strings((root / "zh-Hans.lproj/InfoPlist.strings").read_bytes(), "source zh-Hans")
     check_strings_pair(en, zh, "source")
     check_project_yml(root)
+    check_share_overlay(root)
     check_icon(root)
     check_localization(root)
     check_privacy_api_symbols(root)
@@ -462,20 +538,20 @@ def structured(root):
     check(f'CURRENT_PROJECT_VERSION: "{BUILD}"' in unpack_yml,
           f"unpack-source.yml must pin CURRENT_PROJECT_VERSION to current BUILD {BUILD}")
     build_yml = (root / ".github/workflows/build.yml").read_text(encoding="utf-8")
-    check("paths-ignore: [MuseLauncher-1.5.6-source.zip]" in build_yml,
+    check("paths-ignore: [MuseLauncher-1.5.7-source.zip]" in build_yml,
           "build.yml must paths-ignore the source zip")
     check("if: github.ref == 'refs/heads/main'" in build_yml,
           "build.yml publish must stay main-only")
     gitignore = [ln.strip() for ln in (root / ".gitignore").read_text(encoding="utf-8").splitlines()]
     for needed in ("hidden/", "build/", "Payload/", "*.ipa", "*.xcodeproj/"):
         check(needed in gitignore, f".gitignore lacks {needed}")
-    check("MuseLauncher-1.5.6-source.zip" not in gitignore and "*.zip" not in gitignore,
+    check("MuseLauncher-1.5.7-source.zip" not in gitignore and "*.zip" not in gitignore,
           ".gitignore must not ignore the source zip (unpack trigger)")
     readme = (root / "README.md").read_text(encoding="utf-8")
     for needle in (f"{VERSION} ({BUILD})", BUNDLE, "Xcode 26.4", "2.49.1"):
         check(needle in readme, f"README.md lacks {needle}")
     print(f"Structured checks passed: {VERSION} ({BUILD}), {BUNDLE}, "
-          f"46-file manifest, privacy pairing, bilingual strings, L10n, icon.")
+          f"56-file manifest, privacy pairing, bilingual strings, L10n, icon.")
 
 def check_macho(data, label):
     check(len(data) > 64, f"{label}: executable too small")
@@ -535,7 +611,7 @@ def check_ipa(path, expect_commit):
               "Assets.car suspiciously small (icon/catalog not compiled?)")
         info = plistlib.loads(z.read(base + "Info.plist"))
         check_info_common(info, "IPA")
-        check(info.get("CFBundleShortVersionString") == VERSION, "IPA version != 1.5.6")
+        check(info.get("CFBundleShortVersionString") == VERSION, "IPA version != 1.5.7")
         check(info.get("CFBundleVersion") == BUILD, f"IPA build != {BUILD}")
         check(info.get("CFBundleIdentifier") == BUNDLE, "IPA Bundle ID changed")
         check(info.get("MinimumOSVersion") == "17.0", "IPA MinimumOSVersion != 17.0")

@@ -134,3 +134,62 @@ struct ScannedThread: Equatable {
     var title: String
     var urlString: String
 }
+
+// MARK: - Tolerant decoding (old JSON compatibility)
+
+extension WorkGroup {
+    private enum CodingKeys: String, CodingKey {
+        case id, name, memberIDs, colorHex, tags
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = ((try? c.decodeIfPresent(UUID.self, forKey: .id))
+            ?? nil) ?? UUID()
+        name = ((try? c.decodeIfPresent(String.self, forKey: .name))
+            ?? nil) ?? ""
+        memberIDs = ((try? c.decodeIfPresent(
+            [UUID].self, forKey: .memberIDs
+        )) ?? nil) ?? []
+        colorHex = ((try? c.decodeIfPresent(
+            String.self, forKey: .colorHex
+        )) ?? nil) ?? AccountPalette.colors[4]
+        tags = ((try? c.decodeIfPresent(
+            [String].self, forKey: .tags
+        )) ?? nil) ?? []
+    }
+}
+
+extension MergedThreadRecord {
+    private enum CodingKeys: String, CodingKey {
+        case id, groupID, accountID, accountName, title
+        case urlString, lastSeenAt, invalidReason
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        groupID = ((try? c.decodeIfPresent(UUID.self, forKey: .groupID))
+            ?? nil) ?? UUID()
+        accountID = ((try? c.decodeIfPresent(
+            UUID.self, forKey: .accountID
+        )) ?? nil) ?? UUID()
+        accountName = ((try? c.decodeIfPresent(
+            String.self, forKey: .accountName
+        )) ?? nil) ?? ""
+        title = ((try? c.decodeIfPresent(String.self, forKey: .title))
+            ?? nil) ?? ""
+        urlString = ((try? c.decodeIfPresent(
+            String.self, forKey: .urlString
+        )) ?? nil) ?? ""
+        id = ((try? c.decodeIfPresent(String.self, forKey: .id))
+            ?? nil) ?? Self.makeID(
+                accountID: accountID, urlString: urlString
+            )
+        lastSeenAt = ((try? c.decodeIfPresent(
+            Date.self, forKey: .lastSeenAt
+        )) ?? nil) ?? Date()
+        invalidReason = (((try? c.decodeIfPresent(
+            String.self, forKey: .invalidReason
+        )) ?? nil)).flatMap(ThreadInvalidReason.init(rawValue:))
+    }
+}

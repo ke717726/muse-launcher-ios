@@ -39,16 +39,6 @@ struct Account: Identifiable, Codable, Equatable {
     var autoAvatarURLHash: String?
     var colorHex: String
     var tags: [String]
-    /// Per-account proxy endpoint (password lives in the Keychain).
-    /// nil means direct connection.
-    var proxySettings: ProxySettings?
-    var forceProxy: Bool
-
-    /// Sanitized proxy URL (never contains a password), kept for
-    /// accounts.json compatibility.
-    var proxy: String {
-        proxySettings?.sanitizedURLString ?? ""
-    }
 
     init(
         id: UUID = UUID(),
@@ -61,9 +51,7 @@ struct Account: Identifiable, Codable, Equatable {
         avatarImageSource: AvatarImageSource? = nil,
         autoAvatarURLHash: String? = nil,
         colorHex: String,
-        tags: [String] = [],
-        proxySettings: ProxySettings? = nil,
-        forceProxy: Bool = false
+        tags: [String] = []
     ) {
         self.id = id
         self.seq = seq
@@ -77,27 +65,32 @@ struct Account: Identifiable, Codable, Equatable {
         self.autoAvatarURLHash = autoAvatarURLHash
         self.colorHex = colorHex
         self.tags = tags
-        self.proxySettings = proxySettings
-        self.forceProxy = forceProxy
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, seq, name, nameCustom, identity, avatarText, avatarImageFileName
         case avatarImageSource, autoAvatarURLHash, colorHex, tags
-        case proxy, proxyScheme, proxyHost, proxyPort, proxyUsername, forceProxy
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
         seq = try container.decodeIfPresent(Int64.self, forKey: .seq) ?? 0
-        name = try container.decode(String.self, forKey: .name)
+        // Clip free-text fields on decode, matching the
+        // salvage-path caps in AccountStore: a bloated or
+        // hostile accounts.json must not re-serialize past
+        // the load cap on the next commit. Legitimate values
+        // are far below these (UI name <= 16, identity is an
+        // email/phone <= 128).
+        name = String(
+            try container.decode(String.self, forKey: .name).prefix(64)
+        )
         // Older records have no flag: a default-looking name counts as
         // not custom, anything else as user-chosen.
         nameIsCustom = try container.decodeIfPresent(Bool.self, forKey: .nameCustom)
             ?? !Account.isDefaultName(name)
         identity = try container.decodeIfPresent(String.self, forKey: .identity)
-            .flatMap { $0.isEmpty ? nil : $0 }
+            .flatMap { $0.isEmpty ? nil : String($0.prefix(128)) }
         avatarText = try container.decodeIfPresent(String.self, forKey: .avatarText) ?? ""
         avatarImageFileName = try container.decodeIfPresent(String.self, forKey: .avatarImageFileName)
         avatarImageSource = try container.decodeIfPresent(
@@ -106,29 +99,15 @@ struct Account: Identifiable, Codable, Equatable {
         autoAvatarURLHash = try container.decodeIfPresent(String.self, forKey: .autoAvatarURLHash)
             .flatMap { $0.isEmpty ? nil : $0 }
         colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex) ?? "2563EB"
-        tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
-        if let schemeText = try container.decodeIfPresent(String.self, forKey: .proxyScheme),
-           let scheme = ProxySettings.Scheme(rawValue: schemeText),
-           let host = try container.decodeIfPresent(String.self, forKey: .proxyHost) {
-            proxySettings = ProxySettings(
-                scheme: scheme,
-                host: host,
-                port: try container.decodeIfPresent(Int.self, forKey: .proxyPort)
-                    ?? scheme.defaultPort,
-                username: try container.decodeIfPresent(String.self, forKey: .proxyUsername) ?? ""
-            )
-        } else if let legacy = try container.decodeIfPresent(String.self, forKey: .proxy) {
-            // Legacy full URL; any embedded password is dropped here and
-            // migrated to the Keychain by AccountStore's file parser.
-            proxySettings = ProxySettings.parse(legacy)?.settings
-        } else {
-            proxySettings = nil
-        }
-        forceProxy = try ((container.decodeIfPresent(Bool.self, forKey: .forceProxy) ?? false)
-            || (proxySettings?.isValid != true
-                && ((container.decodeIfPresent(String.self, forKey: .proxy))?.isEmpty == false
-                    || (container.decodeIfPresent(String.self, forKey: .proxyScheme)) != nil
-                    || (container.decodeIfPresent(String.self, forKey: .proxyHost)) != nil)))
+        tags = Array(
+            (try container.decodeIfPresent([String].self, forKey: .tags) ?? [])
+                .prefix(20)
+                .map { String($0.prefix(32)) }
+        )
+        // Legacy records may carry extra keys from removed
+        // features; unknown keys are ignored by the keyed
+        // container, so old files decode without error and the
+        // extra values are dropped on the next write.
     }
 
     func encode(to encoder: Encoder) throws {
@@ -144,14 +123,6 @@ struct Account: Identifiable, Codable, Equatable {
         try container.encodeIfPresent(autoAvatarURLHash, forKey: .autoAvatarURLHash)
         try container.encode(colorHex, forKey: .colorHex)
         try container.encode(tags, forKey: .tags)
-        try container.encode(proxy, forKey: .proxy)
-        if let proxySettings {
-            try container.encode(proxySettings.scheme.rawValue, forKey: .proxyScheme)
-            try container.encode(proxySettings.host, forKey: .proxyHost)
-            try container.encode(proxySettings.port, forKey: .proxyPort)
-            try container.encode(proxySettings.username, forKey: .proxyUsername)
-        }
-        try container.encode(forceProxy, forKey: .forceProxy)
     }
 
     /// Name shown everywhere in the UI. Priority: user-chosen name >
@@ -254,13 +225,6 @@ struct AccountDraft {
     var avatarText: String = ""
     var colorHex: String = AccountPalette.colors[0]
     var tagsText: String = ""
-    var proxyEnabled: Bool = false
-    var proxyScheme: ProxySettings.Scheme = .http
-    var proxyHost: String = ""
-    var proxyPortText: String = ""
-    var proxyUsername: String = ""
-    var proxyPassword: String = ""
-    var forceProxy: Bool = false
     /// Newly picked avatar image (already downscaled/re-encoded), if any.
     var newAvatarImageData: Data?
     var newAvatarImageExtension: String = "jpg"
@@ -284,16 +248,6 @@ struct AccountDraft {
         avatarText = account.avatarText
         colorHex = account.colorHex
         tagsText = account.tags.joined(separator: ", ")
-        if let settings = account.proxySettings {
-            proxyEnabled = true
-            proxyScheme = settings.scheme
-            proxyHost = settings.host
-            proxyPortText = String(settings.port)
-            proxyUsername = settings.username
-        }
-        // Password is loaded from the Keychain by the edit view, never
-        // from the account record itself.
-        forceProxy = account.forceProxy
         existingAvatarImageFileName = account.avatarImageFileName
         existingAvatarImageSource = account.avatarImageSource
     }
@@ -325,36 +279,7 @@ struct AccountDraft {
     var isValid: Bool {
         // Empty name is valid: the account keeps its default name and
         // shows the detected email/phone once signed in.
-        trimmedName.count <= 16 && proxyIsValid
-    }
-
-    var proxyPort: Int {
-        Int(proxyPortText.trimmingCharacters(in: .whitespacesAndNewlines))
-            ?? proxyScheme.defaultPort
-    }
-
-    var proxyIsValid: Bool {
-        if forceProxy && !proxyEnabled { return false }
-        guard proxyEnabled else { return true }
-        // Bound credential lengths: an unbounded username bloats
-        // accounts.json and makes the .musecred export exceed the
-        // importer's proxy-length cap.
-        guard proxyUsername.count <= 256, proxyPassword.count <= 1024 else {
-            return false
-        }
-        let portText = proxyPortText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !portText.isEmpty, Int(portText) == nil { return false }
-        return draftProxySettings?.isValid ?? false
-    }
-
-    var draftProxySettings: ProxySettings? {
-        guard proxyEnabled else { return nil }
-        return ProxySettings(
-            scheme: proxyScheme,
-            host: proxyHost.trimmingCharacters(in: .whitespacesAndNewlines),
-            port: proxyPort,
-            username: proxyUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
+        trimmedName.count <= 16
     }
 }
 

@@ -12,43 +12,116 @@ import WebKit
 enum CookieService {
     static let sessionCookieName = "hatch_sess"
 
-    /// Persisted data-store identifier per account. Accounts
-    /// with a proxy run on a fingerprint-derived identifier
-    /// (see WebViewStore.makeWebView): stable across launches
-    /// while the proxy configuration is unchanged -- the
-    /// forwarder port is fingerprint-stable too -- and rotated
-    /// only when the proxy fingerprint changes, with cookies
-    /// migrated from the previous store. Every cookie
-    /// reader/writer must resolve through this mapping or it
-    /// would talk to the wrong store.
-    private static func identifierKey(for accountID: UUID) -> String {
+    /// The account's own id is its stable data-store identifier.
+    /// Older builds could instead point an account at a rotated,
+    /// fingerprint-derived identifier persisted under
+    /// `ml.dataStoreID.<uuid>`; when that legacy mapping exists,
+    /// `migrateLegacyStoreIfNeeded` copies the cookies back into
+    /// the account.id store once, then deletes the mapping and
+    /// the old store. Every cookie reader/writer resolves
+    /// through that migration first, so no caller can talk to
+    /// the wrong store during the transition.
+    private static func legacyIdentifierKey(for accountID: UUID) -> String {
         "ml.dataStoreID.\(accountID.uuidString)"
     }
 
-    static func currentIdentifier(for accountID: UUID) -> UUID {
-        if let raw = UserDefaults.standard.string(
-            forKey: identifierKey(for: accountID)
-        ), let identifier = UUID(uuidString: raw) {
-            return identifier
+    static func legacyIdentifier(for accountID: UUID) -> UUID? {
+        guard let raw = UserDefaults.standard.string(
+            forKey: legacyIdentifierKey(for: accountID)
+        ) else {
+            return nil
         }
-        return accountID
+        return UUID(uuidString: raw)
     }
 
-    static func setCurrentIdentifier(_ identifier: UUID, for accountID: UUID) {
-        UserDefaults.standard.set(
-            identifier.uuidString, forKey: identifierKey(for: accountID)
-        )
-    }
-
-    static func clearCurrentIdentifier(for accountID: UUID) {
+    static func clearLegacyIdentifier(for accountID: UUID) {
         UserDefaults.standard.removeObject(
-            forKey: identifierKey(for: accountID)
+            forKey: legacyIdentifierKey(for: accountID)
         )
+    }
+
+    /// In-flight legacy migrations, so concurrent cookie
+    /// readers share one copy instead of racing two copies
+    /// (the first deletes the old store; a second copy could
+    /// then read emptiness over the migrated session).
+    @MainActor private static var legacyMigrationTasks:
+        [UUID: (token: UUID, task: Task<Bool, Never>)] = [:]
+
+    /// One-time cookie migration from a legacy rotated store
+    /// back to the account.id store. True when no migration is
+    /// needed or it completed (mapping and old store deleted);
+    /// false when the copy could not be verified -- the mapping
+    /// is kept so the next access retries instead of losing the
+    /// session, and callers fall back to the legacy store
+    /// meanwhile (see resolvedIdentifier).
+    @MainActor
+    static func migrateLegacyStoreIfNeeded(
+        for accountID: UUID
+    ) async -> Bool {
+        if let existing = legacyMigrationTasks[accountID] {
+            return await existing.task.value
+        }
+        guard let legacy = legacyIdentifier(for: accountID) else {
+            return true
+        }
+        if legacy == accountID {
+            clearLegacyIdentifier(for: accountID)
+            clearLegacyCacheRecord(for: accountID)
+            return true
+        }
+        let task = Task { @MainActor in
+            let copied = await copyCookies(
+                from: legacy, to: accountID
+            )
+            guard copied else { return false }
+            // Mapping first, deletion second: a crash between
+            // them leaves an orphan store, never a lost session.
+            clearLegacyIdentifier(for: accountID)
+            clearLegacyCacheRecord(for: accountID)
+            await removeStore(identifier: legacy)
+            return true
+        }
+        let token = UUID()
+        legacyMigrationTasks[accountID] = (token: token, task: task)
+        let result = await task.value
+        // Token compare: only clear our own entry. If a newer
+        // migration was registered after ours finished (failed
+        // copy, immediate retry by another caller), clearing
+        // unconditionally would drop its dedupe entry and let a
+        // third caller start a parallel copy.
+        if legacyMigrationTasks[accountID]?.token == token {
+            legacyMigrationTasks[accountID] = nil
+        }
+        return result
+    }
+
+    /// Drops the per-account network-cache purge record older
+    /// builds kept alongside the rotated store; nothing reads
+    /// it any more.
+    private static func clearLegacyCacheRecord(for accountID: UUID) {
+        UserDefaults.standard.removeObject(
+            forKey: "ml.networkCacheClearedFingerprint.\(accountID.uuidString)"
+        )
+    }
+
+    /// Store identifier a cookie reader/writer must use: always
+    /// account.id, the same store the account's web view uses.
+    /// Migration is attempted first; if it fails, navigation is
+    /// blocked by WebViewStore with a retry prompt, and cookie
+    /// access stays on account.id rather than forking the
+    /// session by reading/writing the legacy store while the
+    /// page uses account.id.
+    @MainActor
+    private static func resolvedIdentifier(
+        for accountID: UUID
+    ) async -> UUID {
+        _ = await migrateLegacyStoreIfNeeded(for: accountID)
+        return accountID
     }
 
     @MainActor
     static func dataStore(for accountID: UUID) -> WKWebsiteDataStore {
-        WKWebsiteDataStore(forIdentifier: currentIdentifier(for: accountID))
+        WKWebsiteDataStore(forIdentifier: accountID)
     }
 
     @MainActor
@@ -62,14 +135,18 @@ enum CookieService {
     }
 
     /// Copies every cookie from one store to another and
-    /// verifies by reading the target back. True when the
-    /// old store was empty or the target now holds cookies;
-    /// false means the copy cannot be trusted and the old
+    /// verifies by reading the target back: every source
+    /// cookie must be present in the target under the same
+    /// identity (name/domain/path) with the same value.
+    /// True when the old store was empty or that full
+    /// read-back matches; false means the copy cannot be
+    /// trusted (a partial copy must never pass just because
+    /// the target is non-empty) and the old
     /// store must be kept (mapping left pointing at it, so
     /// the next launch retries instead of losing the
-    /// session). Deletion is separate: callers write the
-    /// persisted mapping first, then remove the old store,
-    /// so a crash in between never orphans the session.
+    /// session). Deletion is separate: callers clear the
+    /// persisted legacy mapping first, then remove the old
+    /// store, so a crash in between never orphans the session.
     @MainActor
     static func copyCookies(from oldID: UUID, to newID: UUID) async -> Bool {
         guard oldID != newID else { return true }
@@ -82,7 +159,24 @@ enum CookieService {
                 store.setCookie(cookie) { continuation.resume() }
             }
         }
-        return !(await allCookies(inStore: newID)).isEmpty
+        struct CookieIdentityValue: Hashable {
+            var name: String
+            var domain: String
+            var path: String
+            var value: String
+        }
+        func identityValue(of cookie: HTTPCookie) -> CookieIdentityValue {
+            CookieIdentityValue(
+                name: cookie.name,
+                domain: cookie.domain.lowercased(),
+                path: cookie.path,
+                value: cookie.value
+            )
+        }
+        let readBack = Set(
+            (await allCookies(inStore: newID)).map(identityValue(of:))
+        )
+        return cookies.allSatisfy { readBack.contains(identityValue(of: $0)) }
     }
 
     @MainActor
@@ -97,7 +191,10 @@ enum CookieService {
 
     @MainActor
     static func allCookies(for accountID: UUID) async -> [HTTPCookie] {
-        let store = dataStore(for: accountID).httpCookieStore
+        let identifier = await resolvedIdentifier(for: accountID)
+        let store = WKWebsiteDataStore(
+            forIdentifier: identifier
+        ).httpCookieStore
         return await withCheckedContinuation { continuation in
             store.getAllCookies { cookies in
                 continuation.resume(returning: cookies)
@@ -107,7 +204,10 @@ enum CookieService {
 
     @MainActor
     static func setCookie(_ cookie: HTTPCookie, for accountID: UUID) async {
-        let store = dataStore(for: accountID).httpCookieStore
+        let identifier = await resolvedIdentifier(for: accountID)
+        let store = WKWebsiteDataStore(
+            forIdentifier: identifier
+        ).httpCookieStore
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             store.setCookie(cookie) {
                 continuation.resume()
@@ -198,6 +298,11 @@ enum CookieService {
             cookieIdentityRank(lhs.name) < cookieIdentityRank(rhs.name)
         }
         for cookie in ordered {
+            // Oversized values are never a JWT/JSON identity
+            // payload worth parsing (and percent-decoding +
+            // JSON-walking them on the main actor is the cost
+            // this cap exists to avoid); skip, don't truncate.
+            guard cookie.value.utf8.count <= 64 * 1024 else { continue }
             if let identity = identity(fromCookieValue: cookie.value,
                                        cookieName: cookie.name) {
                 return identity

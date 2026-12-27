@@ -20,6 +20,14 @@ final class ContentAuxStores: ObservableObject {
 struct ContentView: View {
     @ObservedObject var accountStore: AccountStore
     @ObservedObject var webViewStore: WebViewStore
+    /// B4 appearance, read imperatively here. Observation
+    /// lives in FeatureAppearanceRoot below so accent-picker
+    /// drag ticks re-apply tint/environment without
+    /// re-evaluating this whole body (toolbar, account bar,
+    /// web-view representables) per tick.
+    private var appearanceStore: AppearanceSettingsStore {
+        .shared
+    }
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.openURL) private var openURL
@@ -43,6 +51,14 @@ struct ContentView: View {
     @State private var deletingAccount: Account?
     @State private var showingCreateGroup = false
     @State private var openedGroupID: UUID?
+    /// A8: accounts whose login prompt was dismissed this
+    /// session (per account; cleared when login succeeds).
+    @State private var loginPromptDismissedIDs: Set<UUID> = []
+    /// B1: cold-start snapshot, only for the empty-store
+    /// fallback bar (the store loads synchronously, so the
+    /// normal first frame already has real accounts).
+    @State private var coldSnapshot: AccountListSnapshot?
+    @State private var pendingColdSelectID: UUID?
     @State private var feedNotice: FeedNotice?
     @Namespace private var accountBarNamespace
     /// Keyboard state is deliberately NOT observed here.
@@ -88,16 +104,18 @@ struct ContentView: View {
     }
 
     private var effectiveDark: Bool {
-        switch accountStore.themeMode {
-        case .dark: return true
-        case .light: return false
-        case .system: return systemColorScheme == .dark
-        }
+        appearanceStore.settings.theme.isDark(
+            systemScheme: systemColorScheme
+        )
     }
 
     var body: some View {
         withDialogs(withSheets(withLifecycle(rootContent)))
             .environment(\.liquidGlassEnabled, accountStore.liquidGlassEnabled)
+            .modifier(FeatureAppearanceRoot(
+                store: appearanceStore,
+                systemScheme: systemColorScheme
+            ))
             .background {
                 ToolbarSheetHost(
                     state: sheetState,
@@ -106,6 +124,7 @@ struct ContentView: View {
                     taskBoard: taskBoard,
                     sharedSpaceStore: sharedSpaceStore,
                     workflowStore: workflowStore,
+                    appearanceStore: appearanceStore,
                     activatedIDs: activatedAccountIDs,
                     selectedAccount: selectedAccount,
                     onSelect: { selectAccount($0) },
@@ -137,12 +156,26 @@ struct ContentView: View {
                 mainView
             }
         }
-        .preferredColorScheme(preferredScheme)
     }
 
     private func withLifecycle<V: View>(_ view: V) -> some View {
         view
             .onAppear {
+                // B4 seed: first run after upgrade keeps the
+                // existing ThemeMode choice (see SettingsView).
+                if !appearanceStore.hadPersistedSettings {
+                    let seeded = AppearanceTheme(
+                        themeMode: accountStore.themeMode
+                    )
+                    if appearanceStore.settings.theme != seeded {
+                        appearanceStore.setTheme(seeded)
+                    }
+                }
+                // B3/C4 rule lists compile on demand at first
+                // web-view creation (makeWebView), not at
+                // launch: domain lock is opt-in (default off)
+                // and tracker blocking must not tax cold start
+                // before the first page even exists.
                 if let selected = accountStore.selectedAccount {
                     activatedAccountIDs.insert(selected.id)
                 }
@@ -187,9 +220,91 @@ struct ContentView: View {
                         await Self.probeAndApplyAvatar(
                             accountID: accountID, store: store, webStore: webStore
                         )
+                        // A3 quota probe, last and throttled: it
+                        // is a DOM scan, so it runs only for the
+                        // selected account, only when the cached
+                        // quota is missing/stale (>15 min), never
+                        // under the keyboard, and serially after
+                        // the identity/avatar probes above.
+                        // Dashboard manual refresh covers the
+                        // other activated accounts.
+                        guard store.selectedAccountID == accountID,
+                              !KeyboardActivityCenter.shared
+                                  .isBusyForPageWork,
+                              let account = store.accounts.first(
+                                  where: { $0.id == accountID }
+                              ),
+                              let webView = webStore
+                                  .existingWebView(for: accountID)
+                        else { return }
+                        if let cached = AccountQuotaStore.shared
+                            .quota(for: accountID),
+                           Date().timeIntervalSince(cached.updatedAt)
+                               < 900 {
+                            return
+                        }
+                        try? await Task.sleep(
+                            nanoseconds: 1_500_000_000
+                        )
+                        guard !Task.isCancelled,
+                              store.selectedAccountID == accountID,
+                              !KeyboardActivityCenter.shared
+                                  .isBusyForPageWork,
+                              webStore.existingWebView(
+                                  for: accountID
+                              ) === webView
+                        else { return }
+                        await AccountQuotaProbe.refresh(
+                            account: account, webView: webView,
+                            into: .shared
+                        )
                     }
                 }
                 checkUpdatesIfDue()
+                // C5/B6: consume an App-Intent account open and
+                // a share-extension payload that arrived before
+                // the UI existed.
+                consumePendingAccountOpen()
+                consumePendingShare()
+                // B1: load the snapshot + pre-decode avatars
+                // off the first-frame path.
+                Task { @MainActor in
+                    let snapshot = await Task.detached(
+                        priority: .utility
+                    ) { ColdStartCache.load() }.value
+                    coldSnapshot = snapshot
+                    try? await Task.sleep(
+                        nanoseconds: 1_200_000_000
+                    )
+                    await AvatarPredecodeCache.shared.prewarm(
+                        snapshot: snapshot
+                    )
+                    accountStore.noteAvatarPrewarmLanded()
+                }
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: PendingAccountOpen.notification
+                )
+            ) { _ in
+                consumePendingAccountOpen()
+            }
+            .onChange(of: accountStore.themeMode) { _, newMode in
+                // Mirror external ThemeMode changes into B4
+                // (pure black already maps to dark; keep it).
+                let theme = appearanceStore.settings.theme
+                if theme.themeMode != newMode {
+                    appearanceStore.setTheme(
+                        AppearanceTheme(themeMode: newMode)
+                    )
+                }
+            }
+            .onChange(of: accountStore.loginStates) { _, states in
+                // A8: a successful sign-in re-arms the prompt
+                // for a future sign-out.
+                for (id, state) in states where state == .loggedIn {
+                    loginPromptDismissedIDs.remove(id)
+                }
             }
             .task {
                 // Let the first web view finish creating/loading before
@@ -221,6 +336,13 @@ struct ContentView: View {
             }
             .onChange(of: accountStore.accounts.map(\.id)) { _, _ in
                 ensureActivatedWebViews()
+                if let pendingColdSelectID,
+                   let account = accountStore.accounts.first(
+                       where: { $0.id == pendingColdSelectID }
+                   ) {
+                    self.pendingColdSelectID = nil
+                    selectAccount(account)
+                }
             }
             .onChange(of: effectiveDark) { _, _ in
                 syncWebViewStore()
@@ -250,6 +372,10 @@ struct ContentView: View {
                 if phase != .active {
                     webViewStore.pauseAllMedia()
                 }
+                if phase == .active {
+                    consumePendingAccountOpen()
+                    consumePendingShare()
+                }
                 if phase == .active, let selectedID = accountStore.selectedAccountID {
                     // Let the page recover first; probing immediately
                     // competes with WebContent restart after backgrounding.
@@ -258,17 +384,6 @@ struct ContentView: View {
                         if scenePhase == .active { probeIdentity(accountID: selectedID) }
                     }
                 }
-            }
-            .onChange(of: accountStore.proxyRevision) { _, _ in
-                // Proxy endpoint/password/forceProxy changed: tear
-                // down stale non-selected live pages immediately
-                // (they must not keep loading under the old
-                // configuration), then webView(for:) rebuilds the
-                // selected account if its fingerprint differs.
-                webViewStore.invalidateStaleProxyWebViews(
-                    accounts: accountStore.accounts
-                )
-                ensureActivatedWebViews()
             }
             .task(id: accountStore.taskBoardEnabled) {
                 // Foreground-only task-board polling. Single owner:
@@ -409,8 +524,18 @@ struct ContentView: View {
                     }
                     if feedNotice?.stagedIsImage == true {
                         Button(accountStore.t("space_copy_image")) {
-                            if let image = UIImage(contentsOfFile: staged.path) {
-                                UIPasteboard.general.image = image
+                            // Staged files can be large; decode off
+                            // the main thread instead of hitching
+                            // the dialog dismissal on a full-size
+                            // image load + pasteboard encode.
+                            let path = staged.path
+                            Task.detached(priority: .userInitiated) {
+                                guard let image = UIImage(
+                                    contentsOfFile: path
+                                ) else { return }
+                                await MainActor.run {
+                                    LocalPasteboard.setImage(image)
+                                }
                             }
                             feedNotice = nil
                         }
@@ -449,14 +574,6 @@ struct ContentView: View {
             },
             set: { openedGroupID = $0?.id }
         )
-    }
-
-    private var preferredScheme: ColorScheme? {
-        switch accountStore.themeMode {
-        case .dark: return .dark
-        case .light: return .light
-        case .system: return nil
-        }
     }
 
     // MARK: - Main layout
@@ -592,6 +709,68 @@ struct ContentView: View {
                     .glassIconButton()
                     .accessibilityLabel(accountStore.t("account_list"))
 
+                    // A2/A6 dashboard (quota, sort, rename,
+                    // multi-select delete).
+                    Button {
+                        sheetState.showingDashboard = true
+                    } label: {
+                        toolbarIcon(
+                            "gauge.with.dots.needle.67percent"
+                        )
+                    }
+                    .glassIconButton()
+                    .accessibilityLabel(
+                        accountStore.t("dashboard_title")
+                    )
+
+                    // C1/C3/B8 in ONE tools menu: the toolbar
+                    // strip already carries the core actions, so
+                    // find/bookmarks/drafts share a single entry
+                    // instead of three more icon buttons. The
+                    // sheets behind it build only when opened.
+                    Menu {
+                        Button {
+                            if let selectedAccount,
+                               let webView = webViewStore
+                                   .existingWebView(
+                                       for: selectedAccount.id
+                                   ) {
+                                FindInPage.present(on: webView)
+                            }
+                        } label: {
+                            Label(
+                                accountStore.t(
+                                    "feature_find_in_page"
+                                ),
+                                systemImage: "magnifyingglass"
+                            )
+                        }
+                        Button {
+                            sheetState.showingBookmarks = true
+                        } label: {
+                            Label(
+                                accountStore.t(
+                                    "fd_bookmarks_title"
+                                ),
+                                systemImage: "bookmark"
+                            )
+                        }
+                        Button {
+                            sheetState.showingDrafts = true
+                        } label: {
+                            Label(
+                                accountStore.t("fd_drafts_title"),
+                                systemImage: "note.text"
+                            )
+                        }
+                    } label: {
+                        toolbarIcon("ellipsis")
+                    }
+                    .glassIconButton()
+                    .accessibilityLabel(
+                        accountStore.t("feature_tools")
+                    )
+
                     Button(action: openInSafari) {
                         toolbarIcon("safari")
                     }
@@ -699,8 +878,8 @@ struct ContentView: View {
                     BrowserWebView(webView: webView,
                                    isActive: account.id == accountStore.selectedAccountID)
                         // Identity follows the WKWebView instance:
-                        // a rebuild (blocked retry, proxy edit,
-                        // eviction) must remount the representable
+                        // a rebuild (blocked retry, eviction)
+                        // must remount the representable
                         // so the replacement enters the view tree
                         // instead of the detached old page staying
                         // on screen. The container in
@@ -720,24 +899,18 @@ struct ContentView: View {
         .overlay {
             if let account = selectedAccount,
                let blockedReason = webViewStore.loadBlockedReasons[account.id] {
-                // First load was withheld fail-closed (unusable
-                // proxy / pending-cookie cleanup failure): say
-                // why instead of showing a silent blank page.
+                // First load was withheld fail-closed
+                // (pending-cookie cleanup failure): say why
+                // instead of showing a silent blank page.
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle").font(.largeTitle)
                     Text(accountStore.t(blockedReason.localizationKey))
                         .font(.subheadline)
                         .multilineTextAlignment(.center)
-                    HStack(spacing: 12) {
-                        Button(accountStore.t("retry")) {
-                            _ = webViewStore.rebuildWebView(for: account)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        Button(accountStore.t("edit_proxy")) {
-                            editingAccount = account
-                        }
-                        .buttonStyle(.bordered)
+                    Button(accountStore.t("retry")) {
+                        _ = webViewStore.rebuildWebView(for: account)
                     }
+                    .buttonStyle(.borderedProminent)
                 }
                 .padding(20)
                 .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
@@ -753,8 +926,7 @@ struct ContentView: View {
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                     Button(accountStore.t("retry")) {
-                        // Rebuild, not reload: a stale loopback
-                        // port in the old proxy configuration
+                        // Rebuild, not reload: a wedged web view
                         // would fail the same way on reload.
                         _ = webViewStore.rebuildWebView(for: account)
                     }
@@ -772,8 +944,47 @@ struct ContentView: View {
                 }
                 .padding(20)
                 .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
+            } else if let account = selectedAccount,
+               accountStore.loginStates[account.id] == .loggedOut,
+               !loginPromptDismissedIDs.contains(account.id),
+               !Self.isAuthPage(
+                   webViewStore.selectedNavigationState.currentURL
+               ) {
+                // A8: known signed-out only (never .unknown, so
+                // no cold-start flash), not over an auth page
+                // the user is already using, and dismissible
+                // per account for the session. Continue loads
+                // home, revealing the real sign-in flow.
+                LoginPromptOverlay(
+                    language: accountStore.languageMode,
+                    accountName: account.displayName,
+                    onContinue: {
+                        loginPromptDismissedIDs.insert(account.id)
+                        webViewStore.load(
+                            accountID: account.id,
+                            url: WebViewStore.homeURL
+                        )
+                    },
+                    onDismiss: {
+                        loginPromptDismissedIDs.insert(account.id)
+                    }
+                )
             }
         }
+    }
+
+    /// Auth-flow pages where the A8 prompt must not cover the
+    /// sign-in form underneath.
+    private static func isAuthPage(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        let segments = url.path.lowercased()
+            .split(separator: "/").map(String.init)
+        let auth: Set<String> = [
+            "login", "logout", "signin", "sign-in", "signup",
+            "sign-up", "auth", "oauth", "oauth2", "callback", "sso"
+        ]
+        return segments.contains { auth.contains($0) }
+            || !(url.host.map { URLPolicy.isMuseHost($0) } ?? false)
     }
 
     /// Floating glass account bar. Each item is a capsule with the
@@ -784,7 +995,7 @@ struct ContentView: View {
     /// so names are never clipped by it.
     private var accountBar: some View {
         GlassContainer(spacing: 12) {
-            ScrollViewReader { proxy in
+            ScrollViewReader { scroller in
                 ScrollView(.horizontal, showsIndicators: false) {
                     // Lazy: only on-screen capsules are built, so a
                     // long account list no longer constructs every
@@ -809,6 +1020,13 @@ struct ContentView: View {
                 }
                 .onChange(of: accountStore.selectedAccountID) { _, newID in
                     guard let newID else { return }
+                    // Grouped accounts have no account-<id> capsule
+                    // in the bar (only their group capsule), so
+                    // scroll to the group; ungrouped accounts keep
+                    // their own capsule ID.
+                    let targetID = accountStore.group(forAccountID: newID)
+                        .map { "group-\($0.id.uuidString)" }
+                        ?? "account-\(newID.uuidString)"
                     // No spring on scrollTo: a springy scroll
                     // fighting the selection-pill morph dropped
                     // frames on iOS 17. A short ease lands the
@@ -826,14 +1044,10 @@ struct ContentView: View {
                     // bar's offset already points at the selected
                     // account when it reappears.
                     if KeyboardActivityCenter.shared.isVisible {
-                        proxy.scrollTo(
-                            "account-\(newID.uuidString)", anchor: .center
-                        )
+                        scroller.scrollTo(targetID, anchor: .center)
                     } else {
                         withAnimation(.easeInOut(duration: 0.18)) {
-                            proxy.scrollTo(
-                                "account-\(newID.uuidString)", anchor: .center
-                            )
+                            scroller.scrollTo(targetID, anchor: .center)
                         }
                     }
                 }
@@ -843,14 +1057,13 @@ struct ContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        // Ease, not spring: the matched-geometry pill morph plus
-        // the scrollTo ease already move together; a spring added
-        // overshoot frames re-laying-out the glass capsule on
-        // iOS 17 for no visual gain.
-        .animation(
-            .easeInOut(duration: 0.18),
-            value: accountStore.selectedAccountID
-        )
+        // No whole-bar .animation(value: selectedAccountID): it
+        // put every capsule (and the glass surface) in the
+        // animation transaction on each switch. The ease now
+        // hangs off each capsule's own selected flag in
+        // groupButton/accountButton, so only the two capsules
+        // whose flag flips animate; the scrollTo ease above
+        // still moves with them.
     }
 
     private var addAccountMenu: some View {
@@ -914,6 +1127,10 @@ struct ContentView: View {
                 in: accountBarNamespace
             )
         }
+        // Per-capsule ease (was whole-bar): only the capsules
+        // whose selected flag flips enter the transaction, which
+        // is exactly the pill morph + label expansion pair.
+        .animation(.easeInOut(duration: 0.18), value: containsSelected)
         .buttonStyle(.plain)
         .accessibilityLabel(group.name)
         .contextMenu {
@@ -937,16 +1154,6 @@ struct ContentView: View {
                     store: accountStore, account: account,
                     size: 44, circular: true
                 )
-                .overlay(alignment: .bottomTrailing) {
-                    // Proxy status dot: blue = per-account proxy, gray = direct.
-                    Circle()
-                        .fill(account.proxySettings != nil ? Color.blue : Color.gray.opacity(0.6))
-                        .frame(width: 10, height: 10)
-                        .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
-                        .accessibilityLabel(accountStore.t(
-                            account.proxySettings != nil ? "proxy_on" : "proxy_off"
-                        ))
-                }
                 if isSelected {
                     Text(account.displayName)
                         .font(.subheadline.weight(.semibold))
@@ -967,13 +1174,9 @@ struct ContentView: View {
                 in: accountBarNamespace
             )
         }
+        .animation(.easeInOut(duration: 0.18), value: isSelected)
         .buttonStyle(.plain)
-        // The button label overrides child labels, so fold the
-        // proxy-dot status into it for VoiceOver.
-        .accessibilityLabel(
-            "\(account.displayName), "
-                + accountStore.t(account.proxySettings != nil ? "proxy_on" : "proxy_off")
-        )
+        .accessibilityLabel(account.displayName)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             if sharedSpaceStore.isEnabled {
@@ -1000,6 +1203,19 @@ struct ContentView: View {
 
     private var emptyView: some View {
         VStack(spacing: 18) {
+            // B1 fallback: a snapshot with accounts while the
+            // store is empty (e.g. first frame after an
+            // interrupted migration) still shows who was here;
+            // tapping queues the selection for when the account
+            // appears. Normally unreachable: the store loads
+            // synchronously and the snapshot is refreshed on
+            // every commit, including delete-all.
+            if let coldSnapshot, !coldSnapshot.entries.isEmpty {
+                ColdStartAccountBarView(
+                    snapshot: coldSnapshot,
+                    onSelect: { pendingColdSelectID = $0 }
+                )
+            }
             Image(systemName: "person.2.slash")
                 .font(.system(size: 44))
                 .foregroundColor(.secondary)
@@ -1084,9 +1300,7 @@ struct ContentView: View {
         // web-view cap (evicted accounts were recreated, evicting
         // another, on every call) and polluted LRU order via
         // touch(). Non-selected accounts keep any existing web
-        // view unless a proxy change tore it down as stale (see
-        // invalidateStaleProxyWebViews); webView(for:) still
-        // checks the proxy fingerprint on selection as a backstop.
+        // view; webView(for:) returns it as-is on selection.
         guard let selectedAccount else { return }
         _ = webViewStore.webView(for: selectedAccount)
     }
@@ -1169,8 +1383,15 @@ struct ContentView: View {
     }
 
     private func deleteAccount(_ account: Account) {
-        if accountStore.selectedAccountID == account.id,
-           let replacement = accountStore.accounts.first(where: { $0.id != account.id }) {
+        // Delete first, clear feature data only on success: a
+        // failed commit leaves the account alive, and clearing
+        // drafts/bookmarks/quota beforehand would destroy them
+        // for an account that still exists.
+        guard accountStore.deleteAccount(id: account.id) else {
+            return
+        }
+        if webViewStore.selectedAccountID == account.id,
+           let replacement = accountStore.selectedAccount {
             activatedAccountIDs.insert(replacement.id)
             webViewStore.selectedAccountID = replacement.id
         }
@@ -1178,7 +1399,14 @@ struct ContentView: View {
         // Full teardown, not just the live web view: resume/
         // recent/identity/avatar traces go too.
         webViewStore.forgetAccount(id: account.id)
-        accountStore.deleteAccount(id: account.id)
+        // Feature data for the deleted account: drafts,
+        // bookmarks, cached quota, last chat URL (also cleared
+        // in forgetAccount), login-prompt dismissal.
+        DraftBoxStore.clear(accountID: account.id)
+        BookmarkStore.removeAll(accountID: account.id)
+        AccountQuotaStore.shared.purge(accountID: account.id)
+        LastChatURLStore.clear(accountID: account.id)
+        loginPromptDismissedIDs.remove(account.id)
         ensureActivatedWebViews()
     }
 
@@ -1262,7 +1490,7 @@ struct ContentView: View {
             let isImage = entries.count == 1 && entries.first?.kind == .image
             guard let data = payload.data else {
                 // Over the in-page limit: manual path with staged file.
-                UIPasteboard.general.string = prompt
+                LocalPasteboard.setString(prompt)
                 feedNotice = FeedNotice(
                     title: accountStore.t("shared_spaces"),
                     message: accountStore.t("space_feed_too_large"),
@@ -1281,7 +1509,7 @@ struct ContentView: View {
             )
             // Handoff prompt goes to the clipboard for the user to
             // paste; feeding itself never fills or sends text.
-            UIPasteboard.general.string = prompt
+            LocalPasteboard.setString(prompt)
             if verdict != nil {
                 feedNotice = FeedNotice(
                     title: accountStore.t("shared_spaces"),
@@ -1293,6 +1521,68 @@ struct ContentView: View {
                     message: accountStore.t("space_feed_failed"),
                     stagedURL: payload.stagedURL,
                     stagedIsImage: isImage
+                )
+            }
+        }
+    }
+
+    /// C5: an App Intent asked to open a specific account.
+    /// Selection goes through the normal tap path; a stale or
+    /// deleted id is dropped by PendingAccountOpen/account
+    /// lookup, never guessed.
+    private func consumePendingAccountOpen() {
+        guard let id = PendingAccountOpen.consume(),
+              let account = accountStore.accounts.first(
+                  where: { $0.id == id }
+              ) else { return }
+        selectAccount(account)
+    }
+
+    /// B6: a share-extension payload (optional overlay build
+    /// only; in the default build the app-group suite is
+    /// empty and this is a no-op). Fills the selected
+    /// account's composer, never auto-sends; falls back to
+    /// the clipboard with a notice when there is no account
+    /// or the composer would not take the text.
+    private func consumePendingShare() {
+        guard let share = PendingShareInbox.consume() else {
+            return
+        }
+        let text = share.composerText
+        guard let account = selectedAccount else {
+            LocalPasteboard.setString(text)
+            feedNotice = FeedNotice(
+                title: accountStore.t("feature_share_received"),
+                message: accountStore.t(
+                    "feature_share_fill_failed"
+                )
+            )
+            return
+        }
+        activatedAccountIDs.insert(account.id)
+        ensureActivatedWebViews()
+        Task { @MainActor in
+            // Let the page/composer settle after foregrounding.
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            let filled = await webViewStore.fillComposer(
+                accountID: account.id, text: text
+            )
+            if filled {
+                feedNotice = FeedNotice(
+                    title: accountStore.t(
+                        "feature_share_received"
+                    ),
+                    message: accountStore.t("feature_share_filled")
+                )
+            } else {
+                LocalPasteboard.setString(text)
+                feedNotice = FeedNotice(
+                    title: accountStore.t(
+                        "feature_share_received"
+                    ),
+                    message: accountStore.t(
+                        "feature_share_fill_failed"
+                    )
                 )
             }
         }
@@ -1463,6 +1753,9 @@ final class ToolbarSheetState: ObservableObject {
     @Published var showingManualContinue = false
     @Published var showingSharedSpaces = false
     @Published var showingWorkflows = false
+    @Published var showingDashboard = false
+    @Published var showingBookmarks = false
+    @Published var showingDrafts = false
 }
 
 private struct ToolbarSheetHost: View {
@@ -1472,6 +1765,7 @@ private struct ToolbarSheetHost: View {
     let taskBoard: TaskBoardStore
     let sharedSpaceStore: SharedSpaceStore
     let workflowStore: WorkflowStore
+    let appearanceStore: AppearanceSettingsStore
     let activatedIDs: Set<UUID>
     let selectedAccount: Account?
     var onSelect: (Account) -> Void
@@ -1529,8 +1823,84 @@ private struct ToolbarSheetHost: View {
             }
             .sheet(isPresented: $state.showingSettings) {
                 SettingsView(
-                    store: accountStore, spaceStore: sharedSpaceStore
+                    store: accountStore, spaceStore: sharedSpaceStore,
+                    webViewStore: webViewStore,
+                    appearanceStore: appearanceStore
                 )
             }
+            // A2/A6: onSelect/onDelete are ContentView's
+            // closures (activation + full teardown), never the
+            // store's raw delete.
+            .sheet(isPresented: $state.showingDashboard) {
+                FeatureDashboardView(
+                    store: accountStore,
+                    webViewStore: webViewStore,
+                    onSelect: onSelect,
+                    onDelete: onDelete
+                )
+            }
+            // C3: bookmarks (own + global), bookmark-current
+            // page, open navigates the selected account.
+            .sheet(isPresented: $state.showingBookmarks) {
+                BookmarkListView(
+                    accountID: selectedAccount?.id,
+                    currentURL: selectedAccount.flatMap {
+                        webViewStore.existingWebView(for: $0.id)?.url
+                    },
+                    currentTitle: selectedAccount.flatMap {
+                        webViewStore.existingWebView(for: $0.id)?.title
+                    } ?? "",
+                    language: accountStore.languageMode,
+                    onOpen: { url in
+                        state.showingBookmarks = false
+                        if let selectedAccount {
+                            webViewStore.load(
+                                accountID: selectedAccount.id, url: url
+                            )
+                        }
+                    }
+                )
+            }
+            // B8: per-account drafts; use fills the composer,
+            // never auto-sends.
+            .sheet(isPresented: $state.showingDrafts) {
+                if let account = selectedAccount {
+                    DraftBoxView(
+                        accountID: account.id,
+                        accountName: account.displayName,
+                        language: accountStore.languageMode,
+                        onUse: { text in
+                            Task { @MainActor in
+                                _ = await webViewStore.fillComposer(
+                                    accountID: account.id, text: text
+                                )
+                            }
+                        }
+                    )
+                }
+            }
+    }
+}
+
+/// B4 root application, isolated observation: only this
+/// modifier re-evaluates when appearance settings change
+/// (accent-picker drags included), re-applying colour scheme,
+/// tint, density/accent environment and the pure-black
+/// background. ContentView's body is not subscribed.
+private struct FeatureAppearanceRoot: ViewModifier {
+    @ObservedObject var store: AppearanceSettingsStore
+    var systemScheme: ColorScheme
+
+    func body(content: Content) -> some View {
+        content
+            .featureAppearance(
+                store.settings, systemScheme: systemScheme
+            )
+            .background(
+                store.settings.theme.backgroundColor(
+                    systemScheme: systemScheme
+                )
+                .ignoresSafeArea()
+            )
     }
 }

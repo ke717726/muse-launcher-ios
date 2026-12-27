@@ -564,7 +564,7 @@ enum WorkflowPlanParser {
 
     /// Three-colour DFS cycle check over in-graph edges.
     static func hasCycle(nodes: [WorkflowNode]) -> Bool {
-        let byID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
+        let byID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var state: [String: Int] = [:] // 0 unvisited, 1 in stack, 2 done
         func visit(_ id: String) -> Bool {
             state[id] = 1
@@ -1099,5 +1099,335 @@ enum WorkflowPrompts {
             }
         }
         return nil
+    }
+}
+
+// MARK: - Tolerant decoding (old JSON compatibility)
+//
+// Synthesized Codable fails the whole record when a newer
+// non-optional field is missing in an older store file, or an
+// enum gains a case. These decoders default missing/mistyped
+// fields and map unknown enum raw values to safe defaults, so
+// one old record never discards a run/template/breaker list.
+// Encoding stays synthesized (all keys written).
+
+private struct LossyDecodableArray<Element: Decodable>: Decodable {
+    var elements: [Element] = []
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        while !container.isAtEnd {
+            if let element = try? container.decode(Element.self) {
+                elements.append(element)
+            } else {
+                // Skip the bad element without losing the rest.
+                _ = try? container.decode(
+                    LossyDecodableArray<Bool>.Skip.self
+                )
+            }
+        }
+    }
+    private struct Skip: Decodable {
+        // Empty: unkeyed decode advances past the element.
+        init(from decoder: Decoder) throws {}
+    }
+}
+
+extension KeyedDecodingContainer {
+    fileprivate func tolerant<T: Decodable>(
+        _ type: T.Type, forKey key: Key, default fallback: T
+    ) -> T {
+        ((try? decodeIfPresent(type, forKey: key)) ?? nil) ?? fallback
+    }
+    fileprivate func tolerantOptional<T: Decodable>(
+        _ type: T.Type, forKey key: Key
+    ) -> T? {
+        (try? decodeIfPresent(type, forKey: key)) ?? nil
+    }
+}
+
+extension WorkflowNode {
+    private enum CodingKeys: String, CodingKey {
+        case id, title, instructions, acceptance, capability
+        case dependencies, suggestedRole, assignedAccountID
+        case status, attempts, reworkCount, failedAccountIDs
+        case breakerAccountIDs, executorAccountID, criticAccountID
+        case output, outputSummary, reviewVerdict, reviewReason
+        case reworkFeedback, lastError, poisoned, poisonReason
+        case startedAt, finishedAt, leaseExpiresAt
+        case baselineAssistantCount, baselineAssistantText
+        case baselineAccountID, baselineFingerprint
+        case baselineConversationURL, promptSendAttemptedAt
+        case promptSentAccountID, promptSentAt
+        case promptSentFingerprint
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerant(String.self, forKey: .id, default: "")
+        title = c.tolerant(String.self, forKey: .title, default: "")
+        instructions = c.tolerant(
+            String.self, forKey: .instructions, default: ""
+        )
+        acceptance = c.tolerant(
+            String.self, forKey: .acceptance, default: ""
+        )
+        capability = WorkflowCapability.from(
+            c.tolerantOptional(String.self, forKey: .capability)
+        )
+        dependencies = c.tolerant(
+            [String].self, forKey: .dependencies, default: []
+        )
+        suggestedRole = c.tolerant(
+            String.self, forKey: .suggestedRole, default: ""
+        )
+        assignedAccountID = c.tolerantOptional(
+            UUID.self, forKey: .assignedAccountID
+        )
+        status = WorkflowNodeStatus(
+            rawValue: c.tolerant(
+                String.self, forKey: .status, default: "pending"
+            )
+        ) ?? .pending
+        attempts = max(0, c.tolerant(Int.self, forKey: .attempts, default: 0))
+        reworkCount = max(
+            0, c.tolerant(Int.self, forKey: .reworkCount, default: 0)
+        )
+        failedAccountIDs = c.tolerant(
+            [UUID].self, forKey: .failedAccountIDs, default: []
+        )
+        breakerAccountIDs = c.tolerant(
+            [UUID].self, forKey: .breakerAccountIDs, default: []
+        )
+        executorAccountID = c.tolerantOptional(
+            UUID.self, forKey: .executorAccountID
+        )
+        criticAccountID = c.tolerantOptional(
+            UUID.self, forKey: .criticAccountID
+        )
+        output = c.tolerant(String.self, forKey: .output, default: "")
+        outputSummary = c.tolerant(
+            String.self, forKey: .outputSummary, default: ""
+        )
+        reviewVerdict = c.tolerantOptional(
+            String.self, forKey: .reviewVerdict
+        ).flatMap(WorkflowVerdict.init(rawValue:))
+        reviewReason = c.tolerant(
+            String.self, forKey: .reviewReason, default: ""
+        )
+        reworkFeedback = c.tolerant(
+            String.self, forKey: .reworkFeedback, default: ""
+        )
+        lastError = c.tolerant(
+            String.self, forKey: .lastError, default: ""
+        )
+        poisoned = c.tolerant(Bool.self, forKey: .poisoned, default: false)
+        poisonReason = c.tolerant(
+            String.self, forKey: .poisonReason, default: ""
+        )
+        startedAt = c.tolerantOptional(Date.self, forKey: .startedAt)
+        finishedAt = c.tolerantOptional(Date.self, forKey: .finishedAt)
+        leaseExpiresAt = c.tolerantOptional(
+            Date.self, forKey: .leaseExpiresAt
+        )
+        baselineAssistantCount = max(
+            0,
+            c.tolerant(
+                Int.self, forKey: .baselineAssistantCount, default: 0
+            )
+        )
+        baselineAssistantText = c.tolerant(
+            String.self, forKey: .baselineAssistantText, default: ""
+        )
+        baselineAccountID = c.tolerantOptional(
+            UUID.self, forKey: .baselineAccountID
+        )
+        baselineFingerprint = c.tolerantOptional(
+            String.self, forKey: .baselineFingerprint
+        )
+        baselineConversationURL = c.tolerantOptional(
+            String.self, forKey: .baselineConversationURL
+        )
+        promptSendAttemptedAt = c.tolerantOptional(
+            Date.self, forKey: .promptSendAttemptedAt
+        )
+        promptSentAccountID = c.tolerantOptional(
+            UUID.self, forKey: .promptSentAccountID
+        )
+        promptSentAt = c.tolerantOptional(
+            Date.self, forKey: .promptSentAt
+        )
+        promptSentFingerprint = c.tolerantOptional(
+            String.self, forKey: .promptSentFingerprint
+        )
+    }
+}
+
+extension WorkflowAttention {
+    private enum CodingKeys: String, CodingKey {
+        case kind, nodeID, accountID, message, rawText, createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = Kind(
+            rawValue: c.tolerant(
+                String.self, forKey: .kind, default: "stepFailed"
+            )
+        ) ?? .stepFailed
+        nodeID = c.tolerantOptional(String.self, forKey: .nodeID)
+        accountID = c.tolerantOptional(UUID.self, forKey: .accountID)
+        message = c.tolerant(String.self, forKey: .message, default: "")
+        rawText = c.tolerant(String.self, forKey: .rawText, default: "")
+        createdAt = c.tolerant(
+            Date.self, forKey: .createdAt, default: Date()
+        )
+    }
+}
+
+extension WorkflowRun {
+    private enum CodingKeys: String, CodingKey {
+        case id, title, task, participantIDs, plannerAccountID
+        case status, phase, nodes, graphVersion, replanCount
+        case currentNodeID, currentAccountID, currentStepText
+        case attention, baselineAssistantCount
+        case baselineAssistantText, baselineAccountID
+        case baselineFingerprint, baselineConversationURL
+        case promptSendAttemptedAt, promptSentAccountID
+        case promptSentAt, promptSentFingerprint, summary
+        case createdAt, updatedAt, startedAt, finishedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerant(UUID.self, forKey: .id, default: UUID())
+        title = c.tolerant(String.self, forKey: .title, default: "")
+        task = c.tolerant(String.self, forKey: .task, default: "")
+        participantIDs = c.tolerant(
+            [UUID].self, forKey: .participantIDs, default: []
+        )
+        plannerAccountID = c.tolerant(
+            UUID.self, forKey: .plannerAccountID, default: UUID()
+        )
+        status = WorkflowRunStatus(
+            rawValue: c.tolerant(
+                String.self, forKey: .status, default: "paused"
+            )
+        ) ?? .paused
+        phase = WorkflowPhase(
+            rawValue: c.tolerant(
+                String.self, forKey: .phase, default: "planning"
+            )
+        ) ?? .planning
+        nodes = c.tolerant(
+            LossyDecodableArray<WorkflowNode>.self,
+            forKey: .nodes,
+            default: LossyDecodableArray<WorkflowNode>()
+        ).elements
+        graphVersion = max(
+            1, c.tolerant(Int.self, forKey: .graphVersion, default: 1)
+        )
+        replanCount = max(
+            0, c.tolerant(Int.self, forKey: .replanCount, default: 0)
+        )
+        currentNodeID = c.tolerantOptional(
+            String.self, forKey: .currentNodeID
+        )
+        currentAccountID = c.tolerantOptional(
+            UUID.self, forKey: .currentAccountID
+        )
+        currentStepText = c.tolerant(
+            String.self, forKey: .currentStepText, default: ""
+        )
+        attention = c.tolerantOptional(
+            WorkflowAttention.self, forKey: .attention
+        )
+        baselineAssistantCount = max(
+            0,
+            c.tolerant(
+                Int.self, forKey: .baselineAssistantCount, default: 0
+            )
+        )
+        baselineAssistantText = c.tolerant(
+            String.self, forKey: .baselineAssistantText, default: ""
+        )
+        baselineAccountID = c.tolerantOptional(
+            UUID.self, forKey: .baselineAccountID
+        )
+        baselineFingerprint = c.tolerantOptional(
+            String.self, forKey: .baselineFingerprint
+        )
+        baselineConversationURL = c.tolerantOptional(
+            String.self, forKey: .baselineConversationURL
+        )
+        promptSendAttemptedAt = c.tolerantOptional(
+            Date.self, forKey: .promptSendAttemptedAt
+        )
+        promptSentAccountID = c.tolerantOptional(
+            UUID.self, forKey: .promptSentAccountID
+        )
+        promptSentAt = c.tolerantOptional(
+            Date.self, forKey: .promptSentAt
+        )
+        promptSentFingerprint = c.tolerantOptional(
+            String.self, forKey: .promptSentFingerprint
+        )
+        summary = c.tolerant(String.self, forKey: .summary, default: "")
+        createdAt = c.tolerant(
+            Date.self, forKey: .createdAt, default: Date()
+        )
+        updatedAt = c.tolerant(
+            Date.self, forKey: .updatedAt, default: createdAt
+        )
+        startedAt = c.tolerantOptional(Date.self, forKey: .startedAt)
+        finishedAt = c.tolerantOptional(Date.self, forKey: .finishedAt)
+    }
+}
+
+extension WorkflowTemplate {
+    private enum CodingKeys: String, CodingKey {
+        case id, name, task, participantIDs, plannerAccountID
+        case createdAt, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.tolerant(UUID.self, forKey: .id, default: UUID())
+        name = c.tolerant(String.self, forKey: .name, default: "")
+        task = c.tolerant(String.self, forKey: .task, default: "")
+        participantIDs = c.tolerant(
+            [UUID].self, forKey: .participantIDs, default: []
+        )
+        plannerAccountID = c.tolerantOptional(
+            UUID.self, forKey: .plannerAccountID
+        )
+        createdAt = c.tolerant(
+            Date.self, forKey: .createdAt, default: Date()
+        )
+        updatedAt = c.tolerant(
+            Date.self, forKey: .updatedAt, default: createdAt
+        )
+    }
+}
+
+extension WorkflowBreaker {
+    private enum CodingKeys: String, CodingKey {
+        case accountID, capability, cooldownUntil, reason, trippedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = c.tolerant(
+            UUID.self, forKey: .accountID, default: UUID()
+        )
+        capability = WorkflowCapability.from(
+            c.tolerantOptional(String.self, forKey: .capability)
+        )
+        cooldownUntil = c.tolerant(
+            Date.self, forKey: .cooldownUntil, default: Date()
+        )
+        reason = c.tolerant(String.self, forKey: .reason, default: "")
+        trippedAt = c.tolerant(
+            Date.self, forKey: .trippedAt, default: Date()
+        )
     }
 }

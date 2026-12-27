@@ -1,4 +1,37 @@
 import Foundation
+import UIKit
+
+/// Pasteboard writes stay on this device (no Universal
+/// Clipboard sync to other devices); sensitive copies also
+/// expire. Reads are unaffected.
+enum LocalPasteboard {
+    static func setString(
+        _ value: String, sensitive: Bool = false
+    ) {
+        var options: [UIPasteboard.OptionsKey: Any] = [
+            .localOnly: true
+        ]
+        if sensitive {
+            options[.expirationDate] = Date()
+                .addingTimeInterval(600)
+        }
+        UIPasteboard.general.setItems(
+            [["public.utf8-plain-text": value]],
+            options: options
+        )
+    }
+
+    static func setImage(_ image: UIImage) {
+        guard let data = image.pngData() else {
+            UIPasteboard.general.image = image
+            return
+        }
+        UIPasteboard.general.setItems(
+            [["public.png": data]],
+            options: [.localOnly: true]
+        )
+    }
+}
 
 enum ThemeMode: String, Codable, CaseIterable {
     case system
@@ -48,10 +81,6 @@ enum L10n {
         "page_recycled": Entry(zh: "页面已回收，点按恢复", en: "Page was recycled; tap to restore"),
         "reload_now": Entry(zh: "重新加载", en: "Reload now"),
         "retry": Entry(zh: "重试", en: "Retry"),
-        "load_blocked_proxy": Entry(
-            zh: "代理不可用，已阻止加载（不会改走直连）",
-            en: "Proxy unavailable; loading blocked (no direct fallback)"
-        ),
         "page_load_failed": Entry(
             zh: "页面加载失败",
             en: "Page failed to load"
@@ -60,11 +89,15 @@ enum L10n {
             zh: "Cookie 未就绪，已阻止加载",
             en: "Cookies are not ready; loading blocked"
         ),
+        "load_blocked_migration": Entry(
+            zh: "旧 Cookie 存储迁移未完成，已阻止加载，请重试",
+            en: "Legacy cookie store migration did not finish; loading blocked, please retry"
+        ),
         // Downloads
         "download_failed": Entry(zh: "下载失败", en: "Download failed"),
         "download_blocked": Entry(
-            zh: "当前账号加载被阻止（代理不可用或 Cookie 未就绪），已取消下载，不会改走直连。",
-            en: "This account's loading is blocked (proxy unavailable or cookies not ready); the download was cancelled instead of going direct."
+            zh: "当前账号加载被阻止（Cookie 未就绪），已取消下载。",
+            en: "This account's loading is blocked (cookies not ready); the download was cancelled."
         ),
         "download_too_large": Entry(
             zh: "文件超过 32MB，无法通过此方式保存到本地。",
@@ -152,9 +185,6 @@ enum L10n {
         "color": Entry(zh: "颜色", en: "Color"),
         "tags": Entry(zh: "标签", en: "Tags"),
         "tags_placeholder": Entry(zh: "逗号分隔，每条最多 8 字", en: "Comma separated, max 8 characters each"),
-        "proxy": Entry(zh: "每账号代理", en: "Per-account proxy"),
-        "proxy_placeholder": Entry(zh: "主机", en: "Host"),
-        "force_proxy": Entry(zh: "强制代理（跨端保留）", en: "Force proxy (kept for other platforms)"),
         "cancel": Entry(zh: "取消", en: "Cancel"),
         "save": Entry(zh: "保存", en: "Save"),
         "delete": Entry(zh: "删除", en: "Delete"),
@@ -197,8 +227,8 @@ enum L10n {
         "export_credentials": Entry(zh: "导出全部账号", en: "Export all accounts"),
         "import_credentials": Entry(zh: "导入账号", en: "Import accounts"),
         "credentials_note": Entry(
-            zh: "导出文件（.musecred）包含账号资料与 muse.ai 登录 Cookie，与 Windows 版互通。请妥善保管文件和密码。",
-            en: "The export file (.musecred) contains account profiles and muse.ai sign-in cookies, compatible with the Windows app. Keep the file and password safe."
+            zh: "导出文件（.musecred）包含账号资料与 muse.ai 登录 Cookie。请妥善保管文件和密码。",
+            en: "The export file (.musecred) contains account profiles and muse.ai sign-in cookies. Keep the file and password safe."
         ),
         "updates": Entry(zh: "更新", en: "Updates"),
         "check_updates": Entry(zh: "检查更新", en: "Check for updates"),
@@ -243,74 +273,6 @@ enum L10n {
         "export_saved": Entry(zh: "已保存到文件。", en: "Saved to Files."),
         "export_save_failed": Entry(zh: "保存失败，文件未保存。请重试或用下方分享按钮。", en: "Save failed; the file was not saved. Retry or use the share button below."),
         "password_too_long": Entry(zh: "密码过长，最多 1024 个字符", en: "Password is too long (max 1024 characters)"),
-        // Proxy (phase 2)
-        "proxy_enabled": Entry(zh: "启用代理", en: "Use proxy"),
-        "proxy_scheme": Entry(zh: "协议", en: "Protocol"),
-        "proxy_host": Entry(zh: "主机", en: "Host"),
-        "proxy_port": Entry(zh: "端口", en: "Port"),
-        "proxy_username": Entry(zh: "用户名", en: "Username"),
-        "proxy_password": Entry(zh: "密码", en: "Password"),
-        "proxy_password_filled": Entry(zh: "密码已填（%@ 位）", en: "Password filled (%@ characters)"),
-        "proxy_invalid": Entry(zh: "代理配置无效，请检查主机和端口", en: "Invalid proxy configuration; check host and port"),
-        "proxy_test": Entry(zh: "测试代理", en: "Test proxy"),
-        "proxy_test_ok": Entry(zh: "代理可用，出口 IP", en: "Proxy works, exit IP"),
-        "proxy_test_failed": Entry(zh: "代理测试失败，请检查配置与网络", en: "Proxy test failed; check configuration and network"),
-        "proxy_note": Entry(
-            zh: "代理只对这个账号生效，保存后该账号页面会重建。密码保存在系统钥匙串，不写入账号文件；导出加密凭证时会包含代理账密。代理不可用时不会自动改走直连。HTTPS 指与代理服务器之间使用 TLS。强制代理为跨端保留字段，iOS 无本机地址绕过控制。",
-            en: "The proxy applies to this account only; saving rebuilds its page. The password is kept in the Keychain, not the account file, and is included in encrypted credential exports. If the proxy is unreachable the app will not silently go direct. HTTPS means TLS to the proxy server. Force proxy is kept for other platforms; iOS has no loopback bypass control."
-        ),
-        "proxy_password_save_failed": Entry(zh: "代理密码保存到钥匙串失败，请重试", en: "Failed to save the proxy password to the Keychain; please retry"),
-        "proxy_invalid_imported": Entry(zh: "导入文件中有无效的代理配置，已忽略该代理", en: "The import contained an invalid proxy configuration, which was ignored"),
-        "proxy_on": Entry(zh: "代理开", en: "Proxy on"),
-        "proxy_off": Entry(zh: "代理关", en: "Proxy off"),
-        "edit_proxy": Entry(zh: "编辑代理", en: "Edit proxy"),
-        "proxy_link_placeholder": Entry(
-            zh: "粘贴代理链接 socks5://user:pass@host:port",
-            en: "Paste a proxy link: socks5://user:pass@host:port"
-        ),
-        "proxy_import_link": Entry(zh: "从链接导入", en: "Import from link"),
-        "proxy_link_invalid": Entry(zh: "链接无效，检查格式", en: "Invalid link; check the format"),
-        "proxy_link_error_empty": Entry(zh: "链接为空，先粘贴代理链接", en: "The link is empty; paste a proxy link first"),
-        "proxy_link_error_too_long": Entry(zh: "链接太长，不是有效的代理链接", en: "The link is too long to be a proxy link"),
-        "proxy_link_error_whitespace": Entry(zh: "链接里有空格或换行，删掉后再导入", en: "The link contains spaces or line breaks; remove them and retry"),
-        "proxy_link_error_scheme": Entry(
-            zh: "协议 %@ 不支持，只支持 http / https / socks5",
-            en: "Protocol %@ is not supported; use http, https, or socks5"
-        ),
-        "proxy_link_error_missing_host": Entry(zh: "链接里缺少主机地址", en: "The link is missing the host address"),
-        "proxy_link_error_invalid_host": Entry(
-            zh: "主机地址无效，检查域名或 IP（IPv6 要用 [ ] 包住）",
-            en: "Invalid host; check the domain or IP (wrap IPv6 in [ ])"
-        ),
-        "proxy_link_error_invalid_port": Entry(zh: "端口不是数字，检查冒号后的端口", en: "The port is not a number; check the part after the colon"),
-        "proxy_link_error_port_range": Entry(zh: "端口超出范围，应在 1–65535 之间", en: "The port is out of range; it must be 1-65535"),
-        "proxy_link_error_username_encoding": Entry(
-            zh: "用户名里的 % 编码无效，检查转义写法",
-            en: "Invalid % encoding in the username; check the escapes"
-        ),
-        "proxy_link_error_password_encoding": Entry(
-            zh: "密码里的 % 编码无效，检查转义写法",
-            en: "Invalid % encoding in the password; check the escapes"
-        ),
-        "proxy_link_error_path": Entry(
-            zh: "链接不能带路径、参数或 # 片段，只保留到端口为止",
-            en: "The link must not contain a path, query, or # fragment; keep only up to the port"
-        ),
-        "proxy_link_imported": Entry(
-            zh: "已导入 %@，点测试验证",
-            en: "Imported %@; tap Test to verify"
-        ),
-        "proxy_stage_tcp_ok": Entry(zh: "① 代理端口连通 ✓", en: "① Proxy port reachable ✓"),
-        "proxy_stage_tcp_failed": Entry(zh: "① 代理端口不通 ✗", en: "① Proxy port unreachable ✗"),
-        "proxy_stage_direct": Entry(zh: "① 直连（无代理）", en: "① Direct (no proxy)"),
-        "proxy_stage_exit_ip": Entry(zh: "② 出口 IP %@ · %@ ms ✓", en: "② Exit IP %@ · %@ ms ✓"),
-        "proxy_stage_exit_ip_failed": Entry(zh: "② 出口 IP 失败（%@）✗", en: "② Exit IP failed (%@) ✗"),
-        "proxy_stage_muse_ok": Entry(zh: "③ muse.ai 可达 ✓", en: "③ muse.ai reachable ✓"),
-        "proxy_stage_muse_failed": Entry(zh: "③ muse.ai 不可达 ✗", en: "③ muse.ai unreachable ✗"),
-        "proxy_stage_webview_exit_ip": Entry(zh: "④ WebView 出口 IP %@ ✓", en: "④ WebView exit IP %@ ✓"),
-        "proxy_stage_webview_exit_ip_failed": Entry(zh: "④ WebView 出口 IP 失败（%@）✗", en: "④ WebView exit IP failed (%@) ✗"),
-        "proxy_recent_failures": Entry(zh: "⑤ 最近转发失败（最新在下）", en: "⑤ Recent forwarding failures (newest last)"),
-        "proxy_no_recent_failures": Entry(zh: "无记录", en: "None recorded"),
         // Task board
         "task_board": Entry(zh: "任务面板", en: "Task board"),
         "task_board_enabled": Entry(zh: "启用任务面板", en: "Enable task board"),
@@ -625,5 +587,171 @@ enum L10n {
         "workflow_capability_code": Entry(zh: "代码", en: "Code"),
         "workflow_capability_image_gen": Entry(zh: "生图", en: "Image gen"),
         "workflow_capability_video_gen": Entry(zh: "生视频", en: "Video gen"),
+        // MARK: - 1.5.7 (46) feature pack (A1-A9/B1-B8/C1-C5)
+        // FeatureWeb
+        "feature_desktop_ua": Entry(zh: "桌面版网页（桌面 UA）", en: "Desktop site (desktop user agent)"),
+        "feature_desktop_ua_note": Entry(zh: "开启后以桌面 Safari 的身份加载页面，布局可能变为桌面版；切换会刷新当前页面。", en: "Loads pages as desktop Safari; the layout may switch to the desktop version. Toggling reloads the current page."),
+        "feature_find_in_page": Entry(zh: "页内查找", en: "Find in page"),
+        "feature_download_complete": Entry(zh: "下载完成", en: "Download complete"),
+        "feature_download_saved": Entry(zh: "已保存到「文件 → 我的 iPhone → Muse Launcher → Downloads」。", en: "Saved to Files > On My iPhone > Muse Launcher > Downloads."),
+        "feature_download_share": Entry(zh: "分享文件", en: "Share file"),
+        "feature_download_too_large": Entry(zh: "文件超过 512MB 上限，已取消下载，未保存到本地。", en: "The file exceeds the 512 MB limit; the download was cancelled and nothing was saved."),
+        "feature_login_title": Entry(zh: "这个账号尚未登录", en: "This account is not signed in"),
+        "feature_login_message": Entry(zh: "登录后即可继续使用该账号的对话。登录状态只保存在本机，并与其他账号隔离。", en: "Sign in to continue with this account's conversations. The sign-in state stays on this device and is isolated from other accounts."),
+        "feature_login_continue": Entry(zh: "前往登录", en: "Go to sign in"),
+        "feature_login_dismiss": Entry(zh: "稍后再说", en: "Not now"),
+        "feature_login_account": Entry(zh: "账号", en: "Account"),
+        // FeatureDashboard
+        "dashboard_title": Entry(zh: "账号仪表盘", en: "Dashboard"),
+        "dashboard_total_quota": Entry(zh: "总剩余额度", en: "Total remaining quota"),
+        "dashboard_highest_quota": Entry(zh: "额度最高", en: "Highest quota"),
+        "dashboard_no_accounts": Entry(zh: "还没有账号", en: "No accounts yet"),
+        "dashboard_sort": Entry(zh: "排序", en: "Sort"),
+        "dashboard_sort_manual": Entry(zh: "手动顺序", en: "Manual order"),
+        "dashboard_sort_quota": Entry(zh: "额度最高置顶", en: "Highest quota first"),
+        "dashboard_sort_name": Entry(zh: "按名称", en: "By name"),
+        "dashboard_apply_order": Entry(zh: "应用为列表顺序", en: "Apply as list order"),
+        "dashboard_refresh_quota": Entry(zh: "刷新额度", en: "Refresh quotas"),
+        "dashboard_select": Entry(zh: "多选", en: "Select"),
+        "dashboard_select_all": Entry(zh: "全选", en: "Select all"),
+        "dashboard_deselect_all": Entry(zh: "取消全选", en: "Deselect all"),
+        "dashboard_selected_count": Entry(zh: "已选 {count} 个", en: "{count} selected"),
+        "dashboard_delete_selected": Entry(zh: "删除所选", en: "Delete selected"),
+        "dashboard_delete_selected_title": Entry(zh: "删除所选 {count} 个账号？", en: "Delete the {count} selected accounts?"),
+        "dashboard_delete_selected_message": Entry(zh: "这些账号的登录状态、Cookie 和网页数据都会被删除，此操作不可恢复。", en: "These accounts' sign-in state, cookies and web data will be deleted. This cannot be undone."),
+        "dashboard_rename": Entry(zh: "重命名", en: "Rename"),
+        "dashboard_rename_hint": Entry(zh: "留空恢复自动显示邮箱/手机号；最多 16 字。", en: "Leave blank to show the email/phone automatically; max 16 characters."),
+        "dashboard_rename_failed": Entry(zh: "保存失败，名称未修改。", en: "Save failed; the name was not changed."),
+        "dashboard_move_to_top": Entry(zh: "置顶", en: "Move to top"),
+        "quota_free": Entry(zh: "免费额度", en: "Free quota"),
+        "quota_extra": Entry(zh: "额外额度", en: "Extra quota"),
+        "quota_remaining": Entry(zh: "剩余", en: "Remaining"),
+        "quota_unknown": Entry(zh: "额度未知", en: "Quota unknown"),
+        "quota_plan": Entry(zh: "套餐", en: "Plan"),
+        "quota_resets": Entry(zh: "重置", en: "Resets"),
+        "quota_updated": Entry(zh: "更新于", en: "Updated"),
+        "quota_never_updated": Entry(zh: "尚未读取额度，打开该账号页面后自动读取。", en: "Quota not read yet; it is read automatically after opening this account."),
+        // FeatureData
+        "fd_cookie_import_title": Entry(zh: "Cookie 导入", en: "Cookie Import"),
+        "fd_cookie_import_note": Entry(zh: "粘贴或选择文件，自动识别 JSON 数组、Netscape cookies.txt、原始 Cookie 头。导入到当前账号，覆盖同名 Cookie。", en: "Paste or pick a file; JSON array, Netscape cookies.txt and raw Cookie header are auto-detected. Imports into the current account, replacing same-name cookies."),
+        "fd_cookie_paste_placeholder": Entry(zh: "在此粘贴 Cookie 文本…", en: "Paste cookie text here…"),
+        "fd_cookie_pick_file": Entry(zh: "从文件导入", en: "Import from File"),
+        "fd_cookie_paste_clipboard": Entry(zh: "粘贴剪贴板", en: "Paste from Clipboard"),
+        "fd_cookie_only_muse": Entry(zh: "仅导入 muse.ai 域名", en: "Only import muse.ai domains"),
+        "fd_cookie_preview_format": Entry(zh: "识别格式：%@", en: "Detected format: %@"),
+        "fd_cookie_format_json": Entry(zh: "JSON 数组", en: "JSON array"),
+        "fd_cookie_format_netscape": Entry(zh: "Netscape cookies.txt 格式", en: "Netscape cookies.txt"),
+        "fd_cookie_format_header": Entry(zh: "原始 Cookie 头", en: "Raw Cookie header"),
+        "fd_cookie_preview_count": Entry(zh: "可导入 %d 个，已跳过 %d 个（过期/无效/域名不符）", en: "%d ready to import, %d skipped (expired/invalid/domain)"),
+        "fd_cookie_has_session": Entry(zh: "含登录会话 Cookie（hatch_sess）", en: "Includes the sign-in session cookie (hatch_sess)"),
+        "fd_cookie_no_session": Entry(zh: "未发现登录会话 Cookie，导入后可能仍需登录", en: "No sign-in session cookie found; you may still need to sign in after import"),
+        "fd_cookie_import_button": Entry(zh: "导入到当前账号", en: "Import into Current Account"),
+        "fd_cookie_import_done": Entry(zh: "已导入 %d 个 Cookie", en: "Imported %d cookies"),
+        "fd_cookie_import_failed": Entry(zh: "导入失败：没有可导入的 Cookie，或写入未通过校验", en: "Import failed: nothing importable, or the write did not verify"),
+        "fd_cookie_parse_failed": Entry(zh: "无法识别这段文本，请确认是 JSON 数组、cookies.txt 或 Cookie 头", en: "Could not recognize this text; make sure it is a JSON array, cookies.txt, or a Cookie header"),
+        "fd_cookie_tutorial": Entry(zh: "导入教程", en: "Import Guide"),
+        "fd_cookie_tutorial_title": Entry(zh: "如何从电脑导出 Cookie", en: "How to Export Cookies from a Computer"),
+        "fd_cookie_tutorial_body": Entry(zh: "1. 在电脑浏览器登录 muse.ai，确认已进入对话页。\n2. 用浏览器扩展导出该站 Cookie（如 Cookie-Editor / EditThisCookie 的 Export），选 JSON 格式；或导出 Netscape cookies.txt。也可以在开发者工具的网络请求里复制 Cookie 请求头。\n3. 把导出的文件传到手机（隔空投送、文件 App、微信文件等），或把文本复制过来。\n4. 回到本页：点「从文件导入」选文件，或粘贴文本。先看预览：格式识别正确、可导入数量合理，并提示「含登录会话 Cookie」。\n5. 点「导入到当前账号」，然后打开该账号页面确认已登录。\n\n注意：Cookie 等同登录凭证，不要发给他人；导出后请删除电脑和聊天记录里的副本。原始 Cookie 头没有域名信息，会按 muse.ai 导入。", en: "1. Sign in to muse.ai in a desktop browser and open a conversation.\n2. Export the site's cookies with a browser extension (e.g. Cookie-Editor / EditThisCookie Export) as JSON, or as a Netscape cookies.txt. Copying the Cookie request header from DevTools also works.\n3. Transfer the file to this phone (AirDrop, Files, etc.) or copy the text over.\n4. Back here, tap Import from File or paste the text. Check the preview first: format detected, a sensible count, and \"includes the sign-in session cookie\".\n5. Tap Import into Current Account, then open the account page to confirm you are signed in.\n\nNote: cookies are sign-in credentials — never share them, and delete the copies on your computer and in chats afterwards. A raw Cookie header carries no domain, so it is imported as muse.ai."),
+        "fd_cookie_backup_title": Entry(zh: "Cookie JSON 备份", en: "Cookie JSON Backup"),
+        "fd_cookie_backup_note": Entry(zh: "纯 Cookie JSON（未加密，含登录凭证，与桌面端同格式）。请像密码一样保管，不要发给他人。", en: "Plain cookie JSON (unencrypted, contains sign-in credentials, same format as desktop). Guard it like a password; do not share it."),
+        "fd_cookie_export": Entry(zh: "导出当前账号 Cookie", en: "Export Current Account Cookies"),
+        "fd_cookie_export_copy": Entry(zh: "复制 JSON", en: "Copy JSON"),
+        "fd_cookie_export_share": Entry(zh: "分享 JSON 文件", en: "Share JSON File"),
+        "fd_cookie_export_done": Entry(zh: "已生成 %d 个 Cookie 的备份", en: "Backup ready with %d cookies"),
+        "fd_cookie_export_empty": Entry(zh: "当前账号没有可导出的 Cookie", en: "No cookies to export for this account"),
+        "fd_cookie_import_backup": Entry(zh: "导入 JSON 备份", en: "Import JSON Backup"),
+        "fd_drafts_title": Entry(zh: "本地草稿箱", en: "Local Drafts"),
+        "fd_draft_new": Entry(zh: "新建草稿", en: "New Draft"),
+        "fd_draft_empty": Entry(zh: "还没有草稿，点右上角新建。草稿只存在本机，按账号隔离。", en: "No drafts yet; tap + to create one. Drafts stay on this device, isolated per account."),
+        "fd_draft_title_placeholder": Entry(zh: "标题（可选，留空取首行）", en: "Title (optional; blank uses the first line)"),
+        "fd_draft_body_placeholder": Entry(zh: "在此写草稿…", en: "Write your draft…"),
+        "fd_draft_use": Entry(zh: "填入输入框", en: "Fill into Composer"),
+        "fd_draft_copy": Entry(zh: "复制草稿", en: "Copy Draft"),
+        "fd_draft_copied": Entry(zh: "已复制", en: "Copied"),
+        "fd_draft_saved": Entry(zh: "已保存", en: "Saved"),
+        "fd_draft_delete_title": Entry(zh: "删除这条草稿？", en: "Delete this draft?"),
+        "fd_draft_untitled": Entry(zh: "无标题草稿", en: "Untitled draft"),
+        "fd_draft_chars": Entry(zh: "%d 字", en: "%d characters"),
+        "fd_bookmarks_title": Entry(zh: "书签", en: "Bookmarks"),
+        "fd_bookmark_add_current": Entry(zh: "收藏当前页", en: "Bookmark Current Page"),
+        "fd_bookmark_added": Entry(zh: "已收藏", en: "Bookmarked"),
+        "fd_bookmark_empty": Entry(zh: "还没有书签。打开对话页后点「收藏当前页」即可保存，之后一键跳回。", en: "No bookmarks yet. Open a conversation and tap Bookmark Current Page to save it for one-tap return."),
+        "fd_bookmark_search": Entry(zh: "搜索书签", en: "Search bookmarks"),
+        "fd_bookmark_title_placeholder": Entry(zh: "书签标题", en: "Bookmark title"),
+        "fd_bookmark_no_current": Entry(zh: "当前没有可收藏的页面", en: "No page to bookmark right now"),
+        "fd_bookmark_remove": Entry(zh: "取消收藏", en: "Remove Bookmark"),
+        "fd_common_copy": Entry(zh: "复制", en: "Copy"),
+        // FeatureSystem
+        "feature_appearance": Entry(zh: "外观", en: "Appearance"),
+        "feature_theme": Entry(zh: "主题", en: "Theme"),
+        "feature_theme_system": Entry(zh: "跟随系统", en: "System"),
+        "feature_theme_light": Entry(zh: "浅色", en: "Light"),
+        "feature_theme_dark": Entry(zh: "深色", en: "Dark"),
+        "feature_theme_pure_black": Entry(zh: "纯黑", en: "Pure Black"),
+        "feature_accent_color": Entry(zh: "主题色", en: "Accent Colour"),
+        "feature_accent_custom": Entry(zh: "自定义颜色", en: "Custom Colour"),
+        "feature_density": Entry(zh: "排版密度", en: "Typography Density"),
+        "feature_density_compact": Entry(zh: "紧凑", en: "Compact"),
+        "feature_density_regular": Entry(zh: "标准", en: "Regular"),
+        "feature_density_comfortable": Entry(zh: "宽松", en: "Comfortable"),
+        "feature_appearance_export": Entry(zh: "导出外观设置", en: "Export Appearance"),
+        "feature_appearance_import": Entry(zh: "导入外观设置", en: "Import Appearance"),
+        "feature_appearance_reset": Entry(zh: "恢复默认外观", en: "Reset Appearance"),
+        "feature_appearance_import_failed": Entry(zh: "导入失败，文件不是有效的外观设置", en: "Import failed: not a valid appearance file"),
+        "feature_appearance_note": Entry(zh: "纯黑主题在深色基础上使用纯黑背景，适合 OLED 屏幕。", en: "Pure Black uses a true-black background on top of Dark, suited to OLED screens."),
+        "feature_domain_lock": Entry(zh: "域名锁", en: "Domain Lock"),
+        "feature_domain_lock_note": Entry(zh: "开启后网页只能在 muse.ai 及其子域名内跳转，外部链接与第三方登录页会被拦截。", en: "When on, pages can only navigate within muse.ai and its subdomains; external links and third-party sign-in pages are blocked."),
+        "feature_tracker_blocking": Entry(zh: "追踪拦截", en: "Tracker Blocking"),
+        "feature_tracker_blocking_note": Entry(zh: "拦截已知追踪域名的第三方脚本、图片等子资源，不影响页面跳转。", en: "Blocks third-party scripts, images and other subresources from known tracking domains. Page navigation is unaffected."),
+        "feature_open_account": Entry(zh: "打开账号", en: "Open Account"),
+        "feature_account_parameter": Entry(zh: "账号", en: "Account"),
+        "feature_opening_account": Entry(zh: "正在打开账号", en: "Opening account"),
+        "feature_cold_start_accounts": Entry(zh: "账号", en: "Accounts"),
+        // FeatureGroup
+        "group_dispatch_title": Entry(zh: "群聊调度", en: "Group dispatch"),
+        "group_dispatch_mode_parallel": Entry(zh: "并行", en: "Parallel"),
+        "group_dispatch_mode_review": Entry(zh: "审查", en: "Review"),
+        "group_dispatch_mode_a2a": Entry(zh: "接力 (A2A)", en: "Relay (A2A)"),
+        "group_dispatch_note_parallel": Entry(zh: "同一消息同时派发给所有目标账号。", en: "The same message goes to every target at once."),
+        "group_dispatch_note_review": Entry(zh: "目标账号先作答，再由另一账号审查汇总。", en: "Targets answer first; another account reviews and sums up."),
+        "group_dispatch_note_a2a": Entry(zh: "按 @ 顺序逐个接力，后一位在前一位产出上继续。", en: "Targets relay in @ order, each building on the previous output."),
+        "group_dispatch_placeholder": Entry(zh: "输入消息，用 @成员 或 @all 指定账号", en: "Message… use @member or @all to pick accounts"),
+        "group_dispatch_send": Entry(zh: "派发", en: "Dispatch"),
+        "group_dispatch_all": Entry(zh: "所有人", en: "Everyone"),
+        "group_dispatch_auto_pick": Entry(zh: "未 @ 成员：将按额度自动选一个账号（无额度数据时轮询）。", en: "No mention: one account is picked by quota (round-robin without quota data)."),
+        "group_dispatch_targets": Entry(zh: "将派发给", en: "Will dispatch to"),
+        "group_dispatch_unresolved": Entry(zh: "未识别的 @", en: "Unrecognized mentions"),
+        "group_dispatch_empty_body": Entry(zh: "@ 后面还没有正文。", en: "Add a message after the mention."),
+        "group_dispatch_queue": Entry(zh: "派发队列", en: "Dispatch queue"),
+        "group_dispatch_running": Entry(zh: "运行中", en: "Running"),
+        "group_dispatch_queued": Entry(zh: "排队中", en: "Queued"),
+        "group_dispatch_succeeded": Entry(zh: "已完成", en: "Done"),
+        "group_dispatch_failed": Entry(zh: "失败", en: "Failed"),
+        "group_dispatch_skipped": Entry(zh: "已跳过", en: "Skipped"),
+        "group_dispatch_cancelled": Entry(zh: "已取消", en: "Cancelled"),
+        "group_dispatch_pause": Entry(zh: "暂停派发", en: "Pause dispatch"),
+        "group_dispatch_resume": Entry(zh: "继续派发", en: "Resume dispatch"),
+        "group_dispatch_cancel_job": Entry(zh: "取消此任务", en: "Cancel job"),
+        "group_dispatch_clear_finished": Entry(zh: "清除已结束", en: "Clear finished"),
+        "group_dispatch_no_jobs": Entry(zh: "暂无派发任务", en: "No dispatch jobs yet"),
+        "group_dispatch_quota_unknown": Entry(zh: "额度未知", en: "Quota unknown"),
+        "group_dispatch_no_account": Entry(zh: "没有可用账号（额度耗尽或不可用），未派发。", en: "No account available (quota exhausted or unavailable); nothing dispatched."),
+        "group_dispatch_review_degraded": Entry(zh: "没有可用审查账号，已按并行派发。", en: "No reviewer available; dispatched in parallel instead."),
+        "group_dispatch_role_executor": Entry(zh: "执行", en: "Executor"),
+        "group_dispatch_role_reviewer": Entry(zh: "审查", en: "Reviewer"),
+        "group_dispatch_role_relay": Entry(zh: "接力", en: "Relay"),
+        // integration
+        "feature_tools": Entry(zh: "工具", en: "Tools"),
+        "feature_cookie_tools": Entry(zh: "Cookie 工具", en: "Cookie Tools"),
+        "feature_cookie_tools_note": Entry(zh: "导入/备份当前账号的 Cookie（JSON、cookies.txt、Cookie 头）。", en: "Import or back up the current account's cookies (JSON, cookies.txt, Cookie header)."),
+        "feature_no_account_selected": Entry(zh: "请先选择一个账号", en: "Select an account first"),
+        "feature_share_received": Entry(zh: "已收到分享内容", en: "Shared content received"),
+        "feature_share_filled": Entry(zh: "分享内容已填入当前账号输入框，未自动发送。", en: "The shared content was filled into the current account's composer; it was not sent automatically."),
+        "feature_share_fill_failed": Entry(zh: "分享内容未能填入输入框，已复制到剪贴板。", en: "The shared content could not be filled into the composer; it was copied to the clipboard."),
+        "group_dispatch_executor_not_ready": Entry(zh: "账号页面未就绪，未发送。", en: "The account page was not ready; nothing was sent."),
+        "group_dispatch_executor_draft": Entry(zh: "该账号输入框里有未发送草稿，未覆盖、未发送。", en: "That account's composer holds an unsent draft; it was not overwritten or sent."),
+        "group_dispatch_executor_timeout": Entry(zh: "已发送，但等待回复超时；请打开该账号查看。", en: "Sent, but waiting for the reply timed out; open that account to check."),
+        "group_dispatch_executor_failed": Entry(zh: "发送未确认，请打开该账号查看。", en: "The send was not confirmed; open that account to check."),
+        "group_dispatch_executor_empty_reply": Entry(zh: "已发送，但未读到回复文本。", en: "Sent, but no reply text could be read."),
     ]
 }

@@ -9,10 +9,18 @@ struct SettingsView: View {
     /// re-rendered the whole Form on every shared-space publish
     /// (import progress ticks included) while Settings was open.
     var spaceStore: SharedSpaceStore
+    /// Plain references (actions only): observing WebViewStore
+    /// would re-render the Form on navigation publishes, and
+    /// AppearanceSettingsStore is observed by
+    /// FeatureSettingsSection alone (accent-picker ticks must
+    /// not redraw the whole Form).
+    var webViewStore: WebViewStore?
+    var appearanceStore: AppearanceSettingsStore = .shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
     @State private var showingAutoApproveConfirm = false
+    @State private var showingCookieTools = false
     @State private var updateStatus: UpdateStatus = .idle
 
     private enum UpdateStatus: Equatable {
@@ -26,12 +34,24 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section(store.t("appearance")) {
-                    Picker(store.t("theme"), selection: themeBinding) {
-                        Text(store.t("theme_system")).tag(ThemeMode.system)
-                        Text(store.t("theme_light")).tag(ThemeMode.light)
-                        Text(store.t("theme_dark")).tag(ThemeMode.dark)
+                // B4 (four themes incl. pure black, accent,
+                // density, import/export) + B3/C4 rule toggles.
+                // Theme mirrors into AccountStore.themeMode so
+                // the web-view theme and every existing reader
+                // stay in sync; pure black maps to dark there.
+                FeatureSettingsSection(
+                    appearanceStore: appearanceStore,
+                    language: store.languageMode,
+                    onRulesChanged: {
+                        webViewStore?
+                            .applyContentRuleListsToLiveWebViews()
+                    },
+                    onThemeChanged: { theme in
+                        store.setThemeMode(theme.themeMode)
                     }
+                )
+
+                Section {
                     Picker(store.t("language"), selection: languageBinding) {
                         Text(store.t("language_system")).tag(LanguageMode.system)
                         Text(store.t("language_zh")).tag(LanguageMode.zh)
@@ -88,6 +108,49 @@ struct SettingsView: View {
                     Text(store.t("credentials"))
                 }
 
+                // A1: desktop-UA switch, default off (mobile
+                // Safari UA). Applying reloads live pages whose
+                // UA actually changed.
+                Section {
+                    DesktopUserAgentToggle(
+                        language: store.languageMode
+                    ) { enabled in
+                        webViewStore?.applyDesktopUserAgent(
+                            enabled: enabled
+                        )
+                    }
+                }
+
+                // A4/A5: cookie import / plain-JSON backup for
+                // the selected account. Import applies through
+                // CookieService with read-back verification
+                // (CookieImportService); on success the login
+                // state refreshes and the page reloads so the
+                // imported session takes effect.
+                Section {
+                    if let account = store.selectedAccount {
+                        Button {
+                            showingCookieTools = true
+                        } label: {
+                            Label(
+                                store.t("feature_cookie_tools"),
+                                systemImage: "key.horizontal"
+                            )
+                        }
+                        Text(account.displayName)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text(store.t("feature_no_account_selected"))
+                            .foregroundColor(.secondary)
+                    }
+                    Text(store.t("feature_cookie_tools_note"))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } header: {
+                    Text(store.t("feature_cookie_tools"))
+                }
+
                 Section(store.t("updates")) {
                     Button {
                         checkUpdates()
@@ -138,6 +201,26 @@ struct SettingsView: View {
                     Button(store.t("done")) { dismiss() }
                 }
             }
+            .sheet(isPresented: $showingCookieTools) {
+                if let account = store.selectedAccount {
+                    CookieToolsView(
+                        accountID: account.id,
+                        accountName: account.displayName,
+                        language: store.languageMode,
+                        onImported: {
+                            store.refreshLoginState(id: account.id)
+                            webViewStore?.existingWebView(
+                                for: account.id
+                            )?.reload()
+                        },
+                        accountExists: {
+                            store.accounts.contains {
+                                $0.id == account.id
+                            }
+                        }
+                    )
+                }
+            }
             .alert(
                 store.t("auto_approve_confirm_title"),
                 isPresented: $showingAutoApproveConfirm
@@ -155,13 +238,6 @@ struct SettingsView: View {
                 }
             }
         }
-    }
-
-    private var themeBinding: Binding<ThemeMode> {
-        Binding(
-            get: { store.themeMode },
-            set: { store.setThemeMode($0) }
-        )
     }
 
     private var languageBinding: Binding<LanguageMode> {

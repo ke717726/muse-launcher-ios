@@ -91,7 +91,11 @@ final class TaskBoardStore: ObservableObject {
                     title: isDormant ? (previous?.title ?? "") : "",
                     urlString: isDormant ? (previous?.urlString ?? "") : "",
                     summary: isDormant ? (previous?.summary ?? "") : "",
-                    updatedAt: previous?.updatedAt ?? Date()
+                    // Stable placeholder when never probed: a
+                    // fresh Date() here made the snapshot differ
+                    // on every poll, publishing (and re-rendering
+                    // the badge/list) every cycle forever.
+                    updatedAt: previous?.updatedAt ?? .distantPast
                 )
                 if nextSnapshots[account.id] != idle {
                     nextSnapshots[account.id] = idle
@@ -151,6 +155,61 @@ final class TaskBoardStore: ObservableObject {
         )
     }
 
+    /// Resume-once box for the evaluate/timeout race below.
+    /// MainActor-isolated: both racers (the evaluate
+    /// completion, which WebKit calls on the main queue, and
+    /// the main-queue timeout) resume through
+    /// MainActor.assumeIsolated, so the flag needs no lock.
+    @MainActor
+    private final class EvaluationRace {
+        private var resumed = false
+        private let continuation: CheckedContinuation<String?, Never>
+        var timeoutWorkItem: DispatchWorkItem?
+
+        init(_ continuation: CheckedContinuation<String?, Never>) {
+            self.continuation = continuation
+        }
+
+        func resume(_ value: String?) {
+            guard !resumed else { return }
+            resumed = true
+            // Drop the timeout (and the retain cycle through
+            // its closure) as soon as either side wins.
+            timeoutWorkItem?.cancel()
+            timeoutWorkItem = nil
+            continuation.resume(returning: value)
+        }
+    }
+
+    /// evaluateJavaScript with a 5s timeout race. A hung
+    /// evaluation (busy/terminated WebContent process) must
+    /// not hold refreshInFlight forever and freeze the board:
+    /// after 5s the probe proceeds as if the script returned
+    /// nothing, and the late completion is dropped. A task
+    /// group cannot express this — its scope waits for the
+    /// hung child even after cancellation — so the race is a
+    /// checked continuation resumed by whichever side first.
+    /// Only the string result is carried across; both probe
+    /// scripts return a string or nothing.
+    private static func evaluateStringWithTimeout(
+        _ script: String, in webView: WKWebView
+    ) async -> String? {
+        await withCheckedContinuation { continuation in
+            let race = EvaluationRace(continuation)
+            webView.evaluateJavaScript(script) { result, _ in
+                let value = result as? String
+                MainActor.assumeIsolated { race.resume(value) }
+            }
+            let timeout = DispatchWorkItem {
+                MainActor.assumeIsolated { race.resume(nil) }
+            }
+            race.timeoutWorkItem = timeout
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 5, execute: timeout
+            )
+        }
+    }
+
     private static func probe(webView: WKWebView, account: Account) async -> AccountTaskSnapshot {
         func unknown() -> AccountTaskSnapshot {
             AccountTaskSnapshot(
@@ -166,10 +225,10 @@ final class TaskBoardStore: ObservableObject {
             )
         }
         func readSnapshot() async -> [String: Any]? {
-            guard let raw = try? await webView.evaluateJavaScript(
-                      InjectedScripts.taskProbeSnapshotScript
+            guard let json = await Self.evaluateStringWithTimeout(
+                      InjectedScripts.taskProbeSnapshotScript,
+                      in: webView
                   ),
-                  let json = raw as? String,
                   let data = json.data(using: .utf8),
                   let object = try? JSONSerialization.jsonObject(
                       with: data
@@ -188,8 +247,8 @@ final class TaskBoardStore: ObservableObject {
         // approximate, as before.
         var object = await readSnapshot()
         if object == nil {
-            _ = try? await webView.evaluateJavaScript(
-                InjectedScripts.taskProbeStartScript
+            _ = await Self.evaluateStringWithTimeout(
+                InjectedScripts.taskProbeStartScript, in: webView
             )
             object = await readSnapshot()
         }

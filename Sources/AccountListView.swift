@@ -8,6 +8,11 @@ struct AccountListView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var query = ""
+    /// Debounced copy of `query` (150ms) that actually drives
+    /// filtering, so fast typing does not re-filter and re-diff
+    /// the list on every keystroke.
+    @State private var debouncedQuery = ""
+    @State private var searchDebounceTask: Task<Void, Never>?
     @State private var editingAccount: Account?
     @State private var showingAdd = false
     @State private var deletingAccount: Account?
@@ -33,7 +38,7 @@ struct AccountListView: View {
     }
 
     private var filtered: Filtered {
-        let normalizedQuery = query
+        let normalizedQuery = debouncedQuery
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let byID = Dictionary(
             store.accounts.map { ($0.id, $0) },
@@ -57,7 +62,9 @@ struct AccountListView: View {
     }
 
     private var isSearching: Bool {
-        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // Matches the list actually shown (debounced), so the
+        // onMove guard agrees with the rows on screen.
+        !debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -130,6 +137,18 @@ struct AccountListView: View {
             .navigationTitle(store.t("account_list"))
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: store.t("search_accounts"))
+            .onChange(of: query) { _, newValue in
+                searchDebounceTask?.cancel()
+                searchDebounceTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard !Task.isCancelled else { return }
+                    debouncedQuery = newValue
+                }
+            }
+            .onDisappear {
+                searchDebounceTask?.cancel()
+                searchDebounceTask = nil
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(store.t("done")) { dismiss() }
@@ -217,8 +236,8 @@ struct AccountListView: View {
 }
 
 /// One group row. Equatable so a store publish that does not
-/// change this group (another account's login state, selection,
-/// proxy revision) does not re-render every row in the list.
+/// change this group (another account's login state or
+/// selection) does not re-render every row in the list.
 /// Closures are excluded from equality: they capture the same
 /// group value the equality check already compared.
 private struct GroupListRow: View, Equatable {

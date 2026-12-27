@@ -13,7 +13,17 @@ struct WorkflowListView: View {
     @State private var createTemplate: WorkflowTemplate?
 
     var body: some View {
-        NavigationStack(path: $path) {
+        // The active run gets its own section above; exclude it
+        // from history so the same run ID never appears as two
+        // rows (List identity clash) and the history row's swipe
+        // delete can never delete the running run. Other
+        // active-status runs (queued/paused, not the active one)
+        // stay in history -- they have no other section.
+        let activeRun = workflowStore.activeRun.flatMap {
+            $0.status.isActive ? $0 : nil
+        }
+        let historyRuns = workflowStore.runs.filter { $0.id != activeRun?.id }
+        return NavigationStack(path: $path) {
             List {
                 if store.accounts.count < 2 {
                     Section {
@@ -22,9 +32,9 @@ struct WorkflowListView: View {
                             .foregroundColor(.orange)
                     }
                 }
-                if let active = workflowStore.activeRun, active.status.isActive {
+                if let activeRun {
                     Section(store.t("workflow_status_running")) {
-                        runRow(active)
+                        runRow(activeRun)
                     }
                 }
                 Section(store.t("workflow_templates")) {
@@ -58,11 +68,11 @@ struct WorkflowListView: View {
                     }
                 }
                 Section(store.t("workflow_history")) {
-                    if workflowStore.runs.isEmpty {
+                    if historyRuns.isEmpty {
                         Text(store.t("workflow_no_runs"))
                             .foregroundColor(.secondary)
                     }
-                    ForEach(workflowStore.runs) { run in
+                    ForEach(historyRuns) { run in
                         runRow(run)
                             .swipeActions {
                                 Button(role: .destructive) {
@@ -472,11 +482,26 @@ struct WorkflowDetailView: View {
 
             if !workflowStore.breakers.isEmpty {
                 Section(store.t("workflow_breakers")) {
-                    ForEach(Array(workflowStore.breakers.enumerated()), id: \.offset) { _, breaker in
+                    // Stable composite identity (account + capability
+                    // + cooldown) instead of the array offset, so
+                    // clearing/re-tripping a breaker does not make
+                    // List reuse another breaker's row. Breakers are
+                    // unique per account+capability in the store.
+                    ForEach(
+                        workflowStore.breakers.map { breaker in
+                            (
+                                key: "\(breaker.accountID.uuidString)|"
+                                    + "\(breaker.capability.rawValue)|"
+                                    + "\(breaker.cooldownUntil.timeIntervalSince1970)",
+                                breaker: breaker
+                            )
+                        },
+                        id: \.key
+                    ) { item in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(namesByID[breaker.accountID] ?? "—") · \(store.t(breaker.capability.localizationKey))")
+                            Text("\(namesByID[item.breaker.accountID] ?? "—") · \(store.t(item.breaker.capability.localizationKey))")
                                 .font(.subheadline)
-                            Text(breaker.cooldownUntil, style: .relative)
+                            Text(item.breaker.cooldownUntil, style: .relative)
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -493,7 +518,7 @@ struct WorkflowDetailView: View {
                         .font(.caption)
                         .textSelection(.enabled)
                     Button {
-                        UIPasteboard.general.string = run.summary
+                        LocalPasteboard.setString(run.summary)
                     } label: {
                         Label(store.t("workflow_copy_summary"),
                               systemImage: "doc.on.doc")
