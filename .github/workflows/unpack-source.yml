@@ -18,8 +18,7 @@ jobs:
           CURRENT_PROJECT_VERSION: "50"
         run: |
           set -e
-          REQUIRED="
-          .github/workflows/build.yml
+          REQUIRED=".github/workflows/build.yml
           .github/workflows/unpack-source.yml
           .gitignore
           Assets.xcassets/AppIcon.appiconset/Contents.json
@@ -74,8 +73,7 @@ jobs:
           en.lproj/InfoPlist.strings
           project-share.yml
           project.yml
-          zh-Hans.lproj/InfoPlist.strings
-          "
+          zh-Hans.lproj/InfoPlist.strings"
           ZIP=MuseLauncher-1.5.7-source.zip
           if ! unzip -t "$ZIP" >/dev/null 2>&1; then ZIP=MuseLauncher-1.5.7-source__3.zip; fi
           test -f "$ZIP"
