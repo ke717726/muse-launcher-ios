@@ -805,7 +805,7 @@ enum CookieImportService {
     @MainActor
     static func apply(
         _ cookies: [HTTPCookie], to accountID: UUID,
-        accountExists: @MainActor () -> Bool = { true }
+        accountExists: @escaping @MainActor () -> Bool = { true }
     ) async -> ApplyResult {
         let previous = chains[accountID]
         let task = Task { @MainActor in
