@@ -11,7 +11,7 @@ name: Build unsigned IPA
     # jobs (proceed=false, run stays green) instead of failing red for a
     # push the unpack workflow is about to handle correctly. The old tree
     # still never builds or publishes; unpack dispatches the real build.
-    paths-ignore: [MuseLauncher-1.5.7-source.zip, MuseLauncher-1.5.7-source__4.zip]
+    paths-ignore: [MuseLauncher-1.5.7-source.zip]
   workflow_dispatch:
     inputs:
       # unpack-source.yml passes the exact commit it just pushed. When set,
@@ -57,7 +57,7 @@ jobs:
         id: detect
         run: |
           set -euo pipefail
-          if [ -e MuseLauncher-1.5.7-source.zip ] || [ -L MuseLauncher-1.5.7-source.zip ] || [ -e MuseLauncher-1.5.7-source__4.zip ] || [ -L MuseLauncher-1.5.7-source__4.zip ]; then
+          if [ -e MuseLauncher-1.5.7-source.zip ] || [ -L MuseLauncher-1.5.7-source.zip ]; then
             echo "Source zip still in tree: this is the pre-unpack tree."
             echo "Skipping build/publish (not a failure); unpack-source.yml"
             echo "will commit the unpacked source and dispatch the real build"
@@ -488,7 +488,7 @@ jobs:
               || { echo "expected_sha $EXPECTED_SHA != publishing commit $GITHUB_SHA" >&2; exit 1; }
           fi
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test ! -e MuseLauncher-1.5.7-source.zip && test ! -e MuseLauncher-1.5.7-source__4.zip && test ! -e hidden
+          test ! -e MuseLauncher-1.5.7-source.zip && test ! -e hidden
           git ls-files | LC_ALL=C sort > /tmp/publish-tracked.txt
           grep -v '^#' Scripts/source-manifest.txt | grep -v '^$' | LC_ALL=C sort > /tmp/publish-manifest.txt
           diff -u /tmp/publish-manifest.txt /tmp/publish-tracked.txt \
