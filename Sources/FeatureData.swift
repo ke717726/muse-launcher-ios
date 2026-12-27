@@ -452,7 +452,7 @@ enum CookieImportParser {
             throw ParseError.unrecognized
         }
         let overflow = max(0, entries.count - maxRecords)
-        let records = entries.prefix(maxRecords).compactMap { entry in
+        let records: [RawRecord] = entries.prefix(maxRecords).compactMap { entry in
             guard let dict = entry as? [String: Any],
                   let name = stringValue(dict["name"]) else { return nil }
             // Value may legitimately be empty or numeric in exports.
@@ -897,7 +897,7 @@ enum CookieJSONBackup {
                 expires = number
             } else if let text = try? container.decodeIfPresent(
                 String.self, forKey: .expires
-            ), let text {
+            ), let text = text ?? nil {
                 expires = CookieImportParser.parseExpiry(text)?
                     .timeIntervalSince1970
             } else {
@@ -1324,10 +1324,10 @@ struct CookieImportView: View {
     }
 
     private func importPreview() {
-        guard let preview, !preview.cookies.isEmpty else { return }
+        guard let previewResult = preview, !previewResult.cookies.isEmpty else { return }
         working = true
         status = nil
-        let cookies = preview.cookies
+        let cookies = previewResult.cookies
         let target = accountID
         Task { @MainActor in
             let exists = accountExists
