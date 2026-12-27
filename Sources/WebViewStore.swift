@@ -4370,7 +4370,7 @@ final class WebViewStore: ObservableObject {
     ) -> String {
         var result = text
         let patterns: [(String, (String) -> String)] = [
-            ("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+            (#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#,
              { match in
                  guard let at = match.firstIndex(of: "@") else {
                      return "***"
@@ -4378,7 +4378,7 @@ final class WebViewStore: ObservableObject {
                  let first = match.first.map(String.init) ?? "*"
                  return "\(first)***\(match[at...])"
              }),
-            ("\+?\d[\d \-]{6,}\d",
+            (#"\+?\d[\d \-]{6,}\d"#,
              { match in
                  let digits = match.filter(\.isNumber)
                  return "***\(digits.suffix(2))"
