@@ -390,9 +390,9 @@ final class WebViewStore: ObservableObject {
     /// Per-process salt for rotated data-store identifiers:
     /// a proxied account gets a virgin store every launch
     /// (cookies migrated in makeWebView's initial-load
-    /// task), so proxyConfigurations -- whose loopback port
-    /// changes per launch -- is always set before the store
-    /// is first used in this process.
+    /// task), so proxyConfigurations is always set before
+    /// the store is first used in this process, on a fresh
+    /// connection pool.
     private static let dataStoreLaunchSalt = UUID().uuidString
 
     private func dataStoreIdentifier(

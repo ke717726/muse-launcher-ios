@@ -14,8 +14,7 @@ enum CookieService {
 
     /// Persisted data-store identifier per account. Accounts
     /// with a proxy run on a rotated identifier (see
-    /// WebViewStore.makeWebView): the loopback forwarder port
-    /// changes every launch, and a persistent store that was
+    /// WebViewStore.makeWebView): a persistent store that was
     /// already instantiated in this process (e.g. by the
     /// launch-time login-state check) keeps its old network
     /// configuration, so the page never picks up the new

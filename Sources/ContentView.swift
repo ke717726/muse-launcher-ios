@@ -753,9 +753,9 @@ struct ContentView: View {
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                     Button(accountStore.t("retry")) {
-                        // Rebuild, not reload: a stale loopback
-                        // port in the old proxy configuration
-                        // would fail the same way on reload.
+                        // Rebuild, not reload: rebuild re-applies
+                        // the proxy configuration on a fresh
+                        // data store and connection pool.
                         _ = webViewStore.rebuildWebView(for: account)
                     }
                     .buttonStyle(.borderedProminent)
