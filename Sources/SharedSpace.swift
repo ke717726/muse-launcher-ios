@@ -2486,7 +2486,7 @@ final class SharedSpaceStore: ObservableObject {
         for file in pending.files {
             // Space deleted mid-commit: stop, keep staging
             // for retry, never persist into a recreated dir.
-            guard space(id: space.id) != nil,
+            guard self.space(id: space.id) != nil,
                   !deletedSpaceIDs.contains(space.id) else {
                 return .failure(.saveFailed)
             }
@@ -2517,7 +2517,7 @@ final class SharedSpaceStore: ObservableObject {
                 return .failure(.saveFailed)
             }
         }
-        guard space(id: space.id) != nil,
+        guard self.space(id: space.id) != nil,
               !deletedSpaceIDs.contains(space.id) else {
             return .failure(.saveFailed)
         }
