@@ -46,6 +46,10 @@ enum CredentialArchive {
     struct ArchiveAccount: Codable {
         var name: String
         var avatar: String
+        /// Full proxy URL including credentials (encrypted
+        /// archive only); empty when the account is direct.
+        var proxy: String
+        var forceProxy: Bool
         var tags: [String]
         var avatarImage: String?
         var avatarExtension: String
@@ -55,6 +59,8 @@ enum CredentialArchive {
         enum CodingKeys: String, CodingKey {
             case name = "Name"
             case avatar = "Avatar"
+            case proxy = "Proxy"
+            case forceProxy = "ForceProxy"
             case tags = "Tags"
             case avatarImage = "AvatarImage"
             case avatarExtension = "AvatarExtension"
@@ -63,12 +69,15 @@ enum CredentialArchive {
         }
 
         init(
-            name: String, avatar: String,
+            name: String, avatar: String, proxy: String,
+            forceProxy: Bool,
             tags: [String], avatarImage: String?, avatarExtension: String,
             cookiesCaptured: Bool, cookies: [ArchiveCookie]
         ) {
             self.name = name
             self.avatar = avatar
+            self.proxy = proxy
+            self.forceProxy = forceProxy
             self.tags = tags
             self.avatarImage = avatarImage
             self.avatarExtension = avatarExtension
@@ -80,10 +89,15 @@ enum CredentialArchive {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             name = try container.decode(String.self, forKey: .name)
             avatar = try container.decode(String.self, forKey: .avatar)
-            // Archives written by older builds carry two extra
-            // keys for a removed feature; unknown keys are
-            // ignored here (the strict validator below still
-            // type-checks them when present).
+            // Archives written by the no-proxy 1.5.7 builds omit
+            // Proxy/ForceProxy entirely; default to direct
+            // instead of rejecting the whole import.
+            proxy = try container.decodeIfPresent(
+                String.self, forKey: .proxy
+            ) ?? ""
+            forceProxy = try container.decodeIfPresent(
+                Bool.self, forKey: .forceProxy
+            ) ?? false
             tags = try container.decode([String].self, forKey: .tags)
             avatarImage = try container.decodeIfPresent(String.self, forKey: .avatarImage)
             avatarExtension = try container.decode(String.self, forKey: .avatarExtension)
@@ -95,6 +109,8 @@ enum CredentialArchive {
             var container = encoder.container(keyedBy: CodingKeys.self)
             try container.encode(name, forKey: .name)
             try container.encode(avatar, forKey: .avatar)
+            try container.encode(proxy, forKey: .proxy)
+            try container.encode(forceProxy, forKey: .forceProxy)
             try container.encode(tags, forKey: .tags)
             // Must emit an explicit null; the strict importer rejects a
             // missing key.
@@ -325,9 +341,10 @@ enum CredentialArchive {
             try fail()
         }
 
-        // Exact key set, plus the two legacy keys older builds
-        // wrote for a removed feature: accepted (and ignored)
-        // so old archives still import, never written any more.
+        // Exact key set, with Proxy/ForceProxy optional so
+        // archives written by the no-proxy 1.5.7 builds (which
+        // omit both) still import; when present they are
+        // type-checked below.
         let requiredKeys: Set<String> = [
             "Name", "Avatar", "Tags",
             "AvatarImage", "AvatarExtension", "CookiesCaptured", "Cookies"
@@ -351,8 +368,8 @@ enum CredentialArchive {
             }
 
             if keys.isSuperset(of: legacyKeys) {
-                guard let legacyText = account["Proxy"] as? String,
-                      legacyText.count <= 8192, isClean(legacyText),
+                guard let proxyText = account["Proxy"] as? String,
+                      proxyText.count <= 8192, isClean(proxyText),
                       account["ForceProxy"] is Bool else {
                     try fail()
                 }

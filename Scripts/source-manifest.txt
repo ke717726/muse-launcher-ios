@@ -1,12 +1,12 @@
-# MuseLauncher 1.5.7 (46) source-package manifest: every file that must be
+# MuseLauncher 1.5.7 (47) source-package manifest: every file that must be
 # in MuseLauncher-1.5.7-source.zip, one relative path per line, sorted.
 # Scripts/package-source.sh packages exactly this list from the worktree;
 # .github/workflows/unpack-source.yml hard-codes the same list and refuses
 # a zip whose manifest differs, so adding/removing a source file means
 # updating this file AND the workflow list (workflow first, by direct push,
 # because the unpack token cannot edit workflows).
-# 56 files: the 1.5.7 (44) 45-file set + 5 Feature*.swift +
-# project-share.yml + ShareExtension/ (4) + MuseLauncher.entitlements.
+# 57 files: the 1.5.7 (46) 56-file set + Sources/ProxySettings.swift
+# (per-account proxy, restored in 1.5.7 (47)).
 # The share extension is an optional overlay (project-share.yml); the
 # default project.yml does not reference it.
 .github/workflows/build.yml
@@ -29,6 +29,7 @@ ShareExtension/ShareViewController.swift
 Sources/Account.swift
 Sources/AccountEditView.swift
 Sources/AccountListView.swift
+Sources/AccountQuota.swift
 Sources/AccountStore.swift
 Sources/BrowserWebView.swift
 Sources/ContentView.swift
@@ -36,7 +37,6 @@ Sources/CookieService.swift
 Sources/CredentialActionsView.swift
 Sources/CredentialArchive.swift
 Sources/CredentialService.swift
-Sources/FeatureDashboard.swift
 Sources/FeatureData.swift
 Sources/FeatureGroup.swift
 Sources/FeatureSystem.swift
@@ -46,6 +46,7 @@ Sources/InputStability.swift
 Sources/KeychainHelper.swift
 Sources/Localization.swift
 Sources/MuseLauncherApp.swift
+Sources/ProxySettings.swift
 Sources/Scripts.swift
 Sources/SettingsView.swift
 Sources/SharedSpace.swift

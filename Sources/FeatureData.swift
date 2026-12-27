@@ -1,4 +1,4 @@
-// FeatureData.swift — MuseLauncher 1.5.7 (46) feature pack, data layer.
+// FeatureData.swift — MuseLauncher 1.5.7 (47) feature pack, data layer.
 // Self-contained: no existing file is modified. iOS 17.0+ (device 17.1.2),
 // Swift 5.0, ObservableObject (no @Observable).
 //
@@ -805,7 +805,7 @@ enum CookieImportService {
     @MainActor
     static func apply(
         _ cookies: [HTTPCookie], to accountID: UUID,
-        accountExists: @escaping @MainActor () -> Bool = { true }
+        accountExists: @MainActor () -> Bool = { true }
     ) async -> ApplyResult {
         let previous = chains[accountID]
         let task = Task { @MainActor in
@@ -967,7 +967,7 @@ enum CookieJSONBackup {
                 expires = number
             } else if let text = try? container.decodeIfPresent(
                 String.self, forKey: .expires
-            ) {
+            ), let text {
                 expires = CookieImportParser.parseExpiry(text)?
                     .timeIntervalSince1970
             } else {

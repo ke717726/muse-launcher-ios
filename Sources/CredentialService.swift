@@ -23,7 +23,7 @@ enum CredentialService {
         // Preflight against the importer's own limits (see
         // CredentialArchive.validatePayloadJSON): an export the
         // importer would reject -- too many accounts, oversized
-        // tags/cookies, plaintext over the file cap -- must
+        // proxy/tags/cookies, plaintext over the file cap -- must
         // fail here with a clear error, not produce a file that
         // only fails later on the other device.
         guard accounts.count <= 200 else {
@@ -99,12 +99,23 @@ enum CredentialService {
                 }
             }
 
+            let proxyURL = account.proxySettings?.exportURLString(
+                password: ProxyCredentialStore.password(for: account.id)
+            ) ?? ""
+            guard proxyURL.count <= 8192 else {
+                throw CredentialArchive.ArchiveError.tooLarge
+            }
             archiveAccounts.append(CredentialArchive.ArchiveAccount(
                 // Archive name cap is 16 chars: never the full
                 // email. Custom name as-is; auto accounts export
                 // the email local part / phone truncated.
                 name: account.credentialExportName,
                 avatar: String(account.avatarText.prefix(2)),
+                // Full proxy URL including credentials,
+                // recombined from the sanitized endpoint +
+                // Keychain password for export.
+                proxy: proxyURL,
+                forceProxy: account.forceProxy,
                 tags: Array(account.tags.prefix(100)).map {
                     String($0.prefix(256))
                 },

@@ -39,6 +39,19 @@ struct Account: Identifiable, Codable, Equatable {
     var autoAvatarURLHash: String?
     var colorHex: String
     var tags: [String]
+    /// Per-account proxy endpoint (password lives in the Keychain).
+    /// nil means direct connection.
+    var proxySettings: ProxySettings?
+    /// Fail closed instead of going direct when no usable proxy
+    /// is configured (also set when stored proxy data no longer
+    /// parses, so corruption never silently downgrades to direct).
+    var forceProxy: Bool
+
+    /// Sanitized proxy URL (never contains a password), kept for
+    /// accounts.json compatibility.
+    var proxy: String {
+        proxySettings?.sanitizedURLString ?? ""
+    }
 
     init(
         id: UUID = UUID(),
@@ -51,7 +64,9 @@ struct Account: Identifiable, Codable, Equatable {
         avatarImageSource: AvatarImageSource? = nil,
         autoAvatarURLHash: String? = nil,
         colorHex: String,
-        tags: [String] = []
+        tags: [String] = [],
+        proxySettings: ProxySettings? = nil,
+        forceProxy: Bool = false
     ) {
         self.id = id
         self.seq = seq
@@ -65,11 +80,14 @@ struct Account: Identifiable, Codable, Equatable {
         self.autoAvatarURLHash = autoAvatarURLHash
         self.colorHex = colorHex
         self.tags = tags
+        self.proxySettings = proxySettings
+        self.forceProxy = forceProxy
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, seq, name, nameCustom, identity, avatarText, avatarImageFileName
         case avatarImageSource, autoAvatarURLHash, colorHex, tags
+        case proxy, proxyScheme, proxyHost, proxyPort, proxyUsername, forceProxy
     }
 
     init(from decoder: Decoder) throws {
@@ -104,10 +122,40 @@ struct Account: Identifiable, Codable, Equatable {
                 .prefix(20)
                 .map { String($0.prefix(32)) }
         )
-        // Legacy records may carry extra keys from removed
-        // features; unknown keys are ignored by the keyed
-        // container, so old files decode without error and the
-        // extra values are dropped on the next write.
+        // One verdict for both decoders (see
+        // ProxySettings.decodeStored): any corrupt proxy trace
+        // -- structured fields that do not parse even when the
+        // legacy URL is intact, a lone username/port, a
+        // forceProxy/port of the wrong JSON type -- yields no
+        // settings and forceProxy, never a silent direct
+        // connection. A legacy embedded password is dropped
+        // here; AccountStore's file parser migrates it to the
+        // Keychain for adopted accounts.
+        func field<Value: Decodable>(
+            _ type: Value.Type, _ key: CodingKeys
+        ) -> StoredProxyField<Value> {
+            guard container.contains(key) else { return .absent }
+            do {
+                if let value = try container.decodeIfPresent(
+                    type, forKey: key
+                ) {
+                    return .value(value)
+                }
+                return .corrupt // present but null
+            } catch {
+                return .corrupt // present but wrong type/shape
+            }
+        }
+        let decoded = ProxySettings.decodeStored(StoredProxyFields(
+            legacy: field(String.self, .proxy),
+            scheme: field(String.self, .proxyScheme),
+            host: field(String.self, .proxyHost),
+            port: field(Int.self, .proxyPort),
+            username: field(String.self, .proxyUsername),
+            forceProxy: field(Bool.self, .forceProxy)
+        ))
+        proxySettings = decoded.settings
+        forceProxy = decoded.forceProxy
     }
 
     func encode(to encoder: Encoder) throws {
@@ -123,6 +171,18 @@ struct Account: Identifiable, Codable, Equatable {
         try container.encodeIfPresent(autoAvatarURLHash, forKey: .autoAvatarURLHash)
         try container.encode(colorHex, forKey: .colorHex)
         try container.encode(tags, forKey: .tags)
+        try container.encode(proxy, forKey: .proxy)
+        if let proxySettings {
+            try container.encode(
+                proxySettings.scheme.rawValue, forKey: .proxyScheme
+            )
+            try container.encode(proxySettings.host, forKey: .proxyHost)
+            try container.encode(proxySettings.port, forKey: .proxyPort)
+            try container.encode(
+                proxySettings.username, forKey: .proxyUsername
+            )
+        }
+        try container.encode(forceProxy, forKey: .forceProxy)
     }
 
     /// Name shown everywhere in the UI. Priority: user-chosen name >
@@ -225,6 +285,13 @@ struct AccountDraft {
     var avatarText: String = ""
     var colorHex: String = AccountPalette.colors[0]
     var tagsText: String = ""
+    var proxyEnabled: Bool = false
+    var proxyScheme: ProxySettings.Scheme = .http
+    var proxyHost: String = ""
+    var proxyPortText: String = ""
+    var proxyUsername: String = ""
+    var proxyPassword: String = ""
+    var forceProxy: Bool = false
     /// Newly picked avatar image (already downscaled/re-encoded), if any.
     var newAvatarImageData: Data?
     var newAvatarImageExtension: String = "jpg"
@@ -248,6 +315,16 @@ struct AccountDraft {
         avatarText = account.avatarText
         colorHex = account.colorHex
         tagsText = account.tags.joined(separator: ", ")
+        if let settings = account.proxySettings {
+            proxyEnabled = true
+            proxyScheme = settings.scheme
+            proxyHost = settings.host
+            proxyPortText = String(settings.port)
+            proxyUsername = settings.username
+        }
+        // Password is loaded from the Keychain by the edit view,
+        // never from the account record itself.
+        forceProxy = account.forceProxy
         existingAvatarImageFileName = account.avatarImageFileName
         existingAvatarImageSource = account.avatarImageSource
     }
@@ -279,7 +356,54 @@ struct AccountDraft {
     var isValid: Bool {
         // Empty name is valid: the account keeps its default name and
         // shows the detected email/phone once signed in.
-        trimmedName.count <= 16
+        trimmedName.count <= 16 && proxyIsValid
+    }
+
+    var proxyPort: Int {
+        Int(proxyPortText.trimmingCharacters(in: .whitespacesAndNewlines))
+            ?? proxyScheme.defaultPort
+    }
+
+    /// SOCKS5 credential shape problem (utf8 > 255 bytes, or a
+    /// password with an empty username): intercepted at save
+    /// time with a specific message instead of persisting a
+    /// proxy that can never authenticate.
+    var socksCredentialIssue: ProxySettings.SocksCredentialIssue? {
+        guard proxyEnabled, proxyScheme == .socks5 else { return nil }
+        return ProxySettings.socksCredentialIssue(
+            username: proxyUsername
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            password: proxyPassword
+        )
+    }
+
+    var proxyIsValid: Bool {
+        if forceProxy && !proxyEnabled { return false }
+        guard proxyEnabled else { return true }
+        if socksCredentialIssue != nil { return false }
+        // Bound credential lengths: an unbounded username bloats
+        // accounts.json and makes the .musecred export exceed the
+        // importer's proxy-length cap.
+        guard proxyUsername.count <= 256,
+              proxyPassword.count <= 1024 else {
+            return false
+        }
+        let portText = proxyPortText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !portText.isEmpty, Int(portText) == nil { return false }
+        return draftProxySettings?.isValid ?? false
+    }
+
+    var draftProxySettings: ProxySettings? {
+        guard proxyEnabled else { return nil }
+        return ProxySettings(
+            scheme: proxyScheme,
+            host: proxyHost
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            port: proxyPort,
+            username: proxyUsername
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 }
 

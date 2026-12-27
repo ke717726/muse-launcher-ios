@@ -2,9 +2,9 @@
 
 一个 SwiftUI + WKWebView 的 Muse 多账号启动器。每个账号使用独立的 `WKWebsiteDataStore`，Cookie、网页存储和缓存互不共用，可在同一台 iPhone 上切换多个 muse.ai 登录状态。
 
-功能行为以本文功能清单为准，代码为净室重写；加密凭证文件 `.musecred` 可导入旧版导出的文件（旧字段忽略），新导出不再包含已移除功能的字段。
+功能行为以本文功能清单为准，代码为净室重写；加密凭证文件 `.musecred` 可导入旧版导出的文件，新导出包含每账号代理配置（含账密，仅在加密文件内）。
 
-## 功能（当前版本 1.5.7 (46)）
+## 功能（当前版本 1.5.7 (47)）
 
 - 多账号隔离登录 `https://muse.ai`，底部账号栏切换并保留页面状态
 - 账号新增/编辑/删除：名称、文字或图片头像、颜色、标签；账号列表支持搜索过滤、拖动排序、滑动编辑/删除
@@ -14,12 +14,13 @@
 - 外链分流：Muse、登录认证域名与普通外链（弹窗/window.open）都留在应用内当前账号的 WebView 打开，不自动跳系统浏览器（避免丢每账号数据隔离）；同页跳到外部站点时顶部显示返回栏（后退/返回 Muse/在浏览器打开），只有用户点「在 Safari 打开」或点按 tel:/mailto: 等非网页链接才交给系统
 - 主题跟随系统/浅色/深色/纯黑（纯黑为 OLED 真黑背景），同步到 muse.ai 页面（theme Cookie + DOM class），切换即时生效；另有主题色与排版密度（紧凑/标准/宽松），外观设置可 JSON 导入/导出/恢复默认
 - 界面语言跟随系统/简体中文/English，原生文案即时切换（网页语言跟随系统）
-- 加密凭证导入/导出 `.musecred`：PBKDF2-HMAC-SHA256（60 万次）+ AES-256-GCM；可导入旧版导出的文件（其中已移除功能的字段会被忽略），新导出不再写这些字段；导入永远追加新账号，登录状态恢复失败会明确提示
+- 加密凭证导入/导出 `.musecred`：PBKDF2-HMAC-SHA256（60 万次）+ AES-256-GCM；可导入旧版导出的文件（无代理字段的导出按直连导入），新导出包含每账号代理账密；导入永远追加新账号，登录状态恢复失败会明确提示
+- 每账号代理（1.5.7 (47) 恢复）：HTTP/HTTPS/SOCKS5 系统直连（`ProxyConfiguration`，`allowFailover=false`，无本地转发器），编辑账号页可填协议/主机/端口/用户名/密码、粘贴链接导入、测试（①端口连通 ②出口 IP ③muse.ai 可达 ④WebView 出口 IP，另含 SOCKS5 握手诊断）；密码只存钥匙串，保存时先写钥匙串失败回滚。代理不可用或强制代理无可用代理时页面被阻止、绝不改走直连（overlay 可重试/编辑代理）。数据仓标识由账号+代理指纹派生（无代理用账号 id），代理变更换新仓并在首次导航前迁移+校验 Cookie、成功后删旧仓；旧账号 JSON 的 `proxy` 字段兼容解码，损坏的代理痕迹按强制代理 fail-closed。注意：系统 SOCKS5 会在 CONNECT 中明文携带目标域名，某些网络路径会丢弃该形态（握手通、CONNECT 超时），此时测试①②④会如实报错且页面不直连。存储的代理痕迹只要有任一处损坏（结构化字段与 legacy 链接不一致、单独 username/port、forceProxy/proxyPort 类型损坏等）即按强制代理阻止加载；SOCKS5 账密超过 255 字节或有密码无用户名时保存被拦截并提示；代理指纹为钥匙串随机密钥的 HMAC（不落盘明文哈希，升级后数据仓标识轮换一次并自动迁移 Cookie）
 - 自动审批 L0/L1：关闭，或仅对当前账号自动点击权限审批卡片的允许类按钮（永不点击拒绝类）；更高档位因 iOS 后台限制不支持
 - 检查更新：查 GitHub Releases，有新版在设置页提示并跳转下载页
 - 任务面板（前台版）：设置中开启后，汇总已激活账号的待审核/进行中/空闲/未知状态与最近完成记录；后台不监测
 - 工作组（合并会话基础版）：2 个以上账号组成工作组，统一对话列表从成员页面抓取并持久登记；失效对话可见并可恢复；支持显式手动续聊（填入目标输入框，不自动发送）
-- 不包含额度用完自动切号或无感续聊（额度只读展示，见下）
+- 不包含额度用完自动切号或无感续聊（额度只读探针仅供群聊选号，见下）
 - 后退、前进、刷新、在 Safari 打开、加载进度条、下拉刷新
 - 下载到本机：http/https 附件与 muse.ai 页面生成的 blob/data 文件都保存到应用沙盒 `Documents/Downloads`（「文件 → 我的 iPhone → Muse Launcher → Downloads」可见），下载完成弹窗可导出副本到其他位置、清理旧下载或直接关闭；https 下载上限 512MB（声明长度预检 + 流式超限取消），blob/data 上限 32MB，超限与保存失败都会弹窗提示、不静默丢失
 - 液态玻璃（Liquid Glass，iOS 26+）：工具栏玻璃按钮（后退/前进/刷新固定左侧，其余横向滑动、两端渐隐）、浮动玻璃账号栏（圆形头像在胶囊内居中，未选中只显示头像，选中展开为头像+邮箱名并形变切换）、横幅与主要按钮玻璃化；设置中可关闭回退普通材质，iOS 17–25 自动使用材质回退
@@ -33,9 +34,10 @@
 
 - 多账号工作流：选参与账号与 Planner 账号并输入总任务，Planner 拆出子任务 DAG（确认/可编辑后执行），Worker 按依赖轮换派发、异号盲审（PASS/REWORK/REPLAN，重规划上限 3 次），能力熔断冷却 12 小时、毒丸节点隔离；每步超时停下给重试/跳过/终止/手动填写，汇总可复制分享，模板与运行历史可回看。执行期间须保持应用前台，切后台自动暂停；消息仅在用户显式启动后逐步发送，过程可见可取消
 
-- 1.5.7 (46) 功能包（入口克制：工具栏只加仪表盘与一个「工具」菜单，其余在设置/群聊内；重功能默认关或按需加载，不常驻扫描/定时器）：
+- 1.5.7 (47) 功能包（入口克制：工具栏只加一个「工具」菜单，其余在设置/群聊内；重功能默认关或按需加载，不常驻扫描/定时器）：
   - 桌面版网页开关（设置，默认关=移动版 Safari UA；切换刷新已打开页面）
-  - 账号仪表盘（工具栏仪表盘图标）：卡片网格看头像/登录状态/套餐/免费与额外额度，排序（手动/额度最高/名称）、应用为列表顺序、重命名、置顶、多选删除；额度为页面只读探针（仅当前账号、缓存 15 分钟内不重复扫、键盘弹出时不扫、仪表盘内可手动刷新已激活账号），读不到保留旧值
+  - 额度数据层（无独立界面）：页面只读探针仅当前账号、缓存 15 分钟内不重复扫、键盘弹出时不扫，读不到保留旧值；缓存供群聊未 @ 时按额度选号（无数据轮询）
+  - 代理健康自适应：每账号记录代理测试的协议/成功率/延迟（EWMA）/连续失败与失败类型（按端点隔离，不存密码与出口 IP）；失败时阻止/加载失败 overlay 给降级建议（如 SOCKS 域名 CONNECT 超时建议改 HTTPS CONNECT 入口或 IP 主机），绝不自动直连。账号切换预热按最近使用×代理健康排序，在空闲活页面槽位预热最可能切换的账号；低电量模式或单槽设备不预热
   - Cookie 工具（设置，当前账号）：JSON 数组/Netscape cookies.txt/原始 Cookie 头导入（预览、仅 muse.ai 域名、导入教程），走 CookieService 写入并读回校验，含会话 Cookie 时同步待恢复副本；纯 Cookie JSON 备份导出/导入（未加密，含登录凭证，界面有警告）
   - 群聊调度（工作组详情右上气泡图标）：@成员/@all 解析，并行/审查/接力（A2A）三种模式，FIFO 队列可暂停/取消；未 @ 时按额度选号（无额度数据轮询），审查者同样按额度挑。执行走既有填入+发送+校验机制并等回复，输入框有草稿时不覆盖。受活页面上限（1–2 个）约束，步骤串行执行，避免第三个成员页面把正在流式回复的页面回收掉
   - 未登录提示：当前账号确知未登录且不在登录页时显示提示卡（前往登录/稍后再说，按账号本会话记住关闭；未知状态不闪现）
@@ -55,21 +57,21 @@
 
 ## 云端编译
 
-仓库包含 XcodeGen 配置和 GitHub Actions 工作流。把项目推送到 GitHub 的 `main` 分支后，工作流会自动运行；也可以在 GitHub 的 **Actions** 页面手动运行 **Build unsigned IPA**。推送 `v*` 标签不会触发构建。当前版本 `1.5.7 (46)`，Bundle ID `com.misskey24.muselauncher`，最低 iOS 17.0。
+仓库包含 XcodeGen 配置和 GitHub Actions 工作流。把项目推送到 GitHub 的 `main` 分支后，工作流会自动运行；也可以在 GitHub 的 **Actions** 页面手动运行 **Build unsigned IPA**。推送 `v*` 标签不会触发构建。当前版本 `1.5.7 (47)`，Bundle ID `com.misskey24.muselauncher`，最低 iOS 17.0。
 
 工作流会：
 
-1. 先在 Linux 上跑 guard job。树内仍有源码 zip 时是解包前旧树：guard 把构建/发布 job **跳过**（`proceed=false`，整轮运行保持绿色，不再因 zip 与其他文件混合推送必红），旧源码不会构建/发布，等解包 workflow 提交新树后带 `expected_sha` 触发真正的构建。无 zip 时 guard 校验**文件集恰好等于 56 文件白名单**（跟踪文件、清单文件与 workflow 内硬编码清单三方一致，多一、少一、改名、含 `hidden/` 或符号链接都失败），直推 `main` 不能绕过清单；脚本执行位须在 git 里记为 `100755`；再跑结构化校验器 `Scripts/validate-swift-syntax.sh --structured .`（用 plist 解析器核对版本/Bundle ID/权限文案/文档类型、隐私清单类别与原因码的**确切配对**、双语 `InfoPlist.strings` 可解析且键集齐全、`Localization.swift` 全部键 zh/en 非空且格式符一致且被引用的键都有定义、图标 PNG 为 1024×1024 无 alpha、`project.yml`/`codemagic.yaml` 固定值、workflow action 全部钉死完整 commit SHA），不再靠 grep 子串蒙混（注释里提到键名、原因码配错类别都过不了）。解包触发的构建带 `expected_sha` 输入，guard 校验本次运行的提交恰好是解包刚推送的那个提交，`main` 在解包与触发之间被推进时直接失败、不会构建/发布别的树。推送 `v*` 标签不触发构建（只认 `main` 分支与手动触发），标签只能由 publish job 绑定本次构建提交创建/核对。
+1. 先在 Linux 上跑 guard job。树内仍有源码 zip 时是解包前旧树：guard 把构建/发布 job **跳过**（`proceed=false`，整轮运行保持绿色，不再因 zip 与其他文件混合推送必红），旧源码不会构建/发布，等解包 workflow 提交新树后带 `expected_sha` 触发真正的构建。无 zip 时 guard 校验**文件集恰好等于 57 文件白名单**（跟踪文件、清单文件与 workflow 内硬编码清单三方一致，多一、少一、改名、含 `hidden/` 或符号链接都失败），直推 `main` 不能绕过清单；脚本执行位须在 git 里记为 `100755`；再跑结构化校验器 `Scripts/validate-swift-syntax.sh --structured .`（用 plist 解析器核对版本/Bundle ID/权限文案/文档类型、隐私清单类别与原因码的**确切配对**、双语 `InfoPlist.strings` 可解析且键集齐全、`Localization.swift` 全部键 zh/en 非空且格式符一致且被引用的键都有定义、图标 PNG 为 1024×1024 无 alpha、`project.yml`/`codemagic.yaml` 固定值、workflow action 全部钉死完整 commit SHA），不再靠 grep 子串蒙混（注释里提到键名、原因码配错类别都过不了）。解包触发的构建带 `expected_sha` 输入，guard 校验本次运行的提交恰好是解包刚推送的那个提交，`main` 在解包与触发之间被推进时直接失败、不会构建/发布别的树。推送 `v*` 标签不触发构建（只认 `main` 分支与手动触发），标签只能由 publish job 绑定本次构建提交创建/核对。
 2. 发布构建只在 `macos-26` 上跑（液态玻璃 iOS 26 API 需要 Xcode 26 / iOS 26 SDK，`macos-15` 系列只有 Xcode 16、编不了，已移除）。Xcode **固定选 26.4**（`/Applications/Xcode_26.4.app`，镜像上实际为 26.4.1 时接受 26.4.1，`xcode-select` 后校验版本与 iOS 26.4 SDK，不符直接失败），不选「最新」——镜像默认升到 Xcode 27 时仍选 26.4，26.4 被镜像移除时明确失败而不是悄悄换工具链发布；升级 Xcode 须同步改 `build.yml`、`codemagic.yaml`、`project.yml` 的 `xcodeVersion` 与本文。XcodeGen **固定 2.49.1**（官方 release zip 下载并校验 SHA-256，不用版本漂移的 `brew install xcodegen`），根据 `project.yml` 生成 `MuseLauncher.xcodeproj` 后，用校验器结构化核对生成工程（`--pbx`：隐私清单/资产目录/`en.lproj`/`zh-Hans.lproj` 目录资源（或 XcodeGen 由其派生的 `InfoPlist.strings` 变体组）确实在 Copy Bundle Resources、全部 Swift 文件在 Sources、`knownRegions` 恰为 en 与 zh-Hans（`postGenCommand` 生成后钉死）、固定设置值无误），再核对 `xcodebuild -showBuildSettings` 的**解析后**设置值（`--build-settings`），并先跑静态校验（结构化检查 + Swift 语法解析），然后以 Release 配置构建未签名应用，构建时注入 `SOURCE_COMMIT=<本次提交 SHA>`。`project.yml` 里每项都显式写 `buildPhase`（源码 `sources`，`Assets.xcassets`、`PrivacyInfo.xcprivacy`、`en.lproj`、`zh-Hans.lproj` 目录为 `resources`（目录资源方式，不逐文件列 `InfoPlist.strings`）），不靠 XcodeGen 按扩展名猜测、字符串不会平铺到包根目录互相覆盖。`macos-26-intel` 是独立的非阻塞编译检查 job（同样固定 Xcode 26.4 / XcodeGen 2.49.1，`continue-on-error`、超时 25 分钟）：只验证 Intel 主机也能编过，不产 artifact、不在 publish 的依赖里，它失败、超时或排不到 runner 都不挡发布、也不把整轮运行标红。并发只串行 publish job（不串行整轮运行），Intel 或 mac runner 排队不会堵住下一轮发布。
-3. 校验 IPA（`Scripts/validate-swift-syntax.sh --ipa ... --expect-commit <SHA>`，构建、publish、Codemagic 共用同一实现）：恰好一个 `.app` 且顶层只有 `Payload`，版本 `1.5.7 (46)`、Bundle ID 不变、最低系统 17.0、仅 iPhone、图标名 `AppIcon` 且 `Assets.car` 已编译、文档类型 `.musecred` 声明完整、双语 `InfoPlist.strings` 在包内可解析且键集齐全、隐私清单三类原因码确切配对、可执行文件为 **thin arm64 Mach-O**（fat binary 直接拒绝）且 `LC_BUILD_VERSION` 最低系统 17.0/平台 iOS、无描述文件、无 zip 穿越/符号链接条目；包内 `Info.plist` 的 `MuseLauncherSourceCommit` 戳必须等于本次构建提交，同版本不同提交的旧 IPA 混不进来。publish 前对要发布的 artifact 再验一遍同样的深校验。
+3. 校验 IPA（`Scripts/validate-swift-syntax.sh --ipa ... --expect-commit <SHA>`，构建、publish、Codemagic 共用同一实现）：恰好一个 `.app` 且顶层只有 `Payload`，版本 `1.5.7 (47)`、Bundle ID 不变、最低系统 17.0、仅 iPhone、图标名 `AppIcon` 且 `Assets.car` 已编译、文档类型 `.musecred` 声明完整、双语 `InfoPlist.strings` 在包内可解析且键集齐全、隐私清单三类原因码确切配对、可执行文件为 **thin arm64 Mach-O**（fat binary 直接拒绝）且 `LC_BUILD_VERSION` 最低系统 17.0/平台 iOS、无描述文件、无 zip 穿越/符号链接条目；包内 `Info.plist` 的 `MuseLauncherSourceCommit` 戳必须等于本次构建提交，同版本不同提交的旧 IPA 混不进来。publish 前对要发布的 artifact 再验一遍同样的深校验。
 4. 打包为 `MuseLauncher-unsigned.ipa` 并生成 `MuseLauncher-unsigned.ipa.sha256` 校验文件，一起上传 Actions artifact `MuseLauncher-unsigned-ipa-macos-26-<完整提交SHA>`（保留 14 天）；同版本不同提交的手动构建靠 artifact 名、包内提交戳、sha256 三处区分，IPA 文件名本身保持稳定供 AltStore 使用。
-5. 只有一个 publish job 发布 Release，且只取 `macos-26` 那份 IPA（来源确定，不竞态），只在 `main` 上发布（其他分支手动触发只构建不发布）。publish 前再验一遍文件集=56 清单与 `expected_sha`。`v1.5.7` 标签绑定本次构建的提交：新标签用该提交创建，已有标签指向别的提交时直接失败、不会覆盖别人的 Release；上传前紧贴着无条件再解析一次标签（标签不存在时也查）：发布途中标签被新建/移动/删除都会停下重跑，不会把 IPA 挂到别人新建的标签上；标签查询的非 404 API 错误直接失败，不当作「无标签」。上传进行中的最后几秒内移动标签只能由发布后校验发现（`gh` 无 compare-and-swap 上传），不能预防；同一提交重跑才覆盖同名 IPA。Release 同时上传 `.ipa.sha256`，发布说明写明构建提交与 IPA sha256（覆盖已有 Release 时说明一并更新绑定新提交），发布后还核对 GitHub 报告的 asset digest 与已验 IPA 的 sha256 一致。要让新提交接管 `v1.5.7`，先手动移动/删除标签。不创建名为 `latest` 的标签（应用内检查更新走 GitHub 的 latest-release 接口，会解析到 `v1.5.7`；Release 若被改成草稿/预发布，publish 会失败提醒手动处理）。各 job 都有超时上限，checkout 不留凭据（`persist-credentials: false`），只有解包 job 因要推送解包提交而保留凭据。
+5. 只有一个 publish job 发布 Release，且只取 `macos-26` 那份 IPA（来源确定，不竞态），只在 `main` 上发布（其他分支手动触发只构建不发布）。publish 前再验一遍文件集=57 清单与 `expected_sha`。`v1.5.7` 标签绑定本次构建的提交：新标签用该提交创建，已有标签指向别的提交时直接失败、不会覆盖别人的 Release；上传前紧贴着无条件再解析一次标签（标签不存在时也查）：发布途中标签被新建/移动/删除都会停下重跑，不会把 IPA 挂到别人新建的标签上；标签查询的非 404 API 错误直接失败，不当作「无标签」。上传进行中的最后几秒内移动标签只能由发布后校验发现（`gh` 无 compare-and-swap 上传），不能预防；同一提交重跑才覆盖同名 IPA。Release 同时上传 `.ipa.sha256`，发布说明写明构建提交与 IPA sha256（覆盖已有 Release 时说明一并更新绑定新提交），发布后还核对 GitHub 报告的 asset digest 与已验 IPA 的 sha256 一致。要让新提交接管 `v1.5.7`，先手动移动/删除标签。不创建名为 `latest` 的标签（应用内检查更新走 GitHub 的 latest-release 接口，会解析到 `v1.5.7`；Release 若被改成草稿/预发布，publish 会失败提醒手动处理）。各 job 都有超时上限，checkout 不留凭据（`persist-credentials: false`），只有解包 job 因要推送解包提交而保留凭据。
 
-另有 Codemagic 工作流（`codemagic.yaml`，Xcode 固定 26.4 并校验实际版本与 iOS 26.4 SDK）可手动触发构建同一版本未签名 IPA，校验口径与 GitHub 一致且共用同一校验器：56 文件白名单、结构化校验、XcodeGen 2.49.1 固定版下载校验（HTTPS + SHA-256）、生成工程 `--pbx` 与解析后设置校验、注入当前提交戳、打包后 `--ipa --expect-commit` 深验；产物名为 `MuseLauncher-unsigned-<短提交SHA>.ipa` 并附 `.sha256`，同版本不同提交可区分；不发 GitHub Release。Codemagic 上树内仍有源码 zip 或 `hidden/` 时直接失败（手动触发不做跳过）。
+另有 Codemagic 工作流（`codemagic.yaml`，Xcode 固定 26.4 并校验实际版本与 iOS 26.4 SDK）可手动触发构建同一版本未签名 IPA，校验口径与 GitHub 一致且共用同一校验器：57 文件白名单、结构化校验、XcodeGen 2.49.1 固定版下载校验（HTTPS + SHA-256）、生成工程 `--pbx` 与解析后设置校验、注入当前提交戳、打包后 `--ipa --expect-commit` 深验；产物名为 `MuseLauncher-unsigned-<短提交SHA>.ipa` 并附 `.sha256`，同版本不同提交可区分；不发 GitHub Release。Codemagic 上树内仍有源码 zip 或 `hidden/` 时直接失败（手动触发不做跳过）。
 
 ### 源码 zip 打包与解包
 
-源码包只从**工作树**按清单打包，不要用 `git archive HEAD`（那是旧提交）、不要从暂存区打包（可能是半暂存的混合状态）、不要裸 `zip -r .`（会带构建垃圾）。HEAD、暂存区、工作树三者不一致时（`MM`/`AM`/未跟踪/未暂存删除、HEAD 或暂存区文件集不等于 56 清单），打包脚本**默认明确报错并逐项列出差异、拒绝打包**，避免把半暂存混合状态或旧树推上去编错版本或被 guard 拦；确实要按工作树打包推给旧 `main` 解包时，显式加 `--allow-diverged-worktree` 表示知情。打包前还会跑结构化校验器，写出的 zip 会复验清单顺序、CRC、脚本执行位与包内 plist/隐私配对。输出路径若指定，文件名必须恰好是 `MuseLauncher-1.5.7-source.zip`，且只能在仓库根目录或仓库外（不能写进仓库子目录或覆盖清单文件）。
+源码包只从**工作树**按清单打包，不要用 `git archive HEAD`（那是旧提交）、不要从暂存区打包（可能是半暂存的混合状态）、不要裸 `zip -r .`（会带构建垃圾）。HEAD、暂存区、工作树三者不一致时（`MM`/`AM`/未跟踪/未暂存删除、HEAD 或暂存区文件集不等于 57 清单），打包脚本**默认明确报错并逐项列出差异、拒绝打包**，避免把半暂存混合状态或旧树推上去编错版本或被 guard 拦；确实要按工作树打包推给旧 `main` 解包时，显式加 `--allow-diverged-worktree` 表示知情。打包前还会跑结构化校验器，写出的 zip 会复验清单顺序、CRC、脚本执行位与包内 plist/隐私配对。输出路径若指定，文件名必须恰好是 `MuseLauncher-1.5.7-source.zip`，且只能在仓库根目录或仓库外（不能写进仓库子目录或覆盖清单文件）。
 
 ```bash
 Scripts/package-source.sh --check                        # 只校验（含三方一致性门），不写 zip
@@ -77,9 +79,9 @@ Scripts/package-source.sh                                # 三方一致时生成
 Scripts/package-source.sh --allow-diverged-worktree      # 知情按工作树打包（zip 不等于 HEAD/暂存区）
 ```
 
-清单是 `Scripts/source-manifest.txt`（56 个文件）；未跟踪且不在清单里的文件会让打包直接失败，避免静默漏包。体积上限：zip ≤16MiB、解压总计 ≤64MiB、单文件 ≤8MiB、条目 ≤512，打包与解包两侧一致。
+清单是 `Scripts/source-manifest.txt`（57 个文件）；未跟踪且不在清单里的文件会让打包直接失败，避免静默漏包。体积上限：zip ≤16MiB、解压总计 ≤64MiB、单文件 ≤8MiB、条目 ≤512，打包与解包两侧一致。
 
-把 `MuseLauncher-1.5.7-source.zip` 推到 `main` 只触发解包工作流——只改 zip 的推送被构建工作流的 `paths-ignore` 跳过，zip 与其他文件一起推时构建工作流的 guard job 跳过构建/发布（整轮绿色、不再必红），旧源码不会抢先构建/发布。解包工作流只在 `main` 上运行，会拒绝：版本不恰好是 `1.5.7 (46)` 的包（旧包降级、新包冒名都拒）、清单 56 文件缺一或多一、顶层白名单外条目、构建垃圾（`*.ipa`/`*.zip`/`*.xcodeproj`/`build/` 等）、超体积上限、含符号链接/硬链接/特殊文件、绝对或 `..` 路径、大小写折叠后重名、以及 `hidden/` 条目。zip 里的 workflow 文件只作 diff 展示、不会被采用（令牌不能改 workflow）；workflow 有改动时先直接推送 workflow，再推源码 zip。解包在提交前用内嵌的结构化校验核对 zip 树的 plist/隐私配对/双语 strings/项目固定值——**不会执行 zip 里自带的脚本**（写令牌 job 里执行未受信代码等于交出令牌），脚本执行位若 zip 里丢了会在提交前修复为 `755`。解包后触发构建会重试 3 次，仍失败时明确报出手动触发方式（含 `expected_sha`），不会静默留下未构建的解包提交。解包提交（同时删除 zip 与 `hidden/`，提交前校验暂存树恰好等于 56 文件清单）后才自动触发上面的构建，并把解包提交的 SHA 作为 `expected_sha` 传给构建 workflow 绑定校验；若期间 `main` 被别人推进，解包会明确失败而不是强推，也不会为过期提交触发构建。增删文件时须同步更新 `Scripts/source-manifest.txt`、解包 workflow、构建 guard 与 `codemagic.yaml` 四处清单（workflow 先直推）。内部日志工具 `hidden/` 已移出仓库并写入 `.gitignore`，构建与 Codemagic 都会在树内出现 `hidden/` 时直接失败。
+把 `MuseLauncher-1.5.7-source.zip` 推到 `main` 只触发解包工作流——只改 zip 的推送被构建工作流的 `paths-ignore` 跳过，zip 与其他文件一起推时构建工作流的 guard job 跳过构建/发布（整轮绿色、不再必红），旧源码不会抢先构建/发布。解包工作流只在 `main` 上运行，会拒绝：版本不恰好是 `1.5.7 (47)` 的包（旧包降级、新包冒名都拒）、清单 57 文件缺一或多一、顶层白名单外条目、构建垃圾（`*.ipa`/`*.zip`/`*.xcodeproj`/`build/` 等）、超体积上限、含符号链接/硬链接/特殊文件、绝对或 `..` 路径、大小写折叠后重名、以及 `hidden/` 条目。zip 里的 workflow 文件只作 diff 展示、不会被采用（令牌不能改 workflow）；workflow 有改动时先直接推送 workflow，再推源码 zip。解包在提交前用内嵌的结构化校验核对 zip 树的 plist/隐私配对/双语 strings/项目固定值——**不会执行 zip 里自带的脚本**（写令牌 job 里执行未受信代码等于交出令牌），脚本执行位若 zip 里丢了会在提交前修复为 `755`。解包后触发构建会重试 3 次，仍失败时明确报出手动触发方式（含 `expected_sha`），不会静默留下未构建的解包提交。解包提交（同时删除 zip 与 `hidden/`，提交前校验暂存树恰好等于 57 文件清单）后才自动触发上面的构建，并把解包提交的 SHA 作为 `expected_sha` 传给构建 workflow 绑定校验；若期间 `main` 被别人推进，解包会明确失败而不是强推，也不会为过期提交触发构建。增删文件时须同步更新 `Scripts/source-manifest.txt`、解包 workflow、构建 guard 与 `codemagic.yaml` 四处清单（workflow 先直推）。内部日志工具 `hidden/` 已移出仓库并写入 `.gitignore`，构建与 Codemagic 都会在树内出现 `hidden/` 时直接失败。
 
 本地有 Mac 时也可以手动构建：
 
@@ -92,7 +94,7 @@ Scripts/validate-swift-syntax.sh   # 结构化校验 + Swift 语法解析（不�
 Scripts/validate-swift-syntax.sh --structured .   # 只跑结构化校验（无需 swiftc）
 ```
 
-**测试与并发口径**：本项目没有单元/UI 测试 target（新增文件会改变 56 文件清单），CI 门是结构化静态校验 + Swift 语法解析 + Release 编译 + 生成工程/IPA 深验，**不证明 iOS 17 运行时行为**（液态玻璃回退、并发时序等仍需真机验证）。严格并发设为 `targeted`（不是 `minimal`，也不是 `complete`）：`SWIFT_VERSION` 为 5.0，targeted 的发现只是警告、不会编不过；升到 `complete` 前须先有一轮警告清零的 CI 记录。手动本地构建不注入提交戳，包内 `MuseLauncherSourceCommit` 为空，与 CI 产物可区分。
+**测试与并发口径**：本项目没有单元/UI 测试 target（新增文件会改变 57 文件清单），CI 门是结构化静态校验 + Swift 语法解析 + Release 编译 + 生成工程/IPA 深验，**不证明 iOS 17 运行时行为**（液态玻璃回退、并发时序等仍需真机验证）。严格并发设为 `targeted`（不是 `minimal`，也不是 `complete`）：`SWIFT_VERSION` 为 5.0，targeted 的发现只是警告、不会编不过；升到 `complete` 前须先有一轮警告清零的 CI 记录。手动本地构建不注入提交戳，包内 `MuseLauncherSourceCommit` 为空，与 CI 产物可区分。
 
 **隐私原因码靠人工复核**：校验器只能核对类别与原因码的配对、并对已知 required-reason API 符号（UserDefaults、磁盘空间、文件时间戳、开机时间、活跃键盘）做静态绊线扫描，新符号出现会让 CI 失败提醒复核；它不能证明某个 API 的实际用途。新增此类 API 时须人工同步更新 `PrivacyInfo.xcprivacy`、校验器期望表与本文说明。
 
@@ -112,7 +114,7 @@ GitHub Actions 产出的是**未签名 IPA**，不能直接安装，需要先用
 ## 说明
 
 - Bundle ID：`com.misskey24.muselauncher`
-- 版本：`1.5.7 (46)`，最低 iOS 17.0，仅 iPhone
+- 版本：`1.5.7 (47)`，最低 iOS 17.0，仅 iPhone
 - `.musecred` 已在系统登记为本应用的文档类型（导出类型 `com.misskey24.musecred`，conforms to `public.data`，扩展名 `musecred`；`CFBundleDocumentTypes` 角色 Viewer、处理级别 Owner），可从「文件」打开导入。相机/麦克风/相册读取/相册保存（`NSPhotoLibraryAddUsageDescription`）四项权限文案在 `Info.plist`（中文默认）并提供简体中文与英文本地化（`zh-Hans.lproj` / `en.lproj` 的 `InfoPlist.strings`，五键齐全（含 `CFBundleDisplayName` 与四项权限））；不声明定位/通讯录/通知/局域网等未用权限。包内含 `PrivacyInfo.xcprivacy`（不追踪、不收集数据；声明 UserDefaults `CA92.1`、文件时间戳 `C617.1`、磁盘空间 `E174.1` 三类 required-reason API，磁盘空间用于写入/导入前检查剩余容量是否足够（`E174.1`；`85F4.1` 是向用户展示磁盘空间，本应用不做此用途、未声明））
 - 账号资料与设置保存在应用沙盒 `Application Support/accounts.json`（含备份文件），头像图片保存在 `Application Support/Avatars/`；网页登录数据由 WebKit 按账号隔离保存；待恢复的导入 Cookie 保存在系统钥匙串。旧版账号文件里已移除功能的字段在读取时忽略、下次写入时丢弃；旧版留下的轮换数据存储会在首次使用该账号时把 Cookie 迁回账号自身标识的存储并删除旧存储与映射，旧版钥匙串条目会在启动后清理。
 - 本项目与 Meta / muse.ai 官方无关，请遵守目标服务条款。

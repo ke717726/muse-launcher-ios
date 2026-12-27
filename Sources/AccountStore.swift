@@ -43,6 +43,11 @@ final class AccountStore: ObservableObject {
     /// Liquid Glass styling (iOS 26+). Default on; turning it off
     /// falls back to material surfaces everywhere.
     @Published private(set) var liquidGlassEnabled: Bool = true
+    /// Bumped whenever a proxy endpoint, password or forceProxy
+    /// flag changes, so the UI can tear down live web views built
+    /// with the old configuration. A forceProxy-only toggle must
+    /// still tear down a live direct page (fail closed).
+    @Published private(set) var proxyRevision: Int = 0
     @Published var recoveryNotice: String?
     @Published private(set) var loadFailure: String?
     @Published var saveError: String?
@@ -181,24 +186,6 @@ final class AccountStore: ObservableObject {
         // with the empty placeholder. That data-safety risk
         // outweighs shaving a bounded one-off parse at launch.
         load()
-        // One-time cleanup: credential items an older build
-        // stored per account for its removed network feature
-        // are no longer read by anything; delete them so the
-        // secrets do not linger in the Keychain until uninstall.
-        // Off the main actor (Keychain can stall launch); a
-        // failure simply retries next launch, and account
-        // deletion clears its own item too.
-        let loadedAccountIDs = accounts.map(\.id)
-        if !loadedAccountIDs.isEmpty {
-            Task.detached(priority: .utility) {
-                for accountID in loadedAccountIDs {
-                    KeychainHelper.delete(
-                        account: accountID.uuidString,
-                        service: "com.misskey24.muselauncher.proxy-passwords"
-                    )
-                }
-            }
-        }
         // B1/C5: refresh the cold-start snapshot from the
         // just-loaded state (also the upgrade path: the App
         // Intent entity query reads only this snapshot).
@@ -290,6 +277,12 @@ final class AccountStore: ObservableObject {
         var mergedThreadsRawFallback: String?
         var taskBoardEnabled: Bool
         var liquidGlassEnabled: Bool
+        /// Legacy embedded proxy passwords for accounts in this
+        /// state, migrated to the Keychain only in apply() --
+        /// parsing a backup/list_prev must never write
+        /// credentials for accounts that are not finally
+        /// adopted (deleted accounts, main record wins, ...).
+        var legacyProxyPasswords: [UUID: String] = [:]
     }
 
     private func persistLightweightCurrentID(_ id: UUID?) {
@@ -439,6 +432,9 @@ final class AccountStore: ObservableObject {
                     break
                 }
                 state.accounts.append(account)
+                if let password = candidate.legacyProxyPasswords[account.id] {
+                    state.legacyProxyPasswords[account.id] = password
+                }
                 state.missingAccountIDs.remove(account.id)
                 merged += 1
             }
@@ -522,6 +518,9 @@ final class AccountStore: ObservableObject {
         nextSeq = state.nextSeq
         themeMode = state.themeMode
         languageMode = state.languageMode
+        // After languageMode lands, so a failure message is in
+        // the stored language.
+        migrateLegacyProxyPasswords(state.legacyProxyPasswords)
         autoApproveLevel = state.autoApproveLevel
         lastUpdateCheckAt = state.lastUpdateCheckAt
         pendingListPrev = state.listPrev
@@ -561,8 +560,10 @@ final class AccountStore: ObservableObject {
         var hasUnrecoverableMissing = false
         var recoveredMissingAccounts = false
         var loadedAccounts: [Account]
+        var legacyProxyPasswords: [UUID: String] = [:]
 
         if var parsed = parseAccountList(listString) {
+            legacyProxyPasswords = parsed.legacyProxyPasswords
             skipped = parsed.skippedEntries
             // Incomplete main list: merge back only the accounts
             // provably missing from it (IDs in the raw list that
@@ -580,6 +581,10 @@ final class AccountStore: ObservableObject {
                         break
                     }
                     parsed.accounts.append(account)
+                    if let password = prevParsed
+                        .legacyProxyPasswords[account.id] {
+                        legacyProxyPasswords[account.id] = password
+                    }
                     parsed.missingAccountIDs.remove(account.id)
                     recoveredMissingAccounts = true
                 }
@@ -595,6 +600,7 @@ final class AccountStore: ObservableObject {
             // rollback is safe). Its own incompleteness, if any,
             // still freezes rotation via the flags below.
             loadedAccounts = recovered.accounts
+            legacyProxyPasswords = recovered.legacyProxyPasswords
             missingAccountIDs = recovered.missingAccountIDs
             hasUnrecoverableMissing = recovered.hasUnrecoverableMissing
             listCorrupt = listString
@@ -669,12 +675,20 @@ final class AccountStore: ObservableObject {
             workGroupsRawFallback: decodedGroups.rawFallback,
             mergedThreadsRawFallback: decodedThreads.rawFallback,
             taskBoardEnabled: root["taskBoardEnabled"] as? Bool ?? false,
-            liquidGlassEnabled: root["liquidGlassEnabled"] as? Bool ?? true
+            liquidGlassEnabled: root["liquidGlassEnabled"] as? Bool ?? true,
+            legacyProxyPasswords: legacyProxyPasswords.filter {
+                id, _ in loadedAccounts.contains { $0.id == id }
+            }
         )
     }
 
     private struct ParsedAccountList {
         var accounts: [Account] = []
+        /// Legacy embedded passwords for the adopted entries in
+        /// this parse only; the caller decides which of these
+        /// accounts are finally adopted before any Keychain
+        /// write happens (see apply()).
+        var legacyProxyPasswords: [UUID: String] = [:]
         var skippedEntries = false
         /// Raw IDs that were not adopted (invalid entry or past
         /// the cap); recoverable by ID from a backup.
@@ -720,6 +734,11 @@ final class AccountStore: ObservableObject {
                let name = object["name"] as? String,
                !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 adoptedRawByID[id] = object
+                let decodedProxy = Self.decodeStoredProxy(object)
+                if !decodedProxy.legacyPassword.isEmpty {
+                    parsed.legacyProxyPasswords[id] =
+                        decodedProxy.legacyPassword
+                }
                 if parsed.missingAccountIDs.remove(id) != nil {
                     // An earlier invalid copy of this account was
                     // dropped; its content is unrecoverable even
@@ -755,11 +774,10 @@ final class AccountStore: ObservableObject {
                         (object["colorHex"] as? String ?? AccountPalette.colors[0])
                             .prefix(16)
                     ),
-                    // Unknown keys in legacy records (fields
-                    // of removed features) are simply not read
-                    // here and drop out on the next write.
                     tags: Array((object["tags"] as? [String] ?? [])
-                        .prefix(20).map { String($0.prefix(32)) })
+                        .prefix(20).map { String($0.prefix(32)) }),
+                    proxySettings: decodedProxy.settings,
+                    forceProxy: decodedProxy.forceProxy
                 ))
                 continue
             }
@@ -784,6 +802,95 @@ final class AccountStore: ObservableObject {
             }
         }
         return parsed
+    }
+
+    /// Strictly-typed stored-proxy decode for one raw account
+    /// object, funnelling into the shared verdict
+    /// (ProxySettings.decodeStored) so this path and Account's
+    /// Codable init cannot drift. Type checks are exact: a
+    /// JSON true is not a port, a JSON 1 is not forceProxy, a
+    /// non-integral number is not a port, null is corruption,
+    /// not absence. Pure: no Keychain writes here (legacy
+    /// password migration happens in apply(), adopted only).
+    private static func decodeStoredProxy(
+        _ object: [String: Any]
+    ) -> StoredProxyDecoding {
+        func stringField(_ key: String) -> StoredProxyField<String> {
+            guard let raw = object[key] else { return .absent }
+            if let value = raw as? String { return .value(value) }
+            return .corrupt
+        }
+        func boolField(_ key: String) -> StoredProxyField<Bool> {
+            guard let raw = object[key] else { return .absent }
+            // NSNumber bridges both JSON booleans and numbers;
+            // only a real CFBoolean counts as a Bool.
+            guard CFGetTypeID(raw as CFTypeRef)
+                    == CFBooleanGetTypeID(),
+                  let number = raw as? NSNumber else {
+                return .corrupt
+            }
+            return .value(number.boolValue)
+        }
+        func intField(_ key: String) -> StoredProxyField<Int> {
+            guard let raw = object[key] else { return .absent }
+            guard CFGetTypeID(raw as CFTypeRef)
+                    != CFBooleanGetTypeID(),
+                  let number = raw as? NSNumber else {
+                return .corrupt
+            }
+            let double = number.doubleValue
+            guard double.isFinite, double == double.rounded(),
+                  double >= Double(Int.min),
+                  double <= Double(Int.max) else {
+                return .corrupt
+            }
+            return .value(number.intValue)
+        }
+        return ProxySettings.decodeStored(StoredProxyFields(
+            legacy: stringField("proxy"),
+            scheme: stringField("proxyScheme"),
+            host: stringField("proxyHost"),
+            port: intField("proxyPort"),
+            username: stringField("proxyUsername"),
+            forceProxy: boolField("forceProxy")
+        ))
+    }
+
+    /// Moves legacy embedded proxy passwords into the Keychain
+    /// for finally-adopted accounts only, and only into an
+    /// empty slot (a backup/list_prev password must never
+    /// overwrite a newer one). A failed write -- or an
+    /// unreadable slot we therefore cannot safely overwrite --
+    /// fails the account closed (forceProxy) with a visible
+    /// error instead of silently running without its
+    /// credential or going direct.
+    private func migrateLegacyProxyPasswords(
+        _ passwords: [UUID: String]
+    ) {
+        guard !passwords.isEmpty else { return }
+        var failed = false
+        for index in accounts.indices {
+            let id = accounts[index].id
+            guard let password = passwords[id], !password.isEmpty,
+                  accounts[index].proxySettings != nil else {
+                continue
+            }
+            switch ProxyCredentialStore.passwordState(for: id) {
+            case .present:
+                continue // newer Keychain value wins
+            case .absent:
+                if !ProxyCredentialStore.setPassword(password, for: id) {
+                    accounts[index].forceProxy = true
+                    failed = true
+                }
+            case .unreadable:
+                accounts[index].forceProxy = true
+                failed = true
+            }
+        }
+        if failed {
+            saveError = t("proxy_password_save_failed")
+        }
     }
 
     /// Tolerant per-entry decoders: one damaged group/thread
@@ -1008,7 +1115,7 @@ final class AccountStore: ObservableObject {
         includeListCorrupt: Bool = true
     ) -> (data: Data, list: String)? {
         let inner: [[String: Any]] = input.accounts.map { account in
-            let entry: [String: Any] = [
+            var entry: [String: Any] = [
                 "id": account.id.uuidString,
                 "seq": NSNumber(value: account.seq),
                 "name": account.name,
@@ -1019,8 +1126,17 @@ final class AccountStore: ObservableObject {
                 "avatarImageSource": account.avatarImageSource.rawValue,
                 "autoAvatarURLHash": account.autoAvatarURLHash ?? "",
                 "colorHex": account.colorHex,
+                // Sanitized URL only; password is in the Keychain.
+                "proxy": account.proxy,
+                "forceProxy": account.forceProxy,
                 "tags": account.tags
             ]
+            if let settings = account.proxySettings {
+                entry["proxyScheme"] = settings.scheme.rawValue
+                entry["proxyHost"] = settings.host
+                entry["proxyPort"] = NSNumber(value: settings.port)
+                entry["proxyUsername"] = settings.username
+            }
             return entry
         }
         guard let innerData = try? JSONSerialization.data(withJSONObject: inner),
@@ -1602,6 +1718,13 @@ final class AccountStore: ObservableObject {
 
     @discardableResult
     func addAccount(draft: AccountDraft) -> Account? {
+        // Store-level gate (the form also disables Save): an
+        // invalid proxy -- including a SOCKS5 credential that
+        // can never authenticate -- is never persisted.
+        guard draft.proxyIsValid else {
+            saveError = t("proxy_invalid")
+            return nil
+        }
         // Empty name field = automatic: default name for storage, the
         // detected email/phone takes over the display after sign-in.
         let customName = draft.trimmedName
@@ -1613,7 +1736,9 @@ final class AccountStore: ObservableObject {
             nameIsCustom: !customName.isEmpty,
             avatarText: String(draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)),
             colorHex: draft.colorHex,
-            tags: draft.parsedTags
+            tags: draft.parsedTags,
+            proxySettings: draft.draftProxySettings,
+            forceProxy: draft.forceProxy
         )
         if let imageData = draft.newAvatarImageData {
             account.avatarImageFileName = saveAvatarImage(
@@ -1626,19 +1751,40 @@ final class AccountStore: ObservableObject {
             account.avatarImageSource = .custom
             account.autoAvatarURLHash = nil
         }
-        var candidate = accounts
-        candidate.append(account)
-        guard commit(accounts: candidate, selectedID: account.id, nextSeq: min(nextSeq + 1, Self.maxSeq)) else {
+        // Keychain first, config second (same rule as
+        // updateAccount): committing the proxy endpoint before
+        // the password lands -- or keeping the account when the
+        // password write fails -- leaves a persisted account
+        // whose proxy silently runs without its credential.
+        let newPassword = draft.proxyEnabled ? draft.proxyPassword : ""
+        guard ProxyCredentialStore.setPassword(
+            newPassword, for: account.id
+        ) else {
+            saveError = t("proxy_password_save_failed")
             if let fileName = account.avatarImageFileName {
                 deleteAvatarImage(fileName: fileName)
             }
             return nil
         }
+        var candidate = accounts
+        candidate.append(account)
+        guard commit(accounts: candidate, selectedID: account.id, nextSeq: min(nextSeq + 1, Self.maxSeq)) else {
+            ProxyCredentialStore.clearPassword(for: account.id)
+            if let fileName = account.avatarImageFileName {
+                deleteAvatarImage(fileName: fileName)
+            }
+            return nil
+        }
+        proxyRevision += 1
         return account
     }
 
     @discardableResult
     func updateAccount(draft: AccountDraft) -> Bool {
+        guard draft.proxyIsValid else {
+            saveError = t("proxy_invalid")
+            return false
+        }
         guard let id = draft.id,
               let index = accounts.firstIndex(where: { $0.id == id }) else {
             return false
@@ -1660,6 +1806,11 @@ final class AccountStore: ObservableObject {
         )
         account.colorHex = draft.colorHex
         account.tags = draft.parsedTags
+        let oldProxySettings = account.proxySettings
+        let oldForceProxy = account.forceProxy
+        let oldProxyPassword = ProxyCredentialStore.password(for: id)
+        account.proxySettings = draft.draftProxySettings
+        account.forceProxy = draft.forceProxy
 
         var newFileName: String?
         if let imageData = draft.newAvatarImageData {
@@ -1688,7 +1839,33 @@ final class AccountStore: ObservableObject {
         }
         candidate[index] = account
 
+        // Keychain first, config second: persisting the new
+        // proxy host while the Keychain still holds the old
+        // password would pair (and send) the old password to
+        // the new host on the next web-view rebuild, or after a
+        // kill in between. If the password cannot be written,
+        // nothing is persisted and the old pair stays intact.
+        let newPassword = draft.proxyEnabled ? draft.proxyPassword : ""
+        let passwordChanged = oldProxyPassword != newPassword
+        if passwordChanged,
+           !ProxyCredentialStore.setPassword(newPassword, for: id) {
+            saveError = t("proxy_password_save_failed")
+            if let newFileName {
+                deleteAvatarImage(fileName: newFileName)
+            }
+            return false
+        }
         guard commit(accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq) else {
+            // Roll the Keychain back so it matches the config
+            // still on disk. If even that fails, surface it
+            // instead of silently pairing the new password
+            // with the old host.
+            if passwordChanged,
+               !ProxyCredentialStore.setPassword(
+                   oldProxyPassword, for: id
+               ) {
+                saveError = t("proxy_password_save_failed")
+            }
             if let newFileName {
                 deleteAvatarImage(fileName: newFileName)
             }
@@ -1697,6 +1874,11 @@ final class AccountStore: ObservableObject {
         // Clean up the replaced/removed image only after a successful save.
         if let old = draft.existingAvatarImageFileName, old != account.avatarImageFileName {
             deleteAvatarImage(fileName: old)
+        }
+        if oldProxySettings != account.proxySettings
+            || passwordChanged
+            || oldForceProxy != account.forceProxy {
+            proxyRevision += 1
         }
         return true
     }
@@ -1736,17 +1918,18 @@ final class AccountStore: ObservableObject {
         ) else {
             return false
         }
+        // Tombstone first: any in-flight cookie migration for
+        // this account must now abort without touching the
+        // store mapping or resurrecting a deleted store.
+        CookieService.markAccountDeleted(id)
+        ProxyHealthStore.purge(accountID: id)
         loginStates.removeValue(forKey: id)
         // Surface credential-cleanup failures instead of silently
-        // leaving session cookies in the Keychain for a deleted
-        // account. The legacy credential item an older build may
-        // have stored for this account is cleared too.
+        // leaving session cookies / the proxy password in the
+        // Keychain for a deleted account.
         let pendingCleared = CredentialService.clearPendingCookies(for: id)
-        let legacyCleared = KeychainHelper.delete(
-            account: id.uuidString,
-            service: "com.misskey24.muselauncher.proxy-passwords"
-        )
-        if !pendingCleared || !legacyCleared {
+        let passwordCleared = ProxyCredentialStore.setPassword("", for: id)
+        if !pendingCleared || !passwordCleared {
             saveError = t("save_failed")
         }
         if let fileName = removed.avatarImageFileName {
@@ -1772,27 +1955,36 @@ final class AccountStore: ObservableObject {
                     backgroundTask = .invalid
                 }
             }
-            // An account an older build left on a rotated store
-            // identifier has data in both stores; remove both,
-            // then the legacy mapping and cache record.
-            let legacyID = CookieService.legacyIdentifier(for: id)
-            CookieService.clearLegacyIdentifier(for: id)
+            // A proxied account lives on a fingerprint-derived
+            // store identifier; remove it and the base store,
+            // then the mapping and cache record.
+            let rotatedID = CookieService.currentIdentifier(for: id)
+            CookieService.clearCurrentIdentifier(for: id)
             UserDefaults.standard.removeObject(
                 forKey: "ml.networkCacheClearedFingerprint.\(id.uuidString)"
             )
-            var removed = false
-            for attempt in 0..<8 {
+            // First attempt runs on CookieService's serial copy
+            // chain: a migration copy enqueued before the
+            // deletion finishes/aborts (tombstone) before the
+            // stores are removed, and one enqueued after sees
+            // the tombstone and writes nothing. Retries can go
+            // direct -- the tombstone already fences new copies.
+            var removed = await CookieService
+                .removeStoresAfterPendingCopies(
+                    identifiers: rotatedID != id
+                        ? [id, rotatedID] : [id]
+                )
+            for attempt in 0..<7 where !removed {
                 do {
                     try await WKWebsiteDataStore.remove(forIdentifier: id)
-                    if let legacyID, legacyID != id {
+                    if rotatedID != id {
                         try await WKWebsiteDataStore.remove(
-                            forIdentifier: legacyID
+                            forIdentifier: rotatedID
                         )
                     }
                     removed = true
-                    break
                 } catch {
-                    if attempt < 7 {
+                    if attempt < 6 {
                         try? await Task.sleep(nanoseconds: 250_000_000)
                     }
                 }
@@ -1819,29 +2011,6 @@ final class AccountStore: ObservableObject {
         )
     }
 
-    /// Single-commit reorder to an exact id order (dashboard
-    /// applyOrder): one serialize/rotate/fsync instead of N-1
-    /// move commits, and all-or-nothing on failure.
-    @discardableResult
-    func reorderAccounts(orderedIDs: [UUID]) -> Bool {
-        guard orderedIDs.count == accounts.count,
-              Set(orderedIDs) == Set(accounts.map(\.id)) else {
-            return false
-        }
-        let byID = Dictionary(
-            accounts.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let candidate = orderedIDs.compactMap { byID[$0] }
-        guard candidate.count == accounts.count else { return false }
-        if candidate == accounts { return true }
-        return commit(
-            accounts: candidate,
-            selectedID: selectedAccountID,
-            nextSeq: nextSeq
-        )
-    }
-
     /// Appends imported accounts with fresh IDs; never overwrites existing
     /// accounts and keeps the current selection (unless the list was empty).
     func importAccounts(_ imported: [CredentialService.ImportedAccount]) -> [Account] {
@@ -1860,9 +2029,15 @@ final class AccountStore: ObservableObject {
         var created: [Account] = []
         var seq = nextSeq
         var writtenFiles: [String] = []
+        var importedPasswords: [(UUID, String)] = []
+        var sawInvalidProxy = false
 
         for item in imported.prefix(200) {
             let archive = item.archive
+            let parsedProxy = ProxySettings.parse(archive.proxy)
+            if parsedProxy == nil, !archive.proxy.isEmpty {
+                sawInvalidProxy = true
+            }
             // Archive names/tags may be far larger than the local
             // caps (validator allows 1024/100x256); clip to local
             // limits so imports cannot bloat accounts.json toward
@@ -1884,8 +2059,16 @@ final class AccountStore: ObservableObject {
                 colorHex: AccountPalette.colors[candidate.count % AccountPalette.colors.count],
                 tags: Array(archive.tags.prefix(20).map {
                     String($0.prefix(32))
-                })
+                }),
+                proxySettings: parsedProxy?.settings,
+                forceProxy: archive.forceProxy
+                    || (parsedProxy == nil && !archive.proxy.isEmpty)
             )
+            if let parsedProxy, parsedProxy.settings != nil {
+                importedPasswords.append(
+                    (account.id, parsedProxy.password)
+                )
+            }
             seq = min(seq + 1, Self.maxSeq)
             if let imageData = item.avatarImageData, imageData.count <= 5 * 1024 * 1024 {
                 let ext = archive.avatarExtension
@@ -1908,10 +2091,39 @@ final class AccountStore: ObservableObject {
             created.append(account)
         }
 
+        // Keychain first, config second (same rule as
+        // updateAccount): if any imported proxy password cannot
+        // be stored, abort the whole import before committing,
+        // rather than persisting accounts whose proxies run
+        // without their credentials. Roll back every
+        // password/avatar written so far on any failure.
+        var writtenPasswordIDs: [UUID] = []
+        for (accountID, password) in importedPasswords {
+            guard ProxyCredentialStore.setPassword(
+                password, for: accountID
+            ) else {
+                writtenPasswordIDs.forEach {
+                    ProxyCredentialStore.clearPassword(for: $0)
+                }
+                writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
+                saveError = t("proxy_password_save_failed")
+                return []
+            }
+            writtenPasswordIDs.append(accountID)
+        }
         let selection = selectedAccountID ?? created.first?.id
         guard commit(accounts: candidate, selectedID: selection, nextSeq: seq) else {
+            writtenPasswordIDs.forEach {
+                ProxyCredentialStore.clearPassword(for: $0)
+            }
             writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
             return []
+        }
+        if sawInvalidProxy {
+            saveError = t("proxy_invalid_imported")
+        }
+        if !importedPasswords.isEmpty {
+            proxyRevision += 1
         }
         return created
     }

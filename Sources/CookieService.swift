@@ -12,116 +12,80 @@ import WebKit
 enum CookieService {
     static let sessionCookieName = "hatch_sess"
 
-    /// The account's own id is its stable data-store identifier.
-    /// Older builds could instead point an account at a rotated,
-    /// fingerprint-derived identifier persisted under
-    /// `ml.dataStoreID.<uuid>`; when that legacy mapping exists,
-    /// `migrateLegacyStoreIfNeeded` copies the cookies back into
-    /// the account.id store once, then deletes the mapping and
-    /// the old store. Every cookie reader/writer resolves
-    /// through that migration first, so no caller can talk to
-    /// the wrong store during the transition.
-    private static func legacyIdentifierKey(for accountID: UUID) -> String {
+    /// Persisted data-store identifier per account. A direct
+    /// account runs on its own id; a proxied account runs on a
+    /// fingerprint-derived identifier (see
+    /// WebViewStore.makeWebView): stable across launches while
+    /// the proxy configuration is unchanged, rotated only when
+    /// the proxy fingerprint changes, with cookies migrated
+    /// from the previous store before the first navigation and
+    /// the old store deleted after a verified copy. The
+    /// mapping is only rewritten after that verified copy, so
+    /// until then it still points at the store holding the
+    /// session. Every cookie reader/writer must resolve
+    /// through this mapping or it would talk to the wrong
+    /// store. No mapping (or a mapping equal to the account
+    /// id) means the account.id store.
+    private static func identifierKey(for accountID: UUID) -> String {
         "ml.dataStoreID.\(accountID.uuidString)"
     }
 
-    static func legacyIdentifier(for accountID: UUID) -> UUID? {
+    static func currentIdentifier(for accountID: UUID) -> UUID {
         guard let raw = UserDefaults.standard.string(
-            forKey: legacyIdentifierKey(for: accountID)
-        ) else {
-            return nil
+            forKey: identifierKey(for: accountID)
+        ), let identifier = UUID(uuidString: raw) else {
+            return accountID
         }
-        return UUID(uuidString: raw)
+        return identifier
     }
 
-    static func clearLegacyIdentifier(for accountID: UUID) {
-        UserDefaults.standard.removeObject(
-            forKey: legacyIdentifierKey(for: accountID)
-        )
-    }
-
-    /// In-flight legacy migrations, so concurrent cookie
-    /// readers share one copy instead of racing two copies
-    /// (the first deletes the old store; a second copy could
-    /// then read emptiness over the migrated session).
-    @MainActor private static var legacyMigrationTasks:
-        [UUID: (token: UUID, task: Task<Bool, Never>)] = [:]
-
-    /// One-time cookie migration from a legacy rotated store
-    /// back to the account.id store. True when no migration is
-    /// needed or it completed (mapping and old store deleted);
-    /// false when the copy could not be verified -- the mapping
-    /// is kept so the next access retries instead of losing the
-    /// session, and callers fall back to the legacy store
-    /// meanwhile (see resolvedIdentifier).
+    /// Accounts deleted this launch. A migration task that
+    /// outlives its account must not rewrite the mapping,
+    /// copy cookies into a fresh store, or otherwise resurrect
+    /// deleted data. Account UUIDs are never reused, so the
+    /// tombstone is permanent for the process; across launches
+    /// the mapping was already cleared by the deletion.
     @MainActor
-    static func migrateLegacyStoreIfNeeded(
-        for accountID: UUID
-    ) async -> Bool {
-        if let existing = legacyMigrationTasks[accountID] {
-            return await existing.task.value
-        }
-        guard let legacy = legacyIdentifier(for: accountID) else {
-            return true
-        }
-        if legacy == accountID {
-            clearLegacyIdentifier(for: accountID)
-            clearLegacyCacheRecord(for: accountID)
-            return true
-        }
-        let task = Task { @MainActor in
-            let copied = await copyCookies(
-                from: legacy, to: accountID
+    private static var deletedAccountIDs: Set<UUID> = []
+
+    @MainActor
+    static func markAccountDeleted(_ accountID: UUID) {
+        deletedAccountIDs.insert(accountID)
+    }
+
+    @MainActor
+    static func isAccountDeleted(_ accountID: UUID) -> Bool {
+        deletedAccountIDs.contains(accountID)
+    }
+
+    @MainActor
+    static func setCurrentIdentifier(
+        _ identifier: UUID, for accountID: UUID
+    ) {
+        // A stale migration finishing after deletion must not
+        // resurrect the mapping the deletion cleared.
+        guard !deletedAccountIDs.contains(accountID) else { return }
+        if identifier == accountID {
+            clearCurrentIdentifier(for: accountID)
+        } else {
+            UserDefaults.standard.set(
+                identifier.uuidString,
+                forKey: identifierKey(for: accountID)
             )
-            guard copied else { return false }
-            // Mapping first, deletion second: a crash between
-            // them leaves an orphan store, never a lost session.
-            clearLegacyIdentifier(for: accountID)
-            clearLegacyCacheRecord(for: accountID)
-            await removeStore(identifier: legacy)
-            return true
         }
-        let token = UUID()
-        legacyMigrationTasks[accountID] = (token: token, task: task)
-        let result = await task.value
-        // Token compare: only clear our own entry. If a newer
-        // migration was registered after ours finished (failed
-        // copy, immediate retry by another caller), clearing
-        // unconditionally would drop its dedupe entry and let a
-        // third caller start a parallel copy.
-        if legacyMigrationTasks[accountID]?.token == token {
-            legacyMigrationTasks[accountID] = nil
-        }
-        return result
     }
 
-    /// Drops the per-account network-cache purge record older
-    /// builds kept alongside the rotated store; nothing reads
-    /// it any more.
-    private static func clearLegacyCacheRecord(for accountID: UUID) {
+    static func clearCurrentIdentifier(for accountID: UUID) {
         UserDefaults.standard.removeObject(
-            forKey: "ml.networkCacheClearedFingerprint.\(accountID.uuidString)"
+            forKey: identifierKey(for: accountID)
         )
-    }
-
-    /// Store identifier a cookie reader/writer must use: always
-    /// account.id, the same store the account's web view uses.
-    /// Migration is attempted first; if it fails, navigation is
-    /// blocked by WebViewStore with a retry prompt, and cookie
-    /// access stays on account.id rather than forking the
-    /// session by reading/writing the legacy store while the
-    /// page uses account.id.
-    @MainActor
-    private static func resolvedIdentifier(
-        for accountID: UUID
-    ) async -> UUID {
-        _ = await migrateLegacyStoreIfNeeded(for: accountID)
-        return accountID
     }
 
     @MainActor
     static func dataStore(for accountID: UUID) -> WKWebsiteDataStore {
-        WKWebsiteDataStore(forIdentifier: accountID)
+        WKWebsiteDataStore(
+            forIdentifier: currentIdentifier(for: accountID)
+        )
     }
 
     @MainActor
@@ -134,64 +98,178 @@ enum CookieService {
         }
     }
 
+    /// Serial chain for every cookie copy / store removal.
+    /// Two migrations for the same account (rebuild while the
+    /// old task is still copying) must never interleave: the
+    /// first deletes the source store, the second would read
+    /// emptiness and "succeed" over the session. Deletion
+    /// removal joins the same chain for the same reason.
+    @MainActor
+    private static var copyChainTail: Task<Void, Never>?
+
+    @MainActor
+    private static func enqueueSerialized<T>(
+        _ work: @escaping @MainActor () async -> T
+    ) async -> T {
+        let previous = copyChainTail
+        let task = Task { @MainActor in
+            await previous?.value
+            return await work()
+        }
+        copyChainTail = Task { @MainActor in _ = await task.value }
+        return await task.value
+    }
+
     /// Copies every cookie from one store to another and
     /// verifies by reading the target back: every source
     /// cookie must be present in the target under the same
     /// identity (name/domain/path) with the same value.
-    /// True when the old store was empty or that full
-    /// read-back matches; false means the copy cannot be
-    /// trusted (a partial copy must never pass just because
-    /// the target is non-empty) and the old
-    /// store must be kept (mapping left pointing at it, so
-    /// the next launch retries instead of losing the
-    /// session). Deletion is separate: callers clear the
-    /// persisted legacy mapping first, then remove the old
-    /// store, so a crash in between never orphans the session.
+    /// Expired cookies are filtered out (copying them is at
+    /// best useless, and a target store may drop them on
+    /// write, which would fail read-back forever) and
+    /// duplicates collapse to the latest-expiring copy.
+    /// An empty source counts as success ONLY when no cookies
+    /// were expected (`expectSourceCookies` false): a source
+    /// that should hold a session but reads empty (deleted by
+    /// a racing task, store lost) is a failure, so the caller
+    /// keeps the mapping and blocks instead of forking the
+    /// session into an empty store. A source whose cookies
+    /// are all expired is a genuine nothing-to-migrate.
+    /// Serialized on the copy chain; aborts without writing
+    /// when the account was deleted before or during the copy.
+    /// Deletion is separate: callers clear the persisted
+    /// mapping first, then remove the old store, so a crash in
+    /// between never orphans the session.
     @MainActor
-    static func copyCookies(from oldID: UUID, to newID: UUID) async -> Bool {
+    static func copyCookies(
+        from oldID: UUID, to newID: UUID,
+        forAccount accountID: UUID? = nil,
+        expectSourceCookies: Bool = false
+    ) async -> Bool {
         guard oldID != newID else { return true }
-        let cookies = await allCookies(inStore: oldID)
-        if cookies.isEmpty { return true }
-        let store = WKWebsiteDataStore(forIdentifier: newID).httpCookieStore
-        for cookie in cookies {
-            await withCheckedContinuation {
-                (continuation: CheckedContinuation<Void, Never>) in
-                store.setCookie(cookie) { continuation.resume() }
+        return await enqueueSerialized {
+            if let accountID, deletedAccountIDs.contains(accountID) {
+                return false
+            }
+            let rawCookies = await allCookies(inStore: oldID)
+            if rawCookies.isEmpty {
+                return !expectSourceCookies
+            }
+            let now = Date()
+            struct CookieIdentity: Hashable {
+                var name: String
+                var domain: String
+                var path: String
+            }
+            func identity(of cookie: HTTPCookie) -> CookieIdentity {
+                CookieIdentity(
+                    name: cookie.name,
+                    domain: cookie.domain.lowercased(),
+                    path: cookie.path
+                )
+            }
+            var byIdentity: [CookieIdentity: HTTPCookie] = [:]
+            for cookie in rawCookies {
+                if let expires = cookie.expiresDate, expires <= now {
+                    continue
+                }
+                let key = identity(of: cookie)
+                if let existing = byIdentity[key] {
+                    // Keep the later-expiring duplicate; a
+                    // session cookie (no expiry) loses to a
+                    // persistent one.
+                    let existingExpiry = existing.expiresDate
+                        ?? .distantPast
+                    let newExpiry = cookie.expiresDate ?? .distantPast
+                    if newExpiry < existingExpiry { continue }
+                }
+                byIdentity[key] = cookie
+            }
+            let cookies = Array(byIdentity.values)
+            if cookies.isEmpty {
+                // Source held only expired cookies: nothing
+                // usable to migrate, not a lost session.
+                return true
+            }
+            let store = WKWebsiteDataStore(
+                forIdentifier: newID
+            ).httpCookieStore
+            for cookie in cookies {
+                if let accountID,
+                   deletedAccountIDs.contains(accountID) {
+                    return false
+                }
+                await withCheckedContinuation {
+                    (continuation: CheckedContinuation<Void, Never>) in
+                    store.setCookie(cookie) { continuation.resume() }
+                }
+            }
+            if let accountID, deletedAccountIDs.contains(accountID) {
+                return false
+            }
+            struct CookieIdentityValue: Hashable {
+                var name: String
+                var domain: String
+                var path: String
+                var value: String
+            }
+            func identityValue(
+                of cookie: HTTPCookie
+            ) -> CookieIdentityValue {
+                CookieIdentityValue(
+                    name: cookie.name,
+                    domain: cookie.domain.lowercased(),
+                    path: cookie.path,
+                    value: cookie.value
+                )
+            }
+            let readBack = Set(
+                (await allCookies(inStore: newID))
+                    .map(identityValue(of:))
+            )
+            return cookies.allSatisfy {
+                readBack.contains(identityValue(of: $0))
             }
         }
-        struct CookieIdentityValue: Hashable {
-            var name: String
-            var domain: String
-            var path: String
-            var value: String
-        }
-        func identityValue(of cookie: HTTPCookie) -> CookieIdentityValue {
-            CookieIdentityValue(
-                name: cookie.name,
-                domain: cookie.domain.lowercased(),
-                path: cookie.path,
-                value: cookie.value
-            )
-        }
-        let readBack = Set(
-            (await allCookies(inStore: newID)).map(identityValue(of:))
-        )
-        return cookies.allSatisfy { readBack.contains(identityValue(of: $0)) }
     }
 
     @MainActor
     static func removeStore(identifier: UUID) async {
-        await withCheckedContinuation {
-            (continuation: CheckedContinuation<Void, Never>) in
-            WKWebsiteDataStore.remove(forIdentifier: identifier) { _ in
-                continuation.resume()
+        await enqueueSerialized {
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<Void, Never>) in
+                WKWebsiteDataStore.remove(
+                    forIdentifier: identifier
+                ) { _ in
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    /// Account-deletion store removal on the copy chain (see
+    /// copyChainTail). True when every store was removed.
+    @MainActor
+    static func removeStoresAfterPendingCopies(
+        identifiers: [UUID]
+    ) async -> Bool {
+        await enqueueSerialized {
+            do {
+                for identifier in identifiers {
+                    try await WKWebsiteDataStore.remove(
+                        forIdentifier: identifier
+                    )
+                }
+                return true
+            } catch {
+                return false
             }
         }
     }
 
     @MainActor
     static func allCookies(for accountID: UUID) async -> [HTTPCookie] {
-        let identifier = await resolvedIdentifier(for: accountID)
+        let identifier = currentIdentifier(for: accountID)
         let store = WKWebsiteDataStore(
             forIdentifier: identifier
         ).httpCookieStore
@@ -204,7 +282,7 @@ enum CookieService {
 
     @MainActor
     static func setCookie(_ cookie: HTTPCookie, for accountID: UUID) async {
-        let identifier = await resolvedIdentifier(for: accountID)
+        let identifier = currentIdentifier(for: accountID)
         let store = WKWebsiteDataStore(
             forIdentifier: identifier
         ).httpCookieStore

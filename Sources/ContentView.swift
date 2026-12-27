@@ -226,8 +226,9 @@ struct ContentView: View {
                         // quota is missing/stale (>15 min), never
                         // under the keyboard, and serially after
                         // the identity/avatar probes above.
-                        // Dashboard manual refresh covers the
-                        // other activated accounts.
+                        // Group-chat picking reads this cache;
+                        // accounts never opened keep unknown
+                        // quota and fall back to round-robin.
                         guard store.selectedAccountID == accountID,
                               !KeyboardActivityCenter.shared
                                   .isBusyForPageWork,
@@ -384,6 +385,18 @@ struct ContentView: View {
                         if scenePhase == .active { probeIdentity(accountID: selectedID) }
                     }
                 }
+            }
+            .onChange(of: accountStore.proxyRevision) { _, _ in
+                // Proxy endpoint/password/forceProxy changed:
+                // tear down stale non-selected live pages
+                // immediately (they must not keep loading under
+                // the old configuration), then webView(for:)
+                // rebuilds the selected account if its
+                // fingerprint differs.
+                webViewStore.invalidateStaleProxyWebViews(
+                    accounts: accountStore.accounts
+                )
+                ensureActivatedWebViews()
             }
             .task(id: accountStore.taskBoardEnabled) {
                 // Foreground-only task-board polling. Single owner:
@@ -709,20 +722,6 @@ struct ContentView: View {
                     .glassIconButton()
                     .accessibilityLabel(accountStore.t("account_list"))
 
-                    // A2/A6 dashboard (quota, sort, rename,
-                    // multi-select delete).
-                    Button {
-                        sheetState.showingDashboard = true
-                    } label: {
-                        toolbarIcon(
-                            "gauge.with.dots.needle.67percent"
-                        )
-                    }
-                    .glassIconButton()
-                    .accessibilityLabel(
-                        accountStore.t("dashboard_title")
-                    )
-
                     // C1/C3/B8 in ONE tools menu: the toolbar
                     // strip already carries the core actions, so
                     // find/bookmarks/drafts share a single entry
@@ -878,7 +877,8 @@ struct ContentView: View {
                     BrowserWebView(webView: webView,
                                    isActive: account.id == accountStore.selectedAccountID)
                         // Identity follows the WKWebView instance:
-                        // a rebuild (blocked retry, eviction)
+                        // a rebuild (blocked retry, proxy edit,
+                        // eviction)
                         // must remount the representable
                         // so the replacement enters the view tree
                         // instead of the detached old page staying
@@ -899,18 +899,37 @@ struct ContentView: View {
         .overlay {
             if let account = selectedAccount,
                let blockedReason = webViewStore.loadBlockedReasons[account.id] {
-                // First load was withheld fail-closed
-                // (pending-cookie cleanup failure): say why
-                // instead of showing a silent blank page.
+                // First load was withheld fail-closed (unusable
+                // proxy / pending-cookie cleanup / migration):
+                // say why instead of showing a silent blank page.
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle").font(.largeTitle)
                     Text(accountStore.t(blockedReason.localizationKey))
                         .font(.subheadline)
                         .multilineTextAlignment(.center)
-                    Button(accountStore.t("retry")) {
-                        _ = webViewStore.rebuildWebView(for: account)
+                    // Adaptive degradation advice from the
+                    // recorded proxy-health failure kind (e.g.
+                    // SOCKS domain CONNECT timeout -> HTTPS
+                    // CONNECT entry). Advice only: loading
+                    // stays blocked, never direct.
+                    if blockedReason == .proxyUnusable,
+                       let suggestionKey = ProxyHealthStore
+                           .suggestionLocalizationKey(for: account) {
+                        Text(accountStore.t(suggestionKey))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     }
-                    .buttonStyle(.borderedProminent)
+                    HStack(spacing: 12) {
+                        Button(accountStore.t("retry")) {
+                            _ = webViewStore.rebuildWebView(for: account)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button(accountStore.t("edit_proxy")) {
+                            editingAccount = account
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
                 .padding(20)
                 .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
@@ -925,6 +944,13 @@ struct ContentView: View {
                     Text(loadError)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
+                    if let suggestionKey = ProxyHealthStore
+                        .suggestionLocalizationKey(for: account) {
+                        Text(accountStore.t(suggestionKey))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
                     Button(accountStore.t("retry")) {
                         // Rebuild, not reload: a wedged web view
                         // would fail the same way on reload.
@@ -1154,6 +1180,21 @@ struct ContentView: View {
                     store: accountStore, account: account,
                     size: 44, circular: true
                 )
+                .overlay(alignment: .bottomTrailing) {
+                    // Proxy status dot: blue = per-account
+                    // proxy, gray = direct.
+                    Circle()
+                        .fill(account.proxySettings != nil
+                            ? Color.blue : Color.gray.opacity(0.6))
+                        .frame(width: 10, height: 10)
+                        .overlay(Circle().stroke(
+                            Color.black.opacity(0.35), lineWidth: 1
+                        ))
+                        .accessibilityLabel(accountStore.t(
+                            account.proxySettings != nil
+                                ? "proxy_on" : "proxy_off"
+                        ))
+                }
                 if isSelected {
                     Text(account.displayName)
                         .font(.subheadline.weight(.semibold))
@@ -1176,7 +1217,13 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.18), value: isSelected)
         .buttonStyle(.plain)
-        .accessibilityLabel(account.displayName)
+        // The button label overrides child labels, so fold the
+        // proxy-dot status into it for VoiceOver.
+        .accessibilityLabel(
+            "\(account.displayName), "
+                + accountStore.t(account.proxySettings != nil
+                    ? "proxy_on" : "proxy_off")
+        )
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             if sharedSpaceStore.isEnabled {
@@ -1303,6 +1350,36 @@ struct ContentView: View {
         // view; webView(for:) returns it as-is on selection.
         guard let selectedAccount else { return }
         _ = webViewStore.webView(for: selectedAccount)
+        scheduleAdaptivePrewarm(selectedID: selectedAccount.id)
+    }
+
+    /// Adaptive account-switch prewarm (innovation): after the
+    /// selected page is up, warm the single most likely next
+    /// account (recent use x proxy health, see
+    /// WebViewStore.prewarmCandidates) in the spare live slot
+    /// so switching to it is instant. Delayed and re-checked
+    /// (selection unchanged, foreground, keyboard idle) so it
+    /// never competes with the switch animation or typing;
+    /// Low Power Mode / single-slot devices prewarm nothing.
+    private func scheduleAdaptivePrewarm(selectedID: UUID) {
+        let store = accountStore
+        let webStore = webViewStore
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled,
+                  store.selectedAccountID == selectedID,
+                  scenePhase == .active,
+                  !KeyboardActivityCenter.shared.isBusyForPageWork,
+                  let candidate = webStore.prewarmCandidates(
+                      accounts: store.accounts
+                  ).first,
+                  store.accounts.contains(where: {
+                      $0.id == candidate.id
+                  })
+            else { return }
+            activatedAccountIDs.insert(candidate.id)
+            _ = webStore.webView(for: candidate, recordUse: false)
+        }
     }
 
     /// Identity detection trigger shared by page-finish, account
@@ -1753,7 +1830,6 @@ final class ToolbarSheetState: ObservableObject {
     @Published var showingManualContinue = false
     @Published var showingSharedSpaces = false
     @Published var showingWorkflows = false
-    @Published var showingDashboard = false
     @Published var showingBookmarks = false
     @Published var showingDrafts = false
 }
@@ -1826,17 +1902,6 @@ private struct ToolbarSheetHost: View {
                     store: accountStore, spaceStore: sharedSpaceStore,
                     webViewStore: webViewStore,
                     appearanceStore: appearanceStore
-                )
-            }
-            // A2/A6: onSelect/onDelete are ContentView's
-            // closures (activation + full teardown), never the
-            // store's raw delete.
-            .sheet(isPresented: $state.showingDashboard) {
-                FeatureDashboardView(
-                    store: accountStore,
-                    webViewStore: webViewStore,
-                    onSelect: onSelect,
-                    onDelete: onDelete
                 )
             }
             // C3: bookmarks (own + global), bookmark-current

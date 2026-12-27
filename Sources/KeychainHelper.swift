@@ -45,7 +45,19 @@ enum KeychainHelper {
         return addStatus == errSecSuccess
     }
 
-    static func load(account: String, service: String = pendingCookieService) -> Data? {
+    /// Distinguishes "no such item" from a real read failure:
+    /// callers that cache must never cache a transient failure
+    /// as an empty value, and callers that would overwrite must
+    /// know whether a value already exists.
+    enum LoadResult {
+        case found(Data)
+        case notFound
+        case failed(OSStatus)
+    }
+
+    static func loadDetailed(
+        account: String, service: String = pendingCookieService
+    ) -> LoadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -54,10 +66,23 @@ enum KeychainHelper {
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else {
-            return nil
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        switch status {
+        case errSecSuccess:
+            if let data = item as? Data { return .found(data) }
+            return .failed(status)
+        case errSecItemNotFound:
+            return .notFound
+        default:
+            return .failed(status)
         }
-        return item as? Data
+    }
+
+    static func load(account: String, service: String = pendingCookieService) -> Data? {
+        if case .found(let data) = loadDetailed(account: account, service: service) {
+            return data
+        }
+        return nil
     }
 
     @discardableResult

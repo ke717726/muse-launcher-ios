@@ -1,5 +1,5 @@
 // FeatureSystem.swift
-// MuseLauncher 1.5.7 / build 46 feature pack. Deployment target iOS 17,
+// MuseLauncher 1.5.7 / build 47 feature pack. Deployment target iOS 17,
 // verified against the iOS 17.1.2 runtime surface: no API newer than
 // iOS 17 is used anywhere in this file (App Intents parts are iOS 16+).
 // This file is additive only; it changes no existing type's behaviour
@@ -961,7 +961,7 @@ final class ContentRuleListCache {
             return try await task.value
         }
         let task = Task<WKContentRuleList, Error> { @MainActor in
-            guard let store = WKContentRuleListStore.default() else { throw ContentRuleListError.lookupFailed }
+            let store = WKContentRuleListStore.default()
             if let existing = try? await Self.lookUp(
                    store: store, identifier: identifier
                ) {

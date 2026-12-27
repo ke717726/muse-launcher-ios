@@ -1,5 +1,5 @@
 #!/bin/sh
-# Static validation for MuseLauncher 1.5.7 (46). No iOS SDK required for
+# Static validation for MuseLauncher 1.5.7 (47). No iOS SDK required for
 # the structured checks; the default mode additionally parses every Swift
 # source with swiftc when available.
 #
@@ -9,7 +9,7 @@
 #   validate-swift-syntax.sh --structured [repo-root]
 #       Structured checks only (python3 stdlib): Info.plist / privacy
 #       manifest exact category<->reason pairing / InfoPlist.strings
-#       parsing / project.yml + codemagic.yaml exact values / 56-file
+#       parsing / project.yml + codemagic.yaml exact values / 57-file
 #       manifest vs actual tree / icon PNG / Localization.swift key
 #       completeness / required-reason API symbol scan / workflow
 #       action SHA pins / script exec bits. This replaces the old
@@ -31,7 +31,7 @@
 #       `xcodebuild -showBuildSettings` output checks (resolved values,
 #       not just project.yml declarations).
 #
-# There is no unit/UI test target (adding one would change the 56-file
+# There is no unit/UI test target (adding one would change the 57-file
 # manifest); these static checks plus the Release compile are the CI
 # gate. They do not prove iOS 17 runtime behaviour -- see README.
 set -eu
@@ -55,7 +55,7 @@ from pathlib import Path
 
 MODE, DEFAULT_ROOT = sys.argv[1], Path(sys.argv[2])
 ARGS = sys.argv[3:]
-VERSION, BUILD, BUNDLE = "1.5.7", "46", "com.misskey24.muselauncher"
+VERSION, BUILD, BUNDLE = "1.5.7", "47", "com.misskey24.muselauncher"
 USAGE_KEYS = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
               "NSPhotoLibraryUsageDescription",
               "NSPhotoLibraryAddUsageDescription"]
@@ -475,9 +475,9 @@ def structured(root):
     manifest_text = (root / "Scripts/source-manifest.txt").read_text(encoding="utf-8")
     manifest = [ln.strip() for ln in manifest_text.splitlines()
                 if ln.strip() and not ln.startswith("#")]
-    check(len(manifest) == 56, f"manifest has {len(manifest)} entries, expected 56")
+    check(len(manifest) == 57, f"manifest has {len(manifest)} entries, expected 57")
     check(manifest == sorted(manifest), "manifest is not sorted")
-    check(len(set(manifest)) == 56, "manifest has duplicates")
+    check(len(set(manifest)) == 57, "manifest has duplicates")
     for rel in manifest:
         p = root / rel
         check(not p.is_symlink() and p.is_file() and p.stat().st_size > 0,
@@ -499,7 +499,7 @@ def structured(root):
                 continue
             actual.append(rel)
     check(sorted(actual) == manifest,
-          f"tree file set != 56-file manifest; extra={sorted(set(actual)-set(manifest))} "
+          f"tree file set != 57-file manifest; extra={sorted(set(actual)-set(manifest))} "
           f"missing={sorted(set(manifest)-set(actual))}")
     swift = sorted(p.name for p in (root / "Sources").glob("*.swift"))
     manifest_swift = sorted(Path(m).name for m in manifest if m.startswith("Sources/"))
@@ -551,7 +551,7 @@ def structured(root):
     for needle in (f"{VERSION} ({BUILD})", BUNDLE, "Xcode 26.4", "2.49.1"):
         check(needle in readme, f"README.md lacks {needle}")
     print(f"Structured checks passed: {VERSION} ({BUILD}), {BUNDLE}, "
-          f"56-file manifest, privacy pairing, bilingual strings, L10n, icon.")
+          f"57-file manifest, privacy pairing, bilingual strings, L10n, icon.")
 
 def check_macho(data, label):
     check(len(data) > 64, f"{label}: executable too small")
