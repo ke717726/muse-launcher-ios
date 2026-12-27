@@ -1,9 +1,9 @@
-name: Unpack MuseLauncher 1.5.7 (50) source
+name: Unpack MuseLauncher 1.5.7 (51) source
 "on":
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [MuseLauncher-1.5.7-source.zip, MuseLauncher-1.5.7-source__3.zip]
+    paths: [MuseLauncher-1.5.7-source.zip, MuseLauncher-1.5.7-source__4.zip]
 permissions:
   contents: write
   actions: write
@@ -15,7 +15,7 @@ jobs:
       - name: Unpack and commit source
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CURRENT_PROJECT_VERSION: "50"
+          CURRENT_PROJECT_VERSION: "51"
         run: |
           set -e
           REQUIRED=".github/workflows/build.yml
@@ -75,7 +75,7 @@ jobs:
           project.yml
           zh-Hans.lproj/InfoPlist.strings"
           ZIP=MuseLauncher-1.5.7-source.zip
-          if ! unzip -t "$ZIP" >/dev/null 2>&1; then ZIP=MuseLauncher-1.5.7-source__3.zip; fi
+          if ! unzip -t "$ZIP" >/dev/null 2>&1; then ZIP=MuseLauncher-1.5.7-source__4.zip; fi
           test -f "$ZIP"
           echo "source zip: $ZIP"
           ls -l "$ZIP"
@@ -96,8 +96,8 @@ jobs:
           if [ -f /tmp/src/.github/workflows/build.yml ]; then echo "build.yml present in source zip"; grep -n "1.5.7\|CURRENT_PROJECT_VERSION\|CFBundleVersion\|macos-\|xcode" /tmp/src/.github/workflows/build.yml | head -40; fi
           find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github ! -name .gitignore -exec rm -rf {} +
           cp -a /tmp/src/. .
-          rm -rf hidden MuseLauncher-1.5.7-source.zip MuseLauncher-1.5.7-source__3.zip MuseLauncher-1.5.7-42-proxyfix-source.zip
-          if [ -f codemagic.yaml ]; then sed -i 's/CFBundleShortVersionString) = "1.5.4"/CFBundleShortVersionString) = "1.5.7"/g; s/CFBundleVersion) = "44"/CFBundleVersion) = "50"/g; s/CFBundleVersion) = "45"/CFBundleVersion) = "50"/g; s/CFBundleVersion) = "46"/CFBundleVersion) = "50"/g; s/CFBundleVersion) = "47"/CFBundleVersion) = "50"/g; s/CURRENT_PROJECT_VERSION: 44/CURRENT_PROJECT_VERSION: 50/g; s/CURRENT_PROJECT_VERSION: "44"/CURRENT_PROJECT_VERSION: "50"/g; s/CURRENT_PROJECT_VERSION: 45/CURRENT_PROJECT_VERSION: 50/g; s/CURRENT_PROJECT_VERSION: "45"/CURRENT_PROJECT_VERSION: "50"/g; s/CURRENT_PROJECT_VERSION: 46/CURRENT_PROJECT_VERSION: 50/g; s/CURRENT_PROJECT_VERSION: "46"/CURRENT_PROJECT_VERSION: "50"/g; s/CURRENT_PROJECT_VERSION: 47/CURRENT_PROJECT_VERSION: 50/g; s/CURRENT_PROJECT_VERSION: "47"/CURRENT_PROJECT_VERSION: "50"/g; s/1.5.7 (44)/1.5.7 (50)/g; s/1.5.7 (45)/1.5.7 (50)/g; s/1.5.7 (46)/1.5.7 (50)/g; s/1.5.7 (47)/1.5.7 (50)/g' codemagic.yaml; fi
+          rm -rf hidden MuseLauncher-1.5.7-source.zip MuseLauncher-1.5.7-source__4.zip MuseLauncher-1.5.7-42-proxyfix-source.zip
+          if [ -f codemagic.yaml ]; then sed -i 's/CFBundleShortVersionString) = "1.5.4"/CFBundleShortVersionString) = "1.5.7"/g; s/CFBundleVersion) = "44"/CFBundleVersion) = "51"/g; s/CFBundleVersion) = "45"/CFBundleVersion) = "51"/g; s/CFBundleVersion) = "46"/CFBundleVersion) = "51"/g; s/CFBundleVersion) = "47"/CFBundleVersion) = "51"/g; s/CURRENT_PROJECT_VERSION: 44/CURRENT_PROJECT_VERSION: 51/g; s/CURRENT_PROJECT_VERSION: "44"/CURRENT_PROJECT_VERSION: "51"/g; s/CURRENT_PROJECT_VERSION: 45/CURRENT_PROJECT_VERSION: 51/g; s/CURRENT_PROJECT_VERSION: "45"/CURRENT_PROJECT_VERSION: "51"/g; s/CURRENT_PROJECT_VERSION: 46/CURRENT_PROJECT_VERSION: 51/g; s/CURRENT_PROJECT_VERSION: "46"/CURRENT_PROJECT_VERSION: "51"/g; s/CURRENT_PROJECT_VERSION: 47/CURRENT_PROJECT_VERSION: 51/g; s/CURRENT_PROJECT_VERSION: "47"/CURRENT_PROJECT_VERSION: "51"/g; s/1.5.7 (44)/1.5.7 (51)/g; s/1.5.7 (45)/1.5.7 (51)/g; s/1.5.7 (46)/1.5.7 (51)/g; s/1.5.7 (47)/1.5.7 (51)/g' codemagic.yaml; fi
           grep -n "1.5" codemagic.yaml || true
           echo "=== build.yml in source zip vs repo (kept repo .github, token cannot edit workflows) ==="
           git diff HEAD -- .github/workflows/build.yml || true
@@ -111,5 +111,5 @@ jobs:
           git add -A
           git status --short
           git diff --cached --stat
-          git commit -m "MuseLauncher 1.5.7 (50) source, 56 files (Bundle ID unchanged)"
+          git commit -m "MuseLauncher 1.5.7 (51) source, 56 files (Bundle ID unchanged)"
           git push origin HEAD:main
