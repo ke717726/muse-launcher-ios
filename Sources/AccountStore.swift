@@ -1642,7 +1642,7 @@ final class AccountStore: ObservableObject {
     /// The main file as it currently sits on disk, plus whether its
     /// account list would load completely (no truncation, no skipped
     /// entries). Nil when the file is missing or structurally unreadable.
-    private struct DiskMainSnapshot {
+    fileprivate struct DiskMainSnapshot {
         var data: Data
         var list: String
         var isComplete: Bool
