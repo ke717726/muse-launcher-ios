@@ -309,6 +309,8 @@ enum L10n {
         "proxy_stage_muse_failed": Entry(zh: "③ muse.ai 不可达 ✗", en: "③ muse.ai unreachable ✗"),
         "proxy_stage_webview_exit_ip": Entry(zh: "④ WebView 出口 IP %@ ✓", en: "④ WebView exit IP %@ ✓"),
         "proxy_stage_webview_exit_ip_failed": Entry(zh: "④ WebView 出口 IP 失败（%@）✗", en: "④ WebView exit IP failed (%@) ✗"),
+        "proxy_recent_failures": Entry(zh: "⑤ 最近转发失败（最新在下）", en: "⑤ Recent forwarding failures (newest last)"),
+        "proxy_no_recent_failures": Entry(zh: "无记录", en: "None recorded"),
         // Task board
         "task_board": Entry(zh: "任务面板", en: "Task board"),
         "task_board_enabled": Entry(zh: "启用任务面板", en: "Enable task board"),

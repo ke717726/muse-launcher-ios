@@ -12,6 +12,13 @@ func noProxyTCPParameters() -> NWParameters {
     // Handshake packets are tiny; Nagle + delayed ACK can add
     // 40-200ms per SOCKS round trip under load.
     tcp.noDelay = true
+    // Long-lived tunnels (streaming replies) sit idle between
+    // chunks; keepalive probes surface a silently dead upstream
+    // path in ~50s instead of hanging to the 600s idle timer.
+    tcp.enableKeepalive = true
+    tcp.keepaliveIdle = 30
+    tcp.keepaliveInterval = 10
+    tcp.keepaliveCount = 3
     let parameters = NWParameters(tls: nil, tcp: tcp)
     parameters.preferNoProxies = true
     return parameters
@@ -555,6 +562,17 @@ extension ProxyTester {
                 webViewResult.message
             ))
         }
+        // Recent forwarder failures, deliberately not cleared
+        // before the test: page-load failures from before the
+        // test are the point, and this test's own WebView probe
+        // may add lines too, hence "recent", newest last.
+        lines.append(t("proxy_recent_failures"))
+        let failures = LocalSocksForwarder.recentFailures()
+        if failures.isEmpty {
+            lines.append(t("proxy_no_recent_failures"))
+        } else {
+            lines += failures
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -891,6 +909,33 @@ private final class SocksHandshakeProbe: @unchecked Sendable {
 private final class LocalSocksForwarder: @unchecked Sendable {
     private static let cacheLock = NSLock()
     private static var cache: [String: LocalSocksForwarder] = [:]
+
+    /// Ring of the last 20 tunnel failures across all
+    /// forwarders, "host:port stage reason" per line, shown by
+    /// the proxy test so a screenshot carries the page-load
+    /// failure that prompted it. Static + lock-guarded because
+    /// clients record from their own queues and the tester
+    /// reads from an arbitrary thread.
+    private static let failureLogLock = NSLock()
+    private static var failureLog: [String] = []
+
+    static func recordFailure(_ line: String) {
+        let clean = String(
+            line.replacingOccurrences(of: "\n", with: " ").prefix(200)
+        )
+        failureLogLock.lock()
+        defer { failureLogLock.unlock() }
+        failureLog.append(clean)
+        if failureLog.count > 20 {
+            failureLog.removeFirst(failureLog.count - 20)
+        }
+    }
+
+    static func recentFailures() -> [String] {
+        failureLogLock.lock()
+        defer { failureLogLock.unlock() }
+        return failureLog
+    }
 
     /// Returns the loopback port for this configuration,
     /// starting (or reusing) its forwarder. The
@@ -1262,7 +1307,7 @@ private final class LocalSocksForwarder: @unchecked Sendable {
         // Entry hop: callers now run on per-client queues, but
         // dnsCache is forwarder-queue state. Reading it from a
         // client queue would race the writes below.
-        if DispatchQueue.getSpecific(key: Self.queueKey) != true {
+        if !DispatchQueue.getSpecific(key: Self.queueKey) {
             queue.async { [weak self] in
                 guard let self else {
                     completionQueue.async { completion([]) }
@@ -1280,50 +1325,150 @@ private final class LocalSocksForwarder: @unchecked Sendable {
             completionQueue.async { completion(candidates) }
             return
         }
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = "dns.alidns.com"
-        components.path = "/dns-query"
-        components.queryItems = [
-            URLQueryItem(name: "name", value: host),
-            URLQueryItem(name: "type", value: "A")
+        // Three DoH sources in parallel: any single source can
+        // be poisoned, blocked, or down on a given network, and
+        // merged candidates are tried in order, so extra
+        // addresses only cost retries when earlier ones fail.
+        // Merge order is source order (alidns, doh.pub,
+        // 1.1.1.1), independent of which answer lands first.
+        // Any one source succeeding yields candidates; all
+        // failing still falls through to the system resolver
+        // in mergeSystemCandidates.
+        // Paths differ per provider (curl-verified): AliDNS
+        // JSON API is /resolve; its /dns-query expects a wire
+        // format `dns` parameter and never answered JSON, so
+        // DoH silently never worked before this. doh.pub and
+        // 1.1.1.1 answer JSON on /dns-query.
+        let dohSources = [
+            (host: "dns.alidns.com", path: "/resolve"),
+            (host: "doh.pub", path: "/dns-query"),
+            (host: "1.1.1.1", path: "/dns-query")
         ]
-        guard let url = components.url else {
-            mergeSystemCandidates(
-                host: host, dohCandidates: [],
-                completionQueue: completionQueue, completion: completion
-            )
-            return
-        }
-        var request = URLRequest(url: url)
-        request.setValue("application/dns-json", forHTTPHeaderField: "Accept")
-        request.timeoutInterval = 3
-        let task = Self.dohSession.dataTask(with: request) { [weak self] data, _, _ in
-            var dohCandidates: [[UInt8]] = []
-            if let data,
-               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let answers = object["Answer"] as? [[String: Any]] {
-                for answer in answers {
-                    if let type = answer["type"] as? Int, type == 1,
-                       let value = answer["data"] as? String,
-                       let parsed = LocalProxyClient.parseIPv4(value),
-                       !dohCandidates.contains(parsed) {
-                        dohCandidates.append(parsed)
-                    }
-                }
+        // Race the sources instead of waiting for the slowest:
+        // a blackholed source (e.g. 1.1.1.1 on some networks)
+        // otherwise makes every uncached host wait out the full
+        // 3s request timeout even when another source already
+        // answered. The first non-empty answer arms a 300ms
+        // grace window to collect any other source that returns
+        // in time; sources still outstanding when it expires are
+        // dropped, and their late answers are discarded. If all
+        // sources return first (all succeeding or all failing),
+        // merge immediately without waiting out the grace.
+        // Prebuild the requests so the expected return count is
+        // known before any callback can race the launch loop.
+        let requests: [(index: Int, request: URLRequest)] =
+            dohSources.enumerated().compactMap { index, source in
+                var components = URLComponents()
+                components.scheme = "https"
+                components.host = source.host
+                components.path = source.path
+                components.queryItems = [
+                    URLQueryItem(name: "name", value: host),
+                    URLQueryItem(name: "type", value: "A")
+                ]
+                guard let url = components.url else { return nil }
+                var request = URLRequest(url: url)
+                request.setValue(
+                    "application/dns-json",
+                    forHTTPHeaderField: "Accept"
+                )
+                request.timeoutInterval = 3
+                return (index, request)
             }
-            guard let self else {
-                completionQueue.async { completion(dohCandidates) }
+        let resultsLock = NSLock()
+        var results: [[[UInt8]]] = Array(
+            repeating: [], count: dohSources.count
+        )
+        var returnedCount = 0
+        var graceArmed = false
+        var finished = false
+        let forwarderQueue = queue
+        // Merge exactly once, however the sources and the grace
+        // timer raced: the first caller flips `finished` under
+        // the lock and snapshots the per-source results; every
+        // later caller (grace expiry after all returned, or a
+        // late source) is a no-op, so completion fires once.
+        // Merge on the forwarder queue: mergeSystemCandidates
+        // and its dnsCache write stay on that queue.
+        let finish = { [weak self] in
+            resultsLock.lock()
+            if finished {
+                resultsLock.unlock()
                 return
             }
-            self.queue.async {
-                self.mergeSystemCandidates(
+            finished = true
+            let perSource = results
+            resultsLock.unlock()
+            var dohCandidates: [[UInt8]] = []
+            for source in perSource {
+                for candidate in source
+                where !dohCandidates.contains(candidate) {
+                    dohCandidates.append(candidate)
+                }
+            }
+            let owner = self
+            forwarderQueue.async {
+                guard let owner else {
+                    completionQueue.async { completion(dohCandidates) }
+                    return
+                }
+                owner.mergeSystemCandidates(
                     host: host, dohCandidates: dohCandidates,
-                    completionQueue: completionQueue, completion: completion
+                    completionQueue: completionQueue,
+                    completion: completion
                 )
             }
         }
-        task.resume()
+        if requests.isEmpty {
+            finish()
+            return
+        }
+        for (index, request) in requests {
+            let task = Self.dohSession.dataTask(with: request) {
+                data, _, _ in
+                var candidates: [[UInt8]] = []
+                if let data,
+                   let object = try? JSONSerialization.jsonObject(
+                       with: data
+                   ) as? [String: Any],
+                   let answers = object["Answer"] as? [[String: Any]] {
+                    for answer in answers {
+                        if let type = answer["type"] as? Int, type == 1,
+                           let value = answer["data"] as? String,
+                           let parsed = LocalProxyClient.parseIPv4(value),
+                           !candidates.contains(parsed) {
+                            candidates.append(parsed)
+                        }
+                    }
+                }
+                resultsLock.lock()
+                if finished {
+                    // Late source: the merge already happened
+                    // without it; discard its answer.
+                    resultsLock.unlock()
+                    return
+                }
+                results[index] = candidates
+                returnedCount += 1
+                let allReturned = returnedCount >= requests.count
+                var armGrace = false
+                if !candidates.isEmpty, !graceArmed, !allReturned {
+                    graceArmed = true
+                    armGrace = true
+                }
+                resultsLock.unlock()
+                if allReturned {
+                    finish()
+                } else if armGrace {
+                    forwarderQueue.asyncAfter(
+                        deadline: .now() + 0.3
+                    ) {
+                        finish()
+                    }
+                }
+            }
+            task.resume()
+        }
     }
 
     /// Merges system-resolver candidates after the DoH ones,
@@ -1341,7 +1486,7 @@ private final class LocalSocksForwarder: @unchecked Sendable {
             }
             // Bound the retry loop: each candidate can cost a full
             // handshake timeout in the worst case.
-            let capped = Array(merged.prefix(6))
+            let capped = Array(merged.prefix(8))
             guard let self else {
                 completionQueue.async { completion(capped) }
                 return
@@ -1372,7 +1517,7 @@ private final class LocalSocksForwarder: @unchecked Sendable {
 /// timers behind bulk copy work until tunnels reset (-1005) and
 /// new CONNECTs timed out, while direct probes still succeeded.
 private final class LocalProxyClient: @unchecked Sendable {
-    private enum Stage {
+    private enum Stage: String {
         case readingRequest, resolving, socksTCP, socksGreeting, socksAuth, socksConnect, relaying, done
     }
 
@@ -1432,7 +1577,21 @@ private final class LocalProxyClient: @unchecked Sendable {
             case .ready:
                 self.armTimer(seconds: 10)
                 self.readRequest()
-            case .failed, .cancelled:
+            case .failed(let error):
+                // Pre-tunnel client loss is not a proxy failure;
+                // only a relaying tunnel dying is logged. Our
+                // own cancel in fail()/finish() lands here with
+                // stage already .done, so it never double-logs.
+                if self.stage == .relaying {
+                    self.recordFailure(
+                        reason: "relay-client-failed \(error)"
+                    )
+                }
+                self.finish()
+            case .cancelled:
+                if self.stage == .relaying {
+                    self.recordFailure(reason: "relay-client-cancelled")
+                }
                 self.finish()
             default:
                 break
@@ -1450,7 +1609,7 @@ private final class LocalProxyClient: @unchecked Sendable {
             if let data, !data.isEmpty {
                 self.buffer += Array(data)
                 if self.buffer.count > 65536 {
-                    self.fail()
+                    self.fail(reason: "request-too-large")
                     return
                 }
                 if let headerEnd = self.headerEndIndex() {
@@ -1483,19 +1642,19 @@ private final class LocalProxyClient: @unchecked Sendable {
     private func handleRequest(header: [UInt8]) {
         guard let text = String(bytes: header, encoding: .utf8),
               let firstLine = text.components(separatedBy: "\r\n").first else {
-            fail()
+            fail(reason: "bad-request")
             return
         }
         let parts = firstLine.split(separator: " ", maxSplits: 2).map(String.init)
         guard parts.count >= 2 else {
-            fail()
+            fail(reason: "bad-request")
             return
         }
         let method = parts[0].uppercased()
         let target = parts[1]
         if method == "CONNECT" {
             guard let (host, port) = Self.parseHostPort(target, defaultPort: 443) else {
-                fail()
+                fail(reason: "bad-connect-target")
                 return
             }
             isConnectMethod = true
@@ -1507,7 +1666,7 @@ private final class LocalProxyClient: @unchecked Sendable {
             let rest = String(target.dropFirst("http://".count))
             let authority = rest.split(separator: "/", maxSplits: 1).first.map(String.init) ?? rest
             guard let (host, port) = Self.parseHostPort(authority, defaultPort: 80) else {
-                fail()
+                fail(reason: "bad-http-target")
                 return
             }
             isConnectMethod = false
@@ -1530,7 +1689,7 @@ private final class LocalProxyClient: @unchecked Sendable {
             let rewritten = Array(lines.joined(separator: "\r\n").utf8)
             pendingClientBytes = rewritten + pendingClientBytes
         } else {
-            fail()
+            fail(reason: "unsupported-request")
             return
         }
         resolveAndConnect()
@@ -1575,7 +1734,7 @@ private final class LocalProxyClient: @unchecked Sendable {
             return
         }
         guard let forwarder else {
-            fail()
+            fail(reason: "forwarder-gone")
             return
         }
         let host = targetHost
@@ -1604,7 +1763,7 @@ private final class LocalProxyClient: @unchecked Sendable {
         guard stage == .resolving else { return }
         let domain = Array(targetHost.utf8)
         guard domain.count <= 255 else {
-            fail()
+            fail(reason: "domain-too-long")
             return
         }
         candidates = [(3, [UInt8(domain.count)] + domain)]
@@ -1620,18 +1779,18 @@ private final class LocalProxyClient: @unchecked Sendable {
     private func openNextCandidate() {
         guard stage != .done, stage != .relaying else { return }
         if let tunnelDeadline, Date() >= tunnelDeadline {
-            fail()
+            fail(reason: "deadline")
             return
         }
         guard !candidates.isEmpty else {
-            fail()
+            fail(reason: "candidates-exhausted")
             return
         }
         let (addressType, address) = candidates.removeFirst()
         guard let forwarder,
               let remotePort = NWEndpoint.Port(rawValue: UInt16(forwarder.settings.port))
         else {
-            fail()
+            fail(reason: "forwarder-gone")
             return
         }
         socksConnectRequest = [5, 1, 0, addressType] + address
@@ -1662,14 +1821,34 @@ private final class LocalProxyClient: @unchecked Sendable {
                     [5, UInt8(methods.count)] + methods, on: connection
                 )
                 self.readUpstreamHandshake(on: connection)
-            case .failed, .cancelled:
+            case .failed(let error):
                 guard self.upstream === connection else { return }
-                if self.stage == .relaying { self.finish() }
-                else if self.stage != .done {
+                if self.stage == .relaying {
+                    self.recordFailure(
+                        reason: "relay-upstream-failed \(error)"
+                    )
+                    self.finish()
+                } else if self.stage != .done {
                     // TCP/greeting/auth failures indict the proxy
                     // or credentials, not the target address:
                     // retrying other IPs cannot help.
-                    self.failOrRetry(retryable: self.stage == .socksConnect)
+                    self.failOrRetry(
+                        retryable: self.stage == .socksConnect,
+                        reason: "upstream-failed \(error)"
+                    )
+                }
+            case .cancelled:
+                guard self.upstream === connection else { return }
+                if self.stage == .relaying {
+                    self.recordFailure(
+                        reason: "relay-upstream-cancelled"
+                    )
+                    self.finish()
+                } else if self.stage != .done {
+                    self.failOrRetry(
+                        retryable: self.stage == .socksConnect,
+                        reason: "upstream-cancelled"
+                    )
                 }
             default:
                 break
@@ -1684,7 +1863,7 @@ private final class LocalProxyClient: @unchecked Sendable {
     /// candidate; TCP/greeting/auth failures indict the proxy
     /// or credentials and terminate immediately with 502, as
     /// does exhausting the candidates or the 25s deadline.
-    private func failOrRetry(retryable: Bool) {
+    private func failOrRetry(retryable: Bool, reason: String) {
         guard stage != .done, stage != .relaying else { return }
         upstream?.cancel()
         upstream = nil
@@ -1692,7 +1871,11 @@ private final class LocalProxyClient: @unchecked Sendable {
         let deadlineHit = tunnelDeadline.map { Date() >= $0 } ?? false
         if !retryable || candidates.isEmpty || deadlineHit {
             candidates = []
-            fail()
+            // Only the final failure is logged (in fail), with
+            // why retrying stopped appended to the last error.
+            let suffix = !retryable ? ""
+                : deadlineHit ? " deadline" : " candidates-exhausted"
+            fail(reason: reason + suffix)
         } else {
             openNextCandidate()
         }
@@ -1707,9 +1890,18 @@ private final class LocalProxyClient: @unchecked Sendable {
             content: Data(bytes),
             completion: .contentProcessed { [weak self] error in
                 guard let self, self.upstream === connection else { return }
-                guard error != nil, self.stage != .done else { return }
-                if self.stage == .relaying { self.finish() }
-                else { self.failOrRetry(retryable: self.stage == .socksConnect) }
+                guard let error, self.stage != .done else { return }
+                if self.stage == .relaying {
+                    self.recordFailure(
+                        reason: "relay-send-failed \(error)"
+                    )
+                    self.finish()
+                } else {
+                    self.failOrRetry(
+                        retryable: self.stage == .socksConnect,
+                        reason: "send-failed \(error)"
+                    )
+                }
             }
         )
     }
@@ -1729,7 +1921,11 @@ private final class LocalProxyClient: @unchecked Sendable {
                 if self.stage == .relaying || self.stage == .done { return }
             }
             if error != nil || isComplete {
-                self.failOrRetry(retryable: self.stage == .socksConnect)
+                self.failOrRetry(
+                    retryable: self.stage == .socksConnect,
+                    reason: error.map { "handshake-recv-failed \($0)" }
+                        ?? "handshake-closed"
+                )
                 return
             }
             self.readUpstreamHandshake(on: connection)
@@ -1744,18 +1940,21 @@ private final class LocalProxyClient: @unchecked Sendable {
             let version = buffer[0], method = buffer[1]
             buffer.removeFirst(2)
             guard version == 5, method != 0xFF else {
-                failOrRetry(retryable: false)
+                failOrRetry(
+                    retryable: false,
+                    reason: "greeting-rejected v\(version) m\(method)"
+                )
                 return
             }
             if method == 2 {
                 guard let forwarder else {
-                    fail()
+                    fail(reason: "forwarder-gone")
                     return
                 }
                 let username = Array(forwarder.settings.username.utf8)
                 let password = Array(forwarder.password.utf8)
                 guard username.count <= 255, password.count <= 255 else {
-                    fail()
+                    fail(reason: "credential-too-long")
                     return
                 }
                 stage = .socksAuth
@@ -1773,7 +1972,10 @@ private final class LocalProxyClient: @unchecked Sendable {
                 let hasCredential = !(forwarder?.settings.username.isEmpty ?? true)
                     || !(forwarder?.password.isEmpty ?? true)
                 guard !hasCredential else {
-                    failOrRetry(retryable: false)
+                    failOrRetry(
+                        retryable: false,
+                        reason: "auth-downgrade-refused"
+                    )
                     return
                 }
                 stage = .socksConnect
@@ -1781,14 +1983,19 @@ private final class LocalProxyClient: @unchecked Sendable {
                 sendUpstream(socksConnectRequest, on: connection)
                 processHandshake(on: connection)
             } else {
-                failOrRetry(retryable: false)
+                failOrRetry(
+                    retryable: false,
+                    reason: "greeting-method-\(method)"
+                )
             }
         case .socksAuth:
             guard buffer.count >= 2 else { return }
             let status = buffer[1]
             buffer.removeFirst(2)
             guard status == 0 else {
-                failOrRetry(retryable: false)
+                failOrRetry(
+                    retryable: false, reason: "auth-rejected-\(status)"
+                )
                 return
             }
             stage = .socksConnect
@@ -1807,12 +2014,17 @@ private final class LocalProxyClient: @unchecked Sendable {
                 guard buffer.count >= 5 else { return }
                 expected = 7 + Int(buffer[4])
             default:
-                failOrRetry(retryable: true)
+                failOrRetry(
+                    retryable: true,
+                    reason: "connect-bad-atyp-\(addressType)"
+                )
                 return
             }
             guard buffer.count >= expected else { return }
             guard reply == 0 else {
-                failOrRetry(retryable: true)
+                failOrRetry(
+                    retryable: true, reason: "connect-rep-\(reply)"
+                )
                 return
             }
             let leftover = Array(buffer[expected...])
@@ -1835,7 +2047,12 @@ private final class LocalProxyClient: @unchecked Sendable {
                 content: Data(response),
                 completion: .contentProcessed { [weak self] error in
                     guard let self else { return }
-                    if error != nil {
+                    if let error {
+                        if self.stage == .relaying {
+                            self.recordFailure(
+                                reason: "relay-200-send-failed \(error)"
+                            )
+                        }
                         self.finish()
                         return
                     }
@@ -1851,7 +2068,17 @@ private final class LocalProxyClient: @unchecked Sendable {
             pump(from: client, to: upstream, isClientSource: true)
         }
         if !upstreamLeftover.isEmpty {
-            client.send(content: Data(upstreamLeftover), completion: .contentProcessed { _ in })
+            client.send(
+                content: Data(upstreamLeftover),
+                completion: .contentProcessed { [weak self] error in
+                    guard let self, let error,
+                          self.stage == .relaying else { return }
+                    self.recordFailure(
+                        reason: "relay-send-failed \(error)"
+                    )
+                    self.finish()
+                }
+            )
         }
         if let upstream {
             pump(from: upstream, to: client, isClientSource: false)
@@ -1862,7 +2089,17 @@ private final class LocalProxyClient: @unchecked Sendable {
         guard !pendingClientBytes.isEmpty else { return }
         let bytes = pendingClientBytes
         pendingClientBytes = []
-        upstream?.send(content: Data(bytes), completion: .contentProcessed { _ in })
+        upstream?.send(
+            content: Data(bytes),
+            completion: .contentProcessed { [weak self] error in
+                guard let self, let error,
+                      self.stage == .relaying else { return }
+                self.recordFailure(
+                    reason: "relay-send-failed \(error)"
+                )
+                self.finish()
+            }
+        )
     }
 
     /// One relay direction with half-close: EOF from the source
@@ -1877,13 +2114,19 @@ private final class LocalProxyClient: @unchecked Sendable {
         source.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
             [weak self] data, _, isComplete, error in
             guard let self, self.stage == .relaying else { return }
-            if error != nil {
+            if let error {
+                self.recordFailure(
+                    reason: "relay-recv-failed "
+                        + (isClientSource ? "client " : "upstream ")
+                        + "\(error)"
+                )
                 self.finish()
                 return
             }
             if let data, !data.isEmpty {
                 self.armIdleTimer()
                 guard let destination else {
+                    self.recordFailure(reason: "relay-no-destination")
                     self.finish()
                     return
                 }
@@ -1891,7 +2134,13 @@ private final class LocalProxyClient: @unchecked Sendable {
                     content: data,
                     completion: .contentProcessed { [weak self] sendError in
                         guard let self, self.stage == .relaying else { return }
-                        if sendError != nil {
+                        if let sendError {
+                            self.recordFailure(
+                                reason: "relay-send-failed "
+                                    + (isClientSource
+                                        ? "client " : "upstream ")
+                                    + "\(sendError)"
+                            )
                             self.finish()
                             return
                         }
@@ -1963,11 +2212,16 @@ private final class LocalProxyClient: @unchecked Sendable {
                 self.fallbackToDomainCandidate()
             case .socksConnect:
                 // CONNECT timeout indicts the target address.
-                self.failOrRetry(retryable: true)
+                self.failOrRetry(
+                    retryable: true, reason: "connect-timeout"
+                )
             case .socksTCP, .socksGreeting, .socksAuth:
-                self.failOrRetry(retryable: false)
+                self.failOrRetry(
+                    retryable: false,
+                    reason: "\(self.stage.rawValue)-timeout"
+                )
             default:
-                self.fail()
+                self.fail(reason: "\(self.stage.rawValue)-timeout")
             }
         }
         timer = work
@@ -1979,11 +2233,24 @@ private final class LocalProxyClient: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + effective, execute: work)
     }
 
+    /// One line in the forwarder's recent-failure ring:
+    /// "host:port stage reason". Called on the client queue;
+    /// the ring itself is lock-guarded.
+    private func recordFailure(reason: String) {
+        let host = targetHost.isEmpty ? "-" : targetHost
+        LocalSocksForwarder.recordFailure(
+            "\(host):\(targetPort) \(stage.rawValue) \(reason)"
+        )
+    }
+
     /// Pre-tunnel failure: tell the client, then close. The send
     /// completion holds self strongly so the 502 is actually
     /// flushed before the client is removed and released.
-    private func fail() {
+    /// Every final 502 is logged exactly once here (the stage
+    /// guard), whatever path led to it.
+    private func fail(reason: String) {
         guard stage != .done else { return }
+        recordFailure(reason: reason)
         let wasRelaying = stage == .relaying
         stage = .done
         timer?.cancel()
