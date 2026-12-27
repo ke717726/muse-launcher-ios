@@ -884,7 +884,7 @@ final class WebViewStore: ObservableObject {
         // serializing any rebuild's migration behind it.
         let migrationTask = Task { @MainActor [weak self, weak webView] in
             await previousMigration?.value
-            func unregister() {
+            @MainActor func unregister() {
                 if let self,
                    self.storeMigrationTokens[accountID]
                        == migrationToken {
@@ -902,7 +902,7 @@ final class WebViewStore: ObservableObject {
             // Re-checked after every await before any mutation
             // (mapping write, store deletion, purge record,
             // pending-cookie apply).
-            func isCurrent() -> Bool {
+            @MainActor func isCurrent() -> Bool {
                 guard let self else { return false }
                 return self.storeMigrationTokens[accountID]
                         == migrationToken
@@ -910,7 +910,7 @@ final class WebViewStore: ObservableObject {
                         == migrationGeneration
                     && !CookieService.isAccountDeleted(accountID)
             }
-            func isLivePage() -> Bool {
+            @MainActor func isLivePage() -> Bool {
                 guard let self, let webView else { return false }
                 return self.webViews[accountID] === webView
             }
@@ -3710,7 +3710,7 @@ final class WebViewStore: ObservableObject {
     /// no credentials, no non-standard port, no localhost /
     /// private-IP literal hosts (the source string comes from
     /// page DOM and must not become a LAN probe).
-    static func isDownloadableAvatarURL(_ url: URL) -> Bool {
+    nonisolated static func isDownloadableAvatarURL(_ url: URL) -> Bool {
         if url.scheme == "blob" {
             return true
         }
