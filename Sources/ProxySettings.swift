@@ -101,9 +101,12 @@ struct ProxySettings: Equatable {
             // a loopback HTTP CONNECT forwarder instead: it
             // resolves the target locally and speaks SOCKS5 to the
             // remote with an IP-literal CONNECT, so no hostname
-            // crosses the wire in clear text. The loopback hop is
-            // guarded by a random token (below); the forwarder
-            // holds the account credential for the remote leg.
+            // crosses the wire in clear text. The forwarder holds
+            // the account credential for the remote leg. The
+            // loopback hop carries no credential: the system does
+            // not pre-send applyCredential for a loopback proxy and
+            // instead prompts the user for a password (seen on
+            // device), so the listener is loopback-only instead.
             // Returning nil on forwarder failure keeps callers
             // fail-closed.
             // SOCKS5 username/password fields are one length byte
@@ -115,22 +118,18 @@ struct ProxySettings: Equatable {
                   !(username.isEmpty && !password.isEmpty) else {
                 return nil
             }
-            guard let local = LocalSocksForwarder.localPort(
+            guard let localPort = LocalSocksForwarder.localPort(
                 settings: self, password: password
             ) else {
                 return nil
             }
             configuration = ProxyConfiguration(
                 httpCONNECTProxy: .hostPort(
-                    host: NWEndpoint.Host("127.0.0.1"), port: local.port
+                    host: NWEndpoint.Host("127.0.0.1"), port: localPort
                 ),
                 tlsOptions: nil
             )
             configuration.allowFailover = false
-            // The loopback forwarder requires this per-forwarder
-            // random token, so other local processes cannot use
-            // it as an open proxy into the account's SOCKS5.
-            configuration.applyCredential(username: "local", password: local.token)
             return configuration
         }
         return configuration
@@ -867,8 +866,8 @@ private final class LocalSocksForwarder: @unchecked Sendable {
     private static let cacheLock = NSLock()
     private static var cache: [String: LocalSocksForwarder] = [:]
 
-    /// Returns the loopback port and auth token for this
-    /// configuration, starting (or reusing) its forwarder. The
+    /// Returns the loopback port for this configuration,
+    /// starting (or reusing) its forwarder. The
     /// whole check-cache / start / store sequence runs under
     /// `cacheLock`, so concurrent callers cannot start duplicate
     /// listeners or observe a half-started forwarder; the listener
@@ -877,14 +876,14 @@ private final class LocalSocksForwarder: @unchecked Sendable {
     /// the fingerprint material, never the password itself.
     static func localPort(
         settings: ProxySettings, password: String
-    ) -> (port: NWEndpoint.Port, token: String)? {
+    ) -> NWEndpoint.Port? {
         let material = settings.fingerprintMaterial(password: password)
         let key = SHA256.hash(data: Data(material.utf8))
             .map { String(format: "%02x", $0) }.joined()
         cacheLock.lock()
         defer { cacheLock.unlock() }
         if let existing = cache[key], let port = existing.readyPort {
-            return (port, existing.token)
+            return port
         }
         let forwarder = LocalSocksForwarder(
             settings: settings, password: password, cacheKey: key
@@ -894,7 +893,7 @@ private final class LocalSocksForwarder: @unchecked Sendable {
             if cache[key] === forwarder { cache.removeValue(forKey: key) }
             return nil
         }
-        return (port, forwarder.token)
+        return port
     }
 
     /// Removes a forwarder whose listener died, so the next
@@ -908,14 +907,31 @@ private final class LocalSocksForwarder: @unchecked Sendable {
         cacheLock.unlock()
     }
 
+    /// Claims the cache slot for a (re)started listener. Returns
+    /// false when a different forwarder already owns the key, in
+    /// which case the caller must tear its listener down.
+    fileprivate static func claim(_ forwarder: LocalSocksForwarder) -> Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let existing = cache[forwarder.cacheKey] {
+            return existing === forwarder
+        }
+        cache[forwarder.cacheKey] = forwarder
+        return true
+    }
+
     let settings: ProxySettings
     let password: String
     let cacheKey: String
-    /// Random per-forwarder credential for the loopback hop.
-    let token = UUID().uuidString
     let queue = DispatchQueue(label: "muselauncher.local-socks-forwarder")
 
     private var listener: NWListener?
+    /// Set while a same-port restart attempt is outstanding, so a
+    /// dying listener restarts at most once per death.
+    private var restartAttempted = false
+    /// Set when another forwarder owns the cache key: this
+    /// listener must die quietly instead of restarting.
+    private var superseded = false
     private var clients: [ObjectIdentifier: LocalProxyClient] = [:]
     private var dnsCache: [String: (candidates: [[UInt8]], expires: Date)] = [:]
 
@@ -934,20 +950,53 @@ private final class LocalSocksForwarder: @unchecked Sendable {
     }
 
     private func start() -> Bool {
+        let semaphore = DispatchSemaphore(value: 0)
+        guard startListener(preferredPort: nil, semaphore: semaphore) else {
+            return false
+        }
+        _ = semaphore.wait(timeout: .now() + 1)
+        if readyPort == nil {
+            // Failed or timed out: tear the listener down so it
+            // cannot become ready later behind our back and hold
+            // a port nobody knows about.
+            listener?.cancel()
+            portLock.lock()
+            storedPort = nil
+            portLock.unlock()
+            listener = nil
+            return false
+        }
+        return true
+    }
+
+    /// Creates and starts the loopback listener. With a semaphore
+    /// (initial start) the caller waits for readiness; without one
+    /// (same-port restart after listener death) readiness is
+    /// delivered asynchronously through the state handler, because
+    /// the handler runs on `queue` and blocking it would deadlock.
+    private func startListener(
+        preferredPort: NWEndpoint.Port?,
+        semaphore: DispatchSemaphore?
+    ) -> Bool {
         let parameters = NWParameters.tcp
-        // Loopback only: NWListener may ignore the host part of
+        // Loopback only, three layers: requiredInterfaceType pins
+        // the interface, acceptLocalOnly rejects non-local peers,
+        // and newConnectionHandler verifies the peer address.
+        // NWListener may ignore the host part of
         // requiredLocalEndpoint and bind every interface, which
-        // would expose this proxy to the LAN (the token check
-        // is the second line of defence, not the only one).
+        // would expose this proxy to the LAN; the loopback hop
+        // has no credential, so this is the only line of defence.
+        parameters.requiredInterfaceType = .loopback
         parameters.acceptLocalOnly = true
+        parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = .hostPort(
-            host: NWEndpoint.Host("127.0.0.1"), port: .any
+            host: NWEndpoint.Host("127.0.0.1"),
+            port: preferredPort ?? .any
         )
         guard let listener = try? NWListener(using: parameters) else {
             return false
         }
         self.listener = listener
-        let semaphore = DispatchSemaphore(value: 0)
         var signalled = false
         // Weak self only: capturing the listener here would form a
         // cycle (forwarder -> listener -> handler -> listener) and
@@ -956,25 +1005,52 @@ private final class LocalSocksForwarder: @unchecked Sendable {
             guard let self else { return }
             switch state {
             case .ready:
+                // Restart path only: during initial start the
+                // caller already holds cacheLock (and this
+                // forwarder already owns the slot), so claiming
+                // there would deadlock against the semaphore wait.
+                if semaphore == nil, !LocalSocksForwarder.claim(self) {
+                    // A newer forwarder owns this configuration;
+                    // die quietly without restarting.
+                    self.superseded = true
+                    self.listener?.cancel()
+                    if !signalled { signalled = true; semaphore?.signal() }
+                    return
+                }
+                self.restartAttempted = false
                 self.portLock.lock()
                 self.storedPort = self.listener?.port
                 self.portLock.unlock()
-                if !signalled { signalled = true; semaphore.signal() }
+                if !signalled { signalled = true; semaphore?.signal() }
             case .failed, .cancelled:
                 self.portLock.lock()
+                let oldPort = self.storedPort
                 self.storedPort = nil
                 self.portLock.unlock()
                 // Signal before evicting: during start() the
                 // caller holds cacheLock while waiting on this
                 // semaphore, so evicting first would deadlock.
-                if !signalled { signalled = true; semaphore.signal() }
+                if !signalled { signalled = true; semaphore?.signal() }
                 LocalSocksForwarder.evict(self)
+                // Self-heal once per death: restart on the same
+                // port so existing ProxyConfigurations keep
+                // working. The ready handler claims the cache
+                // slot only if no newer forwarder took it; if
+                // the restart fails, the eviction stands and the
+                // next makeConfiguration rebuilds from scratch.
+                if let oldPort, !self.restartAttempted, !self.superseded {
+                    self.restartAttempted = true
+                    self.listener = nil
+                    _ = self.startListener(
+                        preferredPort: oldPort, semaphore: nil
+                    )
+                }
             default:
                 break
             }
         }
         listener.newConnectionHandler = { [weak self] connection in
-            guard let self else {
+            guard let self, Self.isLoopbackPeer(connection.endpoint) else {
                 connection.cancel()
                 return
             }
@@ -983,19 +1059,15 @@ private final class LocalSocksForwarder: @unchecked Sendable {
             client.start()
         }
         listener.start(queue: queue)
-        _ = semaphore.wait(timeout: .now() + 1)
-        if readyPort == nil {
-            // Failed or timed out: tear the listener down so it
-            // cannot become ready later behind our back and hold
-            // a port nobody knows about.
-            listener.cancel()
-            portLock.lock()
-            storedPort = nil
-            portLock.unlock()
-            self.listener = nil
-            return false
-        }
         return true
+    }
+
+    /// Only 127.0.0.1 / ::1 peers may use the unauthenticated
+    /// loopback hop.
+    private static func isLoopbackPeer(_ endpoint: NWEndpoint) -> Bool {
+        guard case .hostPort(let host, _) = endpoint else { return false }
+        return host == NWEndpoint.Host("127.0.0.1")
+            || host == NWEndpoint.Host("::1")
     }
 
     func remove(_ client: LocalProxyClient) {
@@ -1121,6 +1193,8 @@ private final class LocalProxyClient: @unchecked Sendable {
     /// Remaining tunnel attempts as (SOCKS address type, address
     /// bytes): resolved IPs first, domain form last.
     private var candidates: [(UInt8, [UInt8])] = []
+    /// Hard cap for resolution + all tunnel attempts combined.
+    private var tunnelDeadline: Date?
     private var idleTimer: DispatchWorkItem?
     private var clientEOF = false
     private var upstreamEOF = false
@@ -1196,26 +1270,6 @@ private final class LocalProxyClient: @unchecked Sendable {
             fail()
             return
         }
-        // Loopback token check: only the system proxy stack of
-        // this app (which was handed the token via
-        // applyCredential) may use this forwarder.
-        guard let forwarder else {
-            fail()
-            return
-        }
-        let expected = "Basic " + Data("local:\(forwarder.token)".utf8)
-            .base64EncodedString()
-        let authorized = text.components(separatedBy: "\r\n").contains { line in
-            let parts = line.split(separator: ":", maxSplits: 1)
-            guard parts.count == 2 else { return false }
-            return parts[0].trimmingCharacters(in: .whitespaces)
-                .lowercased() == "proxy-authorization"
-                && parts[1].trimmingCharacters(in: .whitespaces) == expected
-        }
-        guard authorized else {
-            rejectUnauthorized()
-            return
-        }
         let parts = firstLine.split(separator: " ", maxSplits: 2).map(String.init)
         guard parts.count >= 2 else {
             fail()
@@ -1247,7 +1301,7 @@ private final class LocalProxyClient: @unchecked Sendable {
             let originTarget = path.isEmpty ? "/" : String(path)
             var lines = text.components(separatedBy: "\r\n")
             lines[0] = "\(method) \(originTarget) HTTP/1.1"
-            // Never leak the loopback token (or proxy hop headers)
+            // Never leak proxy hop headers
             // to the origin server.
             lines = lines.filter { line in
                 let name = line.split(separator: ":", maxSplits: 1)
@@ -1291,6 +1345,7 @@ private final class LocalProxyClient: @unchecked Sendable {
     // MARK: Resolution + SOCKS5 tunnel
 
     private func resolveAndConnect() {
+        tunnelDeadline = Date().addingTimeInterval(25)
         stage = .resolving
         armTimer(seconds: 8)
         if let ipv4 = Self.parseIPv4(targetHost) {
@@ -1346,6 +1401,10 @@ private final class LocalProxyClient: @unchecked Sendable {
     /// actually succeeds.
     private func openNextCandidate() {
         guard stage != .done, stage != .relaying else { return }
+        if let tunnelDeadline, Date() >= tunnelDeadline {
+            fail()
+            return
+        }
         guard !candidates.isEmpty else {
             fail()
             return
@@ -1388,7 +1447,12 @@ private final class LocalProxyClient: @unchecked Sendable {
             case .failed, .cancelled:
                 guard self.upstream === connection else { return }
                 if self.stage == .relaying { self.finish() }
-                else if self.stage != .done { self.failOrRetry() }
+                else if self.stage != .done {
+                    // TCP/greeting/auth failures indict the proxy
+                    // or credentials, not the target address:
+                    // retrying other IPs cannot help.
+                    self.failOrRetry(retryable: self.stage == .socksConnect)
+                }
             default:
                 break
             }
@@ -1396,15 +1460,20 @@ private final class LocalProxyClient: @unchecked Sendable {
         connection.start(queue: queue)
     }
 
-    /// A tunnel attempt failed before relaying: try the next
-    /// candidate address, and only answer 502 when every
-    /// candidate (including the domain form) has failed.
-    private func failOrRetry() {
+    /// A tunnel attempt failed before relaying. Only failures
+    /// that indict the target address (CONNECT reply != 0 or
+    /// CONNECT timeout) are retryable against the next
+    /// candidate; TCP/greeting/auth failures indict the proxy
+    /// or credentials and terminate immediately with 502, as
+    /// does exhausting the candidates or the 25s deadline.
+    private func failOrRetry(retryable: Bool) {
         guard stage != .done, stage != .relaying else { return }
         upstream?.cancel()
         upstream = nil
         buffer = []
-        if candidates.isEmpty {
+        let deadlineHit = tunnelDeadline.map { Date() >= $0 } ?? false
+        if !retryable || candidates.isEmpty || deadlineHit {
+            candidates = []
             fail()
         } else {
             openNextCandidate()
@@ -1421,7 +1490,8 @@ private final class LocalProxyClient: @unchecked Sendable {
             completion: .contentProcessed { [weak self] error in
                 guard let self, self.upstream === connection else { return }
                 guard error != nil, self.stage != .done else { return }
-                if self.stage == .relaying { self.finish() } else { self.failOrRetry() }
+                if self.stage == .relaying { self.finish() }
+                else { self.failOrRetry(retryable: self.stage == .socksConnect) }
             }
         )
     }
@@ -1441,7 +1511,7 @@ private final class LocalProxyClient: @unchecked Sendable {
                 if self.stage == .relaying || self.stage == .done { return }
             }
             if error != nil || isComplete {
-                self.failOrRetry()
+                self.failOrRetry(retryable: self.stage == .socksConnect)
                 return
             }
             self.readUpstreamHandshake(on: connection)
@@ -1456,7 +1526,7 @@ private final class LocalProxyClient: @unchecked Sendable {
             let version = buffer[0], method = buffer[1]
             buffer.removeFirst(2)
             guard version == 5, method != 0xFF else {
-                failOrRetry()
+                failOrRetry(retryable: false)
                 return
             }
             if method == 2 {
@@ -1479,19 +1549,28 @@ private final class LocalProxyClient: @unchecked Sendable {
                 )
                 processHandshake(on: connection)
             } else if method == 0 {
+                // Credentials configured but server chose no-auth:
+                // refuse the downgrade instead of tunnelling
+                // unauthenticated.
+                let hasCredential = !(forwarder?.settings.username.isEmpty ?? true)
+                    || !(forwarder?.password.isEmpty ?? true)
+                guard !hasCredential else {
+                    failOrRetry(retryable: false)
+                    return
+                }
                 stage = .socksConnect
                 armTimer(seconds: 8)
                 sendUpstream(socksConnectRequest, on: connection)
                 processHandshake(on: connection)
             } else {
-                failOrRetry()
+                failOrRetry(retryable: false)
             }
         case .socksAuth:
             guard buffer.count >= 2 else { return }
             let status = buffer[1]
             buffer.removeFirst(2)
             guard status == 0 else {
-                failOrRetry()
+                failOrRetry(retryable: false)
                 return
             }
             stage = .socksConnect
@@ -1510,12 +1589,12 @@ private final class LocalProxyClient: @unchecked Sendable {
                 guard buffer.count >= 5 else { return }
                 expected = 7 + Int(buffer[4])
             default:
-                failOrRetry()
+                failOrRetry(retryable: true)
                 return
             }
             guard buffer.count >= expected else { return }
             guard reply == 0 else {
-                failOrRetry()
+                failOrRetry(retryable: true)
                 return
             }
             let leftover = Array(buffer[expected...])
@@ -1572,7 +1651,7 @@ private final class LocalProxyClient: @unchecked Sendable {
     /// sends FIN to the destination and stops only this
     /// direction; the tunnel finishes when both directions have
     /// EOFed, or immediately on any error. Any data resets the
-    /// 120-second idle timer.
+    /// 600-second idle timer.
     private func pump(
         from source: NWConnection, to destination: NWConnection?,
         isClientSource: Bool
@@ -1646,7 +1725,7 @@ private final class LocalProxyClient: @unchecked Sendable {
             self.finish()
         }
         idleTimer = work
-        queue.asyncAfter(deadline: .now() + 120, execute: work)
+        queue.asyncAfter(deadline: .now() + 600, execute: work)
     }
 
     // MARK: Lifecycle
@@ -1658,14 +1737,22 @@ private final class LocalProxyClient: @unchecked Sendable {
             switch self.stage {
             case .resolving:
                 self.fallbackToDomainCandidate()
-            case .socksTCP, .socksGreeting, .socksAuth, .socksConnect:
-                self.failOrRetry()
+            case .socksConnect:
+                // CONNECT timeout indicts the target address.
+                self.failOrRetry(retryable: true)
+            case .socksTCP, .socksGreeting, .socksAuth:
+                self.failOrRetry(retryable: false)
             default:
                 self.fail()
             }
         }
         timer = work
-        queue.asyncAfter(deadline: .now() + seconds, execute: work)
+        // Never let a stage timer run past the global deadline.
+        var effective = seconds
+        if let tunnelDeadline {
+            effective = min(effective, max(0.1, tunnelDeadline.timeIntervalSinceNow))
+        }
+        queue.asyncAfter(deadline: .now() + effective, execute: work)
     }
 
     /// Pre-tunnel failure: tell the client, then close. The send
@@ -1693,29 +1780,6 @@ private final class LocalProxyClient: @unchecked Sendable {
                 }
             )
         }
-    }
-
-    /// Loopback token mismatch: challenge once and close. The
-    /// system proxy stack retries with the credential it was
-    /// handed; anything else stays locked out.
-    private func rejectUnauthorized() {
-        guard stage != .done else { return }
-        stage = .done
-        timer?.cancel()
-        idleTimer?.cancel()
-        upstream?.cancel()
-        let response = Array(
-            ("HTTP/1.1 407 Proxy Authentication Required\r\n"
-                + "Proxy-Authenticate: Basic realm=\"local\"\r\n"
-                + "Content-Length: 0\r\n\r\n").utf8
-        )
-        client.send(
-            content: Data(response),
-            completion: .contentProcessed { _ in
-                self.client.cancel()
-                self.forwarder?.remove(self)
-            }
-        )
     }
 
     private func finish() {
