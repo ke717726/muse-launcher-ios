@@ -11,7 +11,7 @@ name: Build unsigned IPA
     # jobs (proceed=false, run stays green) instead of failing red for a
     # push the unpack workflow is about to handle correctly. The old tree
     # still never builds or publishes; unpack dispatches the real build.
-    paths-ignore: [MuseLauncher-1.5.7-source.zip]
+    paths-ignore: [MuseLauncher-1.5.7-source.zip, MuseLauncher-1.5.7-source__4.zip]
   workflow_dispatch:
     inputs:
       # unpack-source.yml passes the exact commit it just pushed. When set,
@@ -40,7 +40,7 @@ jobs:
   # on a cheap Linux runner before any macOS build or Release upload.
   # publish needs build, which needs this job with proceed=true.
   guard:
-    name: Guard tree state (no source zip / hidden, 1.5.7 (50))
+    name: Guard tree state (no source zip / hidden, 1.5.7 (51))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -57,7 +57,7 @@ jobs:
         id: detect
         run: |
           set -euo pipefail
-          if [ -e MuseLauncher-1.5.7-source.zip ] || [ -L MuseLauncher-1.5.7-source.zip ]; then
+          if [ -e MuseLauncher-1.5.7-source.zip ] || [ -L MuseLauncher-1.5.7-source.zip ] || [ -e MuseLauncher-1.5.7-source__4.zip ] || [ -L MuseLauncher-1.5.7-source__4.zip ]; then
             echo "Source zip still in tree: this is the pre-unpack tree."
             echo "Skipping build/publish (not a failure); unpack-source.yml"
             echo "will commit the unpacked source and dispatch the real build"
@@ -488,7 +488,7 @@ jobs:
               || { echo "expected_sha $EXPECTED_SHA != publishing commit $GITHUB_SHA" >&2; exit 1; }
           fi
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test ! -e MuseLauncher-1.5.7-source.zip && test ! -e hidden
+          test ! -e MuseLauncher-1.5.7-source.zip && test ! -e MuseLauncher-1.5.7-source__4.zip && test ! -e hidden
           git ls-files | LC_ALL=C sort > /tmp/publish-tracked.txt
           grep -v '^#' Scripts/source-manifest.txt | grep -v '^$' | LC_ALL=C sort > /tmp/publish-manifest.txt
           diff -u /tmp/publish-manifest.txt /tmp/publish-tracked.txt \
@@ -579,14 +579,14 @@ jobs:
             # release's notes otherwise keep naming the previous commit
             # while the asset now comes from this one.
             gh release edit v1.5.7 \
-              --title "MuseLauncher 1.5.7 (50)" \
-              --notes "Unsigned IPA for MuseLauncher 1.5.7 (50), built on macos-26 from commit $GITHUB_SHA. Bundle ID com.misskey24.muselauncher. Minimum iOS 17.0. IPA sha256: $IPA_SHA256 (see MuseLauncher-unsigned.ipa.sha256)."
+              --title "MuseLauncher 1.5.7 (51)" \
+              --notes "Unsigned IPA for MuseLauncher 1.5.7 (51), built on macos-26 from commit $GITHUB_SHA. Bundle ID com.misskey24.muselauncher. Minimum iOS 17.0. IPA sha256: $IPA_SHA256 (see MuseLauncher-unsigned.ipa.sha256)."
           else
             test -z "$TAG_SHA" || { echo "Tag v1.5.7 exists without a release; refusing" >&2; exit 1; }
             gh release create v1.5.7 MuseLauncher-unsigned.ipa MuseLauncher-unsigned.ipa.sha256 \
               --target "$GITHUB_SHA" \
-              --title "MuseLauncher 1.5.7 (50)" \
-              --notes "Unsigned IPA for MuseLauncher 1.5.7 (50), built on macos-26 from commit $GITHUB_SHA. Bundle ID com.misskey24.muselauncher. Minimum iOS 17.0. IPA sha256: $IPA_SHA256 (see MuseLauncher-unsigned.ipa.sha256)."
+              --title "MuseLauncher 1.5.7 (51)" \
+              --notes "Unsigned IPA for MuseLauncher 1.5.7 (51), built on macos-26 from commit $GITHUB_SHA. Bundle ID com.misskey24.muselauncher. Minimum iOS 17.0. IPA sha256: $IPA_SHA256 (see MuseLauncher-unsigned.ipa.sha256)."
           fi
           # Post-conditions: the tag still resolves to the built
           # commit, and the published asset digest matches the IPA
