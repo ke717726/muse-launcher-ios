@@ -138,6 +138,12 @@ final class SharedSpaceStore: ObservableObject {
     /// concurrent import cannot overwrite/clear a newer
     /// import's progress.
     private var importProgressGeneration = 0
+    /// Spaces deleted this launch. An import that was
+    /// copying bytes while its space was deleted must not
+    /// recreate the directory/manifest afterwards; UUIDs
+    /// are never reused, so the tombstone is permanent
+    /// for the process.
+    private var deletedSpaceIDs: Set<UUID> = []
 
     /// Reference-design cap for a single stored file.
     nonisolated static let maxFileSize: Int64 = 256 * 1024 * 1024
@@ -282,9 +288,25 @@ final class SharedSpaceStore: ObservableObject {
             var loadedEnabled = true
             if let index {
                 loadedEnabled = index.enabled
+                // Duplicate space IDs (corrupt/tampered index)
+                // would share one directory/manifest and
+                // overwrite each other's entries: keep the
+                // first, drop later duplicates. Bound
+                // accounts dedupe the same way.
+                var seenSpaceIDs: Set<UUID> = []
                 loadedSpaces = Array(
-                    index.spaces.prefix(Self.maxSpaces)
-                )
+                    index.spaces
+                        .filter {
+                            seenSpaceIDs.insert($0.id).inserted
+                        }
+                        .prefix(Self.maxSpaces)
+                ).map { space in
+                    var space = space
+                    var seenBound: Set<UUID> = []
+                    space.boundAccounts = space.boundAccounts
+                        .filter { seenBound.insert($0.id).inserted }
+                    return space
+                }
                 for space in loadedSpaces {
                     let manifestURL = root
                         .appendingPathComponent(
@@ -298,11 +320,25 @@ final class SharedSpaceStore: ObservableObject {
                            ManifestFile.self,
                            from: manifestURL
                                .appendingPathExtension("bak")
-                       ) {
+                       ), manifest.spaceID == space.id {
+                        // Duplicate entry IDs / stored names
+                        // (corrupt/tampered manifest) would
+                        // alias two entries to one file and
+                        // break delete/rename identity: keep
+                        // the first of each.
+                        var seenEntryIDs: Set<UUID> = []
+                        var seenStoredNames: Set<String> = []
                         loadedEntries[space.id] = Array(
-                            manifest.entries.prefix(
-                                Self.maxEntriesPerSpace
-                            )
+                            manifest.entries
+                                .filter {
+                                    seenEntryIDs.insert($0.id)
+                                        .inserted
+                                        && seenStoredNames.insert(
+                                            $0.storedFileName
+                                                .lowercased()
+                                        ).inserted
+                                }
+                                .prefix(Self.maxEntriesPerSpace)
                         ).map { entry in
                             var entry = entry
                             entry.size = min(
@@ -313,6 +349,9 @@ final class SharedSpaceStore: ObservableObject {
                         }
                     } else if FileManager.default.fileExists(
                         atPath: manifestURL.path
+                    ) || FileManager.default.fileExists(
+                        atPath: manifestURL
+                            .appendingPathExtension("bak").path
                     ) {
                         // Manifest present but unreadable: keep
                         // the space and its files, flag it,
@@ -499,6 +538,7 @@ final class SharedSpaceStore: ObservableObject {
                         "corrupt-\(stamp)-\(UUID().uuidString.prefix(8))"
                     )
                     try FileManager.default.copyItem(at: url, to: archive)
+                    pruneCorruptArchives(for: url, keeping: 3)
                 }
             }
             try atomicWrite(data, to: url)
@@ -517,6 +557,28 @@ final class SharedSpaceStore: ObservableObject {
             return WriteOutcome(
                 success: false, cache: cachedBefore,
                 lastBackup: lastBackup
+            )
+        }
+    }
+
+    /// Keep only the newest `keeping` `<file>.corrupt-*`
+    /// archives beside `url`; repeated corruption must not
+    /// accumulate unbounded copies in the space directory.
+    private nonisolated static func pruneCorruptArchives(
+        for url: URL, keeping: Int
+    ) {
+        let directory = url.deletingLastPathComponent()
+        let prefix = url.lastPathComponent + ".corrupt-"
+        guard let names = try? FileManager.default
+            .contentsOfDirectory(atPath: directory.path) else {
+            return
+        }
+        let archives = names
+            .filter { $0.hasPrefix(prefix) }
+            .sorted(by: >)
+        for name in archives.dropFirst(max(0, keeping)) {
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent(name)
             )
         }
     }
@@ -605,7 +667,12 @@ final class SharedSpaceStore: ObservableObject {
 
     @discardableResult
     private func persistManifest(spaceID: UUID) -> Bool {
-        guard isLoaded else { return false }
+        // A deleted space's manifest must never be rewritten
+        // (that recreates its directory after deletion).
+        guard isLoaded, space(id: spaceID) != nil,
+              !deletedSpaceIDs.contains(spaceID) else {
+            return false
+        }
         let ok = writeJSON(
             ManifestFile(
                 version: 1,
@@ -731,6 +798,7 @@ final class SharedSpaceStore: ObservableObject {
     /// Deletes a space, its manifest and all of its files. This is the
     /// only way to dissolve a binding.
     func deleteSpace(id: UUID) {
+        deletedSpaceIDs.insert(id)
         let removedSpaces = spaces
         let removedEntries = entriesBySpace[id]
         let wasDegraded = degradedSpaceIDs.contains(id)
@@ -746,6 +814,7 @@ final class SharedSpaceStore: ObservableObject {
         // directory, instead of leaving an index that still
         // lists a space whose files are gone.
         guard persistIndex() else {
+            deletedSpaceIDs.remove(id)
             spaces = removedSpaces
             entriesBySpace[id] = removedEntries
             if wasDegraded { degradedSpaceIDs.insert(id) }
@@ -854,6 +923,24 @@ final class SharedSpaceStore: ObservableObject {
         var importedEntries: [SharedFileEntry] = []
         importedEntries.reserveCapacity(urls.count)
         for url in urls {
+            // Space deleted / binding lost mid-batch: stop
+            // instead of copying more files into it.
+            guard space(id: spaceID) != nil,
+                  !deletedSpaceIDs.contains(spaceID),
+                  canUse(
+                      spaceID: spaceID,
+                      accountID: actingAccount.id
+                  ) else {
+                if importedEntries.isEmpty {
+                    return .failure(.notBound)
+                }
+                guard await persistImportedEntries(
+                    importedEntries, spaceID: spaceID
+                ) else {
+                    return .failure(.saveFailed)
+                }
+                return .success(importedEntries.count)
+            }
             let result = await importOneFile(
                 spaceID: spaceID,
                 sourceURL: url,
@@ -891,6 +978,14 @@ final class SharedSpaceStore: ObservableObject {
         spaceID: UUID
     ) async -> Bool {
         guard !entries.isEmpty else { return true }
+        // Deleted while the batch copied: roll the files
+        // back, never rewrite the manifest into a recreated
+        // directory.
+        guard space(id: spaceID) != nil,
+              !deletedSpaceIDs.contains(spaceID) else {
+            await rollbackImportedEntries(entries, spaceID: spaceID)
+            return false
+        }
         guard persistManifest(spaceID: spaceID) else {
             await rollbackImportedEntries(entries, spaceID: spaceID)
             return false
@@ -1020,7 +1115,10 @@ final class SharedSpaceStore: ObservableObject {
         payload: ImportPayload,
         persistManifestAfter: Bool
     ) async -> Result<SharedFileEntry, ImportError> {
-        guard space(id: spaceID) != nil else { return .failure(.unreadable) }
+        guard space(id: spaceID) != nil,
+              !deletedSpaceIDs.contains(spaceID) else {
+            return .failure(.unreadable)
+        }
         guard (entriesBySpace[spaceID]?.count ?? 0) < Self.maxEntriesPerSpace else {
             return .failure(.spaceFull)
         }
@@ -1093,11 +1191,15 @@ final class SharedSpaceStore: ObservableObject {
         // (or in a manifest written into its recreated directory)
         // and the entry cap is never exceeded. No suspension
         // point between here and the append.
-        guard space(id: spaceID) != nil else {
+        guard space(id: spaceID) != nil,
+              !deletedSpaceIDs.contains(spaceID) else {
             await Self.removeFileDetached(destination)
             return .failure(.saveFailed)
         }
-        guard (entriesBySpace[spaceID]?.count ?? 0) < Self.maxEntriesPerSpace else {
+        guard (entriesBySpace[spaceID]?.count ?? 0) < Self.maxEntriesPerSpace,
+              !(entriesBySpace[spaceID] ?? []).contains(
+                  where: { $0.id == entryID }
+              ) else {
             await Self.removeFileDetached(destination)
             return .failure(.spaceFull)
         }
@@ -1244,7 +1346,7 @@ final class SharedSpaceStore: ObservableObject {
     @discardableResult
     func renameEntry(spaceID: UUID, entryID: UUID, name: String) -> Bool {
         let clean = Self.sanitizedFileName(name)
-        guard !clean.isEmpty,
+        guard !clean.isEmpty, space(id: spaceID) != nil,
               var entries = entriesBySpace[spaceID],
               let index = entries.firstIndex(where: { $0.id == entryID }) else {
             return false
@@ -1267,7 +1369,8 @@ final class SharedSpaceStore: ObservableObject {
     }
 
     func deleteEntry(spaceID: UUID, entryID: UUID) {
-        guard var entries = entriesBySpace[spaceID],
+        guard space(id: spaceID) != nil,
+              var entries = entriesBySpace[spaceID],
               let index = entries.firstIndex(where: { $0.id == entryID }) else {
             return
         }
@@ -2227,9 +2330,22 @@ final class SharedSpaceStore: ObservableObject {
         // Archive copy no longer needed once entries are staged.
         try? fm.removeItem(at: archiveURL)
         guard archive.count <= 501 else { return .failure(.tooLarge) }
-        guard let manifestEntry = archive.first(where: {
+        // Duplicate archive paths (incl. case-folded) and
+        // multiple manifests are ambiguous: which bytes a
+        // manifest entry means must never be a coin flip.
+        var seenArchivePaths: Set<String> = []
+        for entry in archive {
+            guard seenArchivePaths.insert(
+                entry.path.lowercased()
+            ).inserted else {
+                return .failure(.invalidArchive)
+            }
+        }
+        let manifestEntries = archive.filter {
             ($0.path as NSString).lastPathComponent == "manifest.json"
-        }), manifestEntry.size <= 8 * 1024 * 1024,
+        }
+        guard manifestEntries.count == 1,
+              let manifestEntry = manifestEntries.first, manifestEntry.size <= 8 * 1024 * 1024,
               let manifestData = ZipArchive.readBounded(
                   url: manifestEntry.url, limit: 8 * 1024 * 1024
               ),
@@ -2280,7 +2396,18 @@ final class SharedSpaceStore: ObservableObject {
         files.reserveCapacity(rawEntries.count)
         var resolvedPaths: Set<String> = []
         resolvedPaths.reserveCapacity(rawEntries.count)
+        var seenRawIDs: Set<String> = []
         for raw in rawEntries {
+            // Entry IDs are remapped on commit, but a
+            // manifest carrying duplicate IDs is corrupt/
+            // tampered and must not import as if valid.
+            if let rawID = raw["id"] as? String, !rawID.isEmpty {
+                guard seenRawIDs.insert(
+                    rawID.lowercased()
+                ).inserted else {
+                    return .failure(.invalidArchive)
+                }
+            }
             let name = (raw["name"] as? String) ?? (raw["title"] as? String) ?? ""
             let filePath = (raw["file"] as? String) ?? (raw["path"] as? String) ?? ""
             guard !name.isEmpty, !filePath.isEmpty,
@@ -2357,6 +2484,12 @@ final class SharedSpaceStore: ObservableObject {
         // bytes, as the old temp-file path did, rather than
         // trusting the archive's summary field.
         for file in pending.files {
+            // Space deleted mid-commit: stop, keep staging
+            // for retry, never persist into a recreated dir.
+            guard space(id: space.id) != nil,
+                  !deletedSpaceIDs.contains(space.id) else {
+                return .failure(.saveFailed)
+            }
             // The staged bytes must still be exactly what parsing
             // validated; a truncated staging file fails the whole
             // import instead of landing as a short entry.
@@ -2383,6 +2516,10 @@ final class SharedSpaceStore: ObservableObject {
                 deleteSpace(id: space.id)
                 return .failure(.saveFailed)
             }
+        }
+        guard space(id: space.id) != nil,
+              !deletedSpaceIDs.contains(space.id) else {
+            return .failure(.saveFailed)
         }
         if !pending.files.isEmpty, !persistManifest(spaceID: space.id) {
             deleteSpace(id: space.id)

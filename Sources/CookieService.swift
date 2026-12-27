@@ -12,6 +12,27 @@ import WebKit
 enum CookieService {
     static let sessionCookieName = "hatch_sess"
 
+    /// One path口径 everywhere: an empty cookie path means
+    /// "/" (RFC 6265 default-path), so identity, read-back
+    /// verification and session checks all compare the
+    /// normalized form instead of disagreeing on "" vs "/".
+    static func normalizedPath(_ path: String) -> String {
+        path.isEmpty ? "/" : path
+    }
+
+    /// Session-cookie predicate shared by login state and
+    /// usability: muse domain AND root path. A hatch_sess
+    /// scoped to /api is never sent to the chat pages, so
+    /// it is not a usable sign-in for this app -- the old
+    /// hasUsableSessionCookie ignored path while loginState
+    /// required "/", and export/restore disagreed with the
+    /// login badge about the same cookie.
+    static func isSessionCookie(_ cookie: HTTPCookie) -> Bool {
+        cookie.name == sessionCookieName
+            && isMuseCookieDomain(cookie.domain)
+            && normalizedPath(cookie.path) == "/"
+    }
+
     /// The account's own id is its stable data-store identifier.
     /// Compat: older builds could instead point an account at a
     /// rotated identifier (derived from the removed proxy
@@ -371,7 +392,7 @@ enum CookieService {
                 CookieIdentity(
                     name: cookie.name,
                     domain: cookie.domain.lowercased(),
-                    path: cookie.path
+                    path: normalizedPath(cookie.path)
                 )
             }
             var byIdentity: [CookieIdentity: HTTPCookie] = [:]
@@ -494,19 +515,32 @@ enum CookieService {
         }
     }
 
+    /// All cookies for an account, or nil when the store
+    /// could not be read (timeout / deleted account).
+    /// Callers must not read nil as "empty store": a timeout
+    /// is unknown, and treating it as empty reported
+    /// logged-out, exported empty credentials, and cleared
+    /// identity gates on a merely wedged WebContent process.
     @MainActor
-    static func allCookies(for accountID: UUID) async -> [HTTPCookie] {
+    static func allCookiesIfReadable(
+        for accountID: UUID
+    ) async -> [HTTPCookie]? {
         // Deleted accounts refuse reads: touching their store
         // again would recreate a persistent store for a ghost
         // account (and could resurrect data deletion removed).
         guard !deletedAccountIDs.contains(accountID) else {
-            return []
+            return nil
         }
         let identifier = await resolvedIdentifier(for: accountID)
         guard !deletedAccountIDs.contains(accountID) else {
-            return []
+            return nil
         }
-        return await allCookies(inStore: identifier)
+        return await allCookiesIfReadable(inStore: identifier)
+    }
+
+    @MainActor
+    static func allCookies(for accountID: UUID) async -> [HTTPCookie] {
+        await allCookiesIfReadable(for: accountID) ?? []
     }
 
     /// Writes one cookie; false when the account is deleted,
@@ -572,14 +606,17 @@ enum CookieService {
         guard await migrateLegacyStoreIfNeeded(for: accountID) else {
             return .unknown
         }
-        let cookies = await allCookies(inStore: accountID)
+        // Timeout is unknown, never loggedOut.
+        guard let cookies = await allCookiesIfReadable(
+            inStore: accountID
+        ) else {
+            return .unknown
+        }
         return loginState(from: cookies)
     }
 
     static func loginState(from cookies: [HTTPCookie]) -> LoginState {
-        let candidates = cookies.filter {
-            $0.name == sessionCookieName && isMuseCookieDomain($0.domain) && $0.path == "/"
-        }
+        let candidates = cookies.filter(isSessionCookie)
         if candidates.isEmpty {
             return .loggedOut
         }
@@ -600,8 +637,7 @@ enum CookieService {
     static func hasUsableSessionCookie(_ cookies: [HTTPCookie]) -> Bool {
         let now = Date()
         return cookies.contains { cookie in
-            guard cookie.name == sessionCookieName,
-                  isMuseCookieDomain(cookie.domain) else {
+            guard isSessionCookie(cookie) else {
                 return false
             }
             guard let expires = cookie.expiresDate else { return true }

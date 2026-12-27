@@ -35,7 +35,12 @@ enum CredentialService {
         var totalCookies = 0
 
         for account in accounts {
-            let cookies = await CookieService.allCookies(for: account.id)
+            // Timeout (nil) is not an empty store: it is
+            // reported as missing login below, never as a
+            // captured-but-empty credential set.
+            let readableCookies = await CookieService
+                .allCookiesIfReadable(for: account.id)
+            let cookies = readableCookies ?? []
             var archiveCookies = cookies.compactMap(archiveCookie(from:))
             // Importer caps: <=1000 cookies per account, <=20000
             // total, each value <=16384 chars. Keep the session
@@ -71,7 +76,8 @@ enum CredentialService {
                 archiveCookies = Array(archiveCookies.prefix(max(0, cookieBudget)))
             }
             totalCookies += archiveCookies.count
-            let captured = CookieService.hasUsableSessionCookie(cookies)
+            let captured = readableCookies != nil
+                && CookieService.hasUsableSessionCookie(cookies)
                 && archiveCookies.contains {
                     $0.name == CookieService.sessionCookieName
                 }

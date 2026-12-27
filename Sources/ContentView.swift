@@ -224,6 +224,11 @@ struct ContentView: View {
                     // lives in WebViewStore.
                     Task { @MainActor in
                         guard let store, let webStore else { return }
+                        // Prewarm (non-selected) pages do not
+                        // probe: identity/avatar DOM scans run
+                        // when the account is actually selected.
+                        guard store.selectedAccountID == accountID
+                        else { return }
                         await Self.probeAndApplyIdentity(
                             accountID: accountID, store: store, webStore: webStore
                         )
@@ -409,8 +414,16 @@ struct ContentView: View {
                 // open), so accounts are probed once per cycle
                 // whether or not the sheet is up.
                 guard accountStore.taskBoardEnabled else { return }
+                // Idle降频: 6s while anything runs/waits,
+                // backing off to 12s then 24s when every
+                // account stays idle; activity resets to 6s.
+                var idleCycles = 0
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 6_000_000_000)
+                    let interval: UInt64 = idleCycles >= 5
+                        ? 24_000_000_000
+                        : (idleCycles >= 2
+                            ? 12_000_000_000 : 6_000_000_000)
+                    try? await Task.sleep(nanoseconds: interval)
                     if accountStore.taskBoardEnabled, scenePhase == .active,
                        !KeyboardActivityCenter.shared.isBusyForPageWork {
                         await taskBoard.refresh(
@@ -418,6 +431,12 @@ struct ContentView: View {
                             activatedIDs: activatedAccountIDs,
                             webViewStore: webViewStore
                         )
+                        let active = taskBoard.snapshots.values
+                            .contains {
+                                $0.status == .running
+                                    || $0.status == .waitingApproval
+                            }
+                        idleCycles = active ? 0 : idleCycles + 1
                     }
                 }
             }
@@ -1456,6 +1475,7 @@ struct ContentView: View {
             account: account,
             knownURLHash: account.autoAvatarURLHash,
             hasCachedImage: hasCachedImage,
+            identityKnown: account.identity != nil,
             currentAccount: {
                 store.accounts.first(where: { $0.id == accountID })
             }

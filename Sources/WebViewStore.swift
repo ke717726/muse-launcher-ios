@@ -635,7 +635,12 @@ final class WebViewStore: ObservableObject {
         // view. A tap on the page's own play control still counts
         // as the required user action.
         configuration.mediaTypesRequiringUserActionForPlayback = .all
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        // Script may open a window only from a user gesture:
+        // an unprompted window.open must not hijack the
+        // current chat (createWebViewWith loads popups into
+        // this same web view and additionally gates them to
+        // link taps / Muse / sign-in sources).
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         installUserScripts(on: configuration.userContentController)
         // B3/C4: install already-compiled rule lists now; if
@@ -1326,6 +1331,7 @@ final class WebViewStore: ObservableObject {
         setLoadBlockedReason(nil, for: accountID)
         loadGenerations.removeValue(forKey: accountID)
         assistantAvatarLastProbeAt.removeValue(forKey: accountID)
+        assistantAvatarKnownProbedThisLaunch.remove(accountID)
         assistantAvatarInFlight.remove(accountID)
         assistantAvatarSummaries.removeValue(forKey: accountID)
         identityLastProbeAt.removeValue(forKey: accountID)
@@ -1445,29 +1451,18 @@ final class WebViewStore: ObservableObject {
         }
     }
 
-    /// Keyboard show stops the injected auto-approve scanner
-    /// (see applyAutoApprove); keyboard hide schedules its
-    /// restart through the idle wait instead of re-injecting
-    /// the large start script inside the hide animation. A
-    /// switch/off/remove in between clears the pending restart,
-    /// so nothing restarts for an account no longer desired.
-    private var keyboardStopDeferred = false
-    /// Account whose scanner was paused (not stopped) by the
-    /// willShow tiny pause script. Cleared when the deferred
-    /// stop lands or the scanner is stopped/switched off;
-    /// if the keyboard hides first, this is who gets resumed.
+    /// Account whose scanner was paused (not stopped) by
+    /// the willShow tiny pause script; keyboard hide resumes
+    /// exactly this account in place. Cleared on resume or
+    /// when the scanner is stopped/switched off.
     private var autoApprovePausedAccountID: UUID?
 
     private func handleKeyboardVisibilityChange(_ visible: Bool) {
         if visible {
             // Synchronous tiny pause in the willShow turn
-            // itself: one property write in the page, no DOM
-            // reads. The full stop is still deferred past the
-            // keyboard animation (below), but without this
-            // the scanner's mutation observer and interval
-            // kept scanning through the animation and early
-            // typing -- its input pause only throttled scans,
-            // it did not stop the mutation callbacks.
+            // itself: pause() disconnects the observer and
+            // clears the interval, no DOM reads, so nothing
+            // scans through the animation or early typing.
             if let appliedID = autoApproveAppliedAccountID,
                let webView = webViews[appliedID] {
                 webView.evaluateJavaScript(
@@ -1476,23 +1471,20 @@ final class WebViewStore: ObservableObject {
                 )
                 autoApprovePausedAccountID = appliedID
             }
-            if keyboardStopDeferred { return }
-            keyboardStopDeferred = true
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 350_000_000)
-                guard let self else { return }
-                self.keyboardStopDeferred = false
-                if KeyboardActivityCenter.shared.isVisible {
-                    self.applyAutoApprove(keyboardVisible: true)
-                }
-            }
+            // Keyboard show/hide is pause/resume only: the
+            // scanner instance (observer disconnected,
+            // interval cleared by pause()) stays in the page
+            // and resumes in place. The old deferred stop +
+            // start-script re-injection on every keyboard
+            // cycle reset attempt counts and paid a large
+            // script parse per typing session. Stopping is
+            // reserved for level-off / account switch /
+            // page-finish-while-typing (applyAutoApprove).
         } else if autoApprovePendingRestartID != nil {
             scheduleAutoApproveDeferred()
         } else if let pausedID = autoApprovePausedAccountID {
-            // Keyboard hid before the deferred stop fired:
-            // the scanner was only paused, never stopped, so
-            // no restart is owed -- unpause it in place
-            // (preserving its attempt counts/menu state).
+            // Resume in place (attempt counts/menu state
+            // preserved); no start-script re-injection.
             autoApprovePausedAccountID = nil
             if autoApproveAppliedAccountID == pausedID {
                 webViews[pausedID]?.evaluateJavaScript(
@@ -1750,22 +1742,49 @@ final class WebViewStore: ObservableObject {
         return info
     }
 
+    /// Host+path identity for page binding: query/fragment
+    /// changes (tracking params, SPA state) are the same
+    /// page, a different host or path is not. Full-URL
+    /// equality used to abort a send whose URL merely gained
+    /// a query item, and the retry then sent the prompt
+    /// again.
+    static func sameHostPath(_ lhs: URL?, _ rhs: URL?) -> Bool {
+        guard let lhs, let rhs,
+              let lhsHost = lhs.host?.lowercased(),
+              let rhsHost = rhs.host?.lowercased(),
+              lhsHost == rhsHost else {
+            return false
+        }
+        func normalizedPath(_ url: URL) -> String {
+            var path = url.path
+            while path.count > 1, path.hasSuffix("/") {
+                path.removeLast()
+            }
+            return path.isEmpty ? "/" : path
+        }
+        return normalizedPath(lhs) == normalizedPath(rhs)
+    }
+
     /// Fills the account page composer without sending. Retries briefly
     /// while the page is still loading/hydrating.
     func fillComposer(accountID: UUID, text: String) async -> Bool {
         guard let webView = webViews[accountID] else { return false }
         for attempt in 0..<12 {
-            // Never inject text into an external page the user
-            // navigated to while this was retrying.
-            guard webViews[accountID] === webView,
-                  URLPolicy.isMuseHost(webView.url?.host) else {
-                return false
-            }
             if attempt > 0 {
                 try? await Task.sleep(nanoseconds: 700_000_000)
             }
             while KeyboardActivityCenter.shared.isVisible, !Task.isCancelled {
                 await KeyboardActivityCenter.shared.waitUntilIdle(timeout: 5)
+            }
+            // Re-check AFTER every wait, immediately before
+            // injecting: the sleep/keyboard wait above is
+            // exactly when the user can navigate away, and
+            // the old entry-only check then filled whatever
+            // page replaced the chat.
+            guard !Task.isCancelled,
+                  webViews[accountID] === webView,
+                  URLPolicy.isMuseHost(webView.url?.host) else {
+                return false
             }
             if let raw = try? await webView.evaluateJavaScript(
                    InjectedScripts.fillComposerScript(text: text),
@@ -1803,7 +1822,7 @@ final class WebViewStore: ObservableObject {
         func stillBoundPage(_ boundURL: URL?) -> Bool {
             webViews[accountID] === webView
                 && URLPolicy.isMuseHost(webView.url?.host)
-                && webView.url == boundURL
+                && Self.sameHostPath(webView.url, boundURL)
         }
         for round in 0..<3 {
             if round > 0 {
@@ -2155,9 +2174,22 @@ final class WebViewStore: ObservableObject {
         // submitting whatever composer replaced it.
         let boundURL = webView.url
         func stillBoundPage() -> Bool {
-            webViews[accountID] === webView
-                && URLPolicy.isMuseHost(webView.url?.host)
-                && webView.url == boundURL
+            guard webViews[accountID] === webView,
+                  URLPolicy.isMuseHost(webView.url?.host) else {
+                return false
+            }
+            if Self.sameHostPath(webView.url, boundURL) {
+                return true
+            }
+            // A first send from the root/new-chat page creates
+            // the conversation URL (/chat/<id>) as it lands;
+            // that path change is the same dispatch, not a
+            // page switch. Treating it as unbound returned
+            // .notMusePage after the click and the retry
+            // duplicated the prompt.
+            let boundPath = boundURL?.path ?? ""
+            return boundPath.isEmpty || boundPath == "/"
+                || boundPath == "/chat" || boundPath == "/new"
         }
         let baseline = await workflowSnapshot(accountID: accountID)
         // Count-growth evidence needs a real baseline: an
@@ -2261,14 +2293,34 @@ final class WebViewStore: ObservableObject {
         guard clicked else { return .sendNotConfirmed }
 
         // Verify: composer cleared, probe running, or message count grew.
+        // Bounded by one 30s deadline shared with the keyboard
+        // wait: the old loop waited out the keyboard with no
+        // cap, so a keyboard left up parked verification (and
+        // the run) forever. Cancellation is checked every
+        // round; exhausting the budget is sendNotConfirmed,
+        // which keeps the attempt marker for evidence-checking
+        // instead of re-sending.
+        let verifyDeadline = Date().addingTimeInterval(30)
         for _ in 0..<24 {
+            guard Date() < verifyDeadline, !Task.isCancelled else {
+                return .sendNotConfirmed
+            }
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard await sendGate() else { return .cancelled }
-            while KeyboardActivityCenter.shared.isVisible, !Task.isCancelled {
-                await KeyboardActivityCenter.shared.waitUntilIdle(timeout: 5)
+            while KeyboardActivityCenter.shared.isVisible,
+                  !Task.isCancelled {
+                let remaining = verifyDeadline.timeIntervalSinceNow
+                guard remaining > 0 else { return .sendNotConfirmed }
+                await KeyboardActivityCenter.shared.waitUntilIdle(
+                    timeout: min(5, remaining)
+                )
             }
+            guard !Task.isCancelled else { return .cancelled }
             guard await sendGate() else { return .cancelled }
             guard webViews[accountID] === webView else { return .notActivated }
+            // Evidence must come from the bound page: another
+            // chat's empty composer must not confirm this send.
+            guard stillBoundPage() else { continue }
             let snapshot = await workflowSnapshot(accountID: accountID)
             // Gate after the snapshot await before reporting
             // `.sent`. A pause waited out here cannot unsend a
@@ -2581,8 +2633,16 @@ final class WebViewStore: ObservableObject {
         // AccountStore, so the transition is observed here, where
         // the gates live). Session-cookie-only .unknown after
         // .loggedOut also means a session just appeared.
-        let cookies = await CookieService.allCookies(for: accountID)
-        let loginState = CookieService.loginState(from: cookies)
+        // Timeout (nil) is unknown, not an empty store:
+        // loginState must not flip to loggedOut (which
+        // would clear gates / stop probing) on a wedged
+        // cookie store.
+        let readableCookies = await CookieService
+            .allCookiesIfReadable(for: accountID)
+        let cookies = readableCookies ?? []
+        let loginState = readableCookies == nil
+            ? LoginState.unknown
+            : CookieService.loginState(from: cookies)
         if identityLastLoginState[accountID] == .loggedOut,
            loginState != .loggedOut {
             clearIdentityGates(accountID: accountID)
@@ -3021,6 +3081,7 @@ final class WebViewStore: ObservableObject {
         configuration.websiteDataStore =
             sourceWebView.configuration.websiteDataStore
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.allowsInlineMediaPlayback = false
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         // Phone width (responsive layout / entry cards match the
@@ -3398,6 +3459,11 @@ final class WebViewStore: ObservableObject {
     /// candidates need several agreeing signals.
     private static let assistantAvatarScoreThreshold = 55
     private var assistantAvatarLastProbeAt: [UUID: Date] = [:]
+    /// Accounts whose avatar already probed this launch
+    /// while identity + cached avatar were both known:
+    /// probing stops for the launch (manual force aside).
+    /// Not cleared on web-view eviction, only on forget.
+    private var assistantAvatarKnownProbedThisLaunch: Set<UUID> = []
     private var assistantAvatarInFlight: Set<UUID> = []
     private var assistantAvatarSummaries: [UUID: String] = [:]
 
@@ -3437,11 +3503,22 @@ final class WebViewStore: ObservableObject {
         account: Account,
         knownURLHash: String?,
         hasCachedImage: Bool,
+        identityKnown: Bool = false,
         force: Bool = false,
         currentAccount: @MainActor () -> Account?
     ) async -> AssistantAvatarFetch? {
         let accountID = account.id
         guard !assistantAvatarInFlight.contains(accountID) else {
+            return nil
+        }
+        // Tiered probing: identity known + avatar cached +
+        // source hash known means there is nothing to learn
+        // after one check per launch; stop probing (the old
+        // 30-minute re-probe ran heavy DOM scans forever).
+        // Manual force (re-detect) always runs.
+        if !force, identityKnown, hasCachedImage,
+           knownURLHash != nil,
+           assistantAvatarKnownProbedThisLaunch.contains(accountID) {
             return nil
         }
         if !force, let last = assistantAvatarLastProbeAt[accountID] {
@@ -3468,6 +3545,9 @@ final class WebViewStore: ObservableObject {
             return nil
         }
         assistantAvatarLastProbeAt[accountID] = Date()
+        if identityKnown, hasCachedImage, knownURLHash != nil {
+            assistantAvatarKnownProbedThisLaunch.insert(accountID)
+        }
         assistantAvatarInFlight.insert(accountID)
         defer { assistantAvatarInFlight.remove(accountID) }
 
@@ -4066,8 +4146,12 @@ final class WebViewStore: ObservableObject {
         identityProbeInFlight.insert(accountID)
         defer { identityProbeInFlight.remove(accountID) }
 
-        let cookies = await CookieService.allCookies(for: accountID)
-        let login = CookieService.loginState(from: cookies)
+        let readableCookies = await CookieService
+            .allCookiesIfReadable(for: accountID)
+        let cookies = readableCookies ?? []
+        let login = readableCookies == nil
+            ? LoginState.unknown
+            : CookieService.loginState(from: cookies)
         let cookieIdentity = CookieService.identity(from: cookies)
         let cookieNames = Array(Set(
             cookies

@@ -985,6 +985,20 @@ final class AccountStore: ObservableObject {
             "accounts.json.corrupt.\(stamp)-\(UUID().uuidString.prefix(8))"
         )
         try? fileManager.copyItem(at: url, to: destination)
+        // Cap corrupt archives at the newest 3: repeated
+        // corruption must not accumulate unbounded copies.
+        if let names = try? fileManager.contentsOfDirectory(
+            atPath: supportDirectory.path
+        ) {
+            let archives = names
+                .filter { $0.hasPrefix("accounts.json.corrupt.") }
+                .sorted(by: >)
+            for name in archives.dropFirst(3) {
+                try? fileManager.removeItem(
+                    at: supportDirectory.appendingPathComponent(name)
+                )
+            }
+        }
     }
 
     // MARK: - Persisting

@@ -204,6 +204,11 @@ final class WorkflowStore: ObservableObject {
     /// load: persist() then refuses to write rather than overwrite
     /// the only (damaged but possibly recoverable) copy.
     private var persistenceBlocked = false
+    /// False until the async load publishes. Mutations and
+    /// persists are refused before then, so nothing can
+    /// overwrite the on-disk store from the empty initial
+    /// state or be discarded when the load lands.
+    @Published private(set) var isLoaded = false
 
     static let maxTemplates = 50
     static let maxRuns = 50
@@ -237,7 +242,7 @@ final class WorkflowStore: ObservableObject {
     }
 
     init() {
-        load()
+        loadAsync()
     }
 
     func configure(
@@ -301,6 +306,7 @@ final class WorkflowStore: ObservableObject {
     }
 
     func clearBreakers(accountID: UUID? = nil) {
+        guard isLoaded else { return }
         if accountID == nil, breakers.isEmpty, consecutiveFailures.isEmpty {
             return
         }
@@ -326,6 +332,7 @@ final class WorkflowStore: ObservableObject {
         plannerAccountID: UUID,
         saveAsTemplateName: String?
     ) -> UUID? {
+        guard isLoaded else { return nil }
         let trimmedTask = task.trimmingCharacters(in: .whitespacesAndNewlines)
         let participants = Array(NSOrderedSet(array: participantIDs)) as? [UUID] ?? participantIDs
         guard !trimmedTask.isEmpty,
@@ -361,11 +368,13 @@ final class WorkflowStore: ObservableObject {
     }
 
     func deleteTemplate(id: UUID) {
+        guard isLoaded else { return }
         templates.removeAll { $0.id == id }
         persist()
     }
 
     func deleteRun(id: UUID) {
+        guard isLoaded else { return }
         if isEngineRunning, engineRunID == id {
             // Signal this run's loop to exit; it observes its own
             // cancel flag in every wait. The flag must stay set
@@ -382,13 +391,16 @@ final class WorkflowStore: ObservableObject {
         if activeRunID == id {
             activeRunID = nil
         }
+        restoreActiveRunID()
         persist()
+        launchQueuedIfPossible()
     }
 
     /// Replaces the node list after user editing. Refused while the
     /// engine is actively executing (pause or wait for an attention
     /// stop first). Returns a localization key on validation failure.
     func updateNodes(runID: UUID, nodes: [WorkflowNode]) -> String? {
+        guard isLoaded else { return "workflow_invalid_run" }
         guard let run = self.run(id: runID) else { return "workflow_invalid_run" }
         if isEngineRunning, engineRunID == runID,
            run.status == .running || run.status == .planning {
@@ -430,11 +442,70 @@ final class WorkflowStore: ObservableObject {
 
     // MARK: - Engine control
 
+    /// Another run that is still active (planning / plan
+    /// review / running / paused / needs attention).
+    private func otherActiveRun(excluding id: UUID) -> WorkflowRun? {
+        runs.first { $0.id != id && $0.status.isActive }
+    }
+
+    /// Re-point activeRunID at a still-active run instead of
+    /// dropping it: deleting/cancelling/completing the
+    /// pointed-at run must not orphan another active run
+    /// (its pause/resume/badge all key off activeRunID).
+    private func restoreActiveRunID() {
+        if let activeRunID,
+           run(id: activeRunID)?.status.isActive == true {
+            return
+        }
+        if let engineRunID,
+           run(id: engineRunID)?.status.isActive == true {
+            activeRunID = engineRunID
+            return
+        }
+        activeRunID = runs.first { $0.status.isActive }?.id
+    }
+
+    /// Launch the head queued run when nothing else is
+    /// active. Queued runs are never discarded for being
+    /// paused/plan-review/needs-attention; only deleted or
+    /// terminal runs leave the queue unlaunched.
+    private func launchQueuedIfPossible() {
+        guard isLoaded, !isEngineRunning else { return }
+        while let queued = queuedRunIDs.first {
+            guard let queuedRun = run(id: queued) else {
+                queuedRunIDs.removeFirst()
+                continue
+            }
+            guard queuedRun.status.isActive else {
+                queuedRunIDs.removeFirst()
+                continue
+            }
+            // Another active run owns the slot: keep this
+            // one queued (not discarded, not overwriting).
+            guard otherActiveRun(excluding: queued) == nil else {
+                restoreActiveRunID()
+                return
+            }
+            queuedRunIDs.removeFirst()
+            activeRunID = queued
+            onActivateAccounts?(queuedRun.participantIDs)
+            launchEngine(runID: queued)
+            return
+        }
+        restoreActiveRunID()
+    }
+
     /// Explicit user start/resume. Only one run executes at a time.
     @discardableResult
     func startRun(id: UUID) -> Bool {
-        guard let run = self.run(id: id) else { return false }
-        if let activeRunID, activeRunID != id, isEngineRunning {
+        guard isLoaded, let run = self.run(id: id) else { return false }
+        // Never overwrite another active run's slot, whether
+        // the engine is driving it, it is paused, or it is
+        // waiting on attention/plan review: the other run
+        // would lose its active pointer (and its resume
+        // path) while still being live. The user finishes
+        // or cancels it first; this run stays as-is.
+        if otherActiveRun(excluding: id) != nil {
             saveError = "workflow_another_running"
             return false
         }
@@ -501,7 +572,8 @@ final class WorkflowStore: ObservableObject {
     }
 
     func resolveAttention(runID: UUID, resolution: WorkflowResolution) {
-        guard let run = self.run(id: runID), run.attention != nil else { return }
+        guard isLoaded,
+              let run = self.run(id: runID), run.attention != nil else { return }
         // Resolving a stop must never double as plan
         // confirmation; abort is the only action allowed from
         // planReview, everything else waits for startRun.
@@ -520,6 +592,15 @@ final class WorkflowStore: ObservableObject {
             return
         }
         if !isEngineRunning {
+            // Another active run owns the slot: keep the
+            // resolution pending for this run instead of
+            // overwriting activeRunID and orphaning it. It
+            // is consumed when this run is started after
+            // the other finishes/cancels.
+            guard otherActiveRun(excluding: runID) == nil else {
+                restoreActiveRunID()
+                return
+            }
             // Relaunched with a pending stop: restart the loop, which
             // consumes the resolution at its attention gate.
             activeRunID = runID
@@ -576,23 +657,12 @@ final class WorkflowStore: ObservableObject {
             self.engineTask = nil
             self.engineRunID = nil
             self.foregroundPaused = false
-            // Drive the next queued run, dropping any that were
-            // deleted/cancelled/finished while waiting. The rest
-            // stay queued behind it.
-            while let queued = self.queuedRunIDs.first {
-                self.queuedRunIDs.removeFirst()
-                guard let queuedRun = self.run(id: queued),
-                      queuedRun.status.isActive else {
-                    continue
-                }
-                self.activeRunID = queued
-                self.onActivateAccounts?(queuedRun.participantIDs)
-                self.launchEngine(runID: queued)
-                return
-            }
-            if self.activeRun?.status.isActive != true {
-                self.activeRunID = nil
-            }
+            // Drive the next queued run. Deleted/terminal
+            // runs leave the queue; a queued run behind a
+            // still-active run (paused/plan-review/attention)
+            // stays queued instead of being discarded or
+            // overwriting that run's active slot.
+            self.launchQueuedIfPossible()
         }
     }
 
@@ -608,7 +678,7 @@ final class WorkflowStore: ObservableObject {
     /// node nothing can pick up. Without this, `running`/`verifying`
     /// nodes were invisible to the picker and every retry landed
     /// back on the same blocked attention stop forever.
-    private static func normalizeOrphanedNode(_ node: inout WorkflowNode) {
+    private nonisolated static func normalizeOrphanedNode(_ node: inout WorkflowNode) {
         guard node.status == .running || node.status == .verifying else { return }
         node.leaseExpiresAt = nil
         if node.output.isEmpty {
@@ -649,6 +719,11 @@ final class WorkflowStore: ObservableObject {
         cancelRequestedRunIDs.remove(runID)
         pauseRequestedRunIDs.remove(runID)
         queuedRunIDs.removeAll { $0 == runID }
+        if activeRunID == runID {
+            activeRunID = nil
+        }
+        restoreActiveRunID()
+        launchQueuedIfPossible()
     }
 
     // MARK: - Persistence (atomic write + .bak rotation)
@@ -693,7 +768,51 @@ final class WorkflowStore: ObservableObject {
         return Self.decodeStoreFile(data) != nil
     }
 
-    private func load() {
+    /// Async load: stat + read + JSON decode (up to 32MB)
+    /// run on the serial IO queue, publish on the main
+    /// actor. Init used to do all of it synchronously on
+    /// the main actor, blocking first frame. Mutations and
+    /// persists are refused until `isLoaded` (see guards),
+    /// so the empty initial state can never overwrite disk
+    /// or swallow a mutation the load then discards.
+    private func loadAsync() {
+        let url = fileURL
+        Self.ioQueue.async { [weak self] in
+            let loaded = Self.loadFromDisk(fileURL: url)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                MainActor.assumeIsolated {
+                    self.templates = loaded.templates
+                    self.runs = loaded.runs
+                    self.breakers = loaded.breakers
+                    self.persistenceBlocked = loaded.persistenceBlocked
+                    if loaded.persistenceBlocked {
+                        self.saveError = "save_failed"
+                    }
+                    self.activeRunID = self.runs.first {
+                        $0.status.isActive
+                    }?.id
+                    self.isLoaded = true
+                }
+            }
+        }
+    }
+
+    /// Value snapshot from the off-main load. The element
+    /// types are plain Codable value structs; the wrapper
+    /// is unchecked-Sendable only to cross from the IO
+    /// queue to the main actor once at launch.
+    private struct LoadedStore: @unchecked Sendable {
+        var templates: [WorkflowTemplate] = []
+        var runs: [WorkflowRun] = []
+        var breakers: [WorkflowBreaker] = []
+        var persistenceBlocked = false
+    }
+
+    private nonisolated static func loadFromDisk(
+        fileURL: URL
+    ) -> LoadedStore {
+        var loaded = LoadedStore()
         let backupURL = fileURL.appendingPathExtension("bak")
         // Classify each file instead of collapsing "missing" and
         // "corrupt" into one nil: a corrupt file is quarantined
@@ -702,7 +821,7 @@ final class WorkflowStore: ObservableObject {
         // an empty state. If quarantine fails, persistence is
         // blocked rather than destructive.
         func read(_ url: URL) -> StoreFile? {
-            guard fileManager.fileExists(atPath: url.path) else { return nil }
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
             // Size-check via stat BEFORE reading: an oversized
             // file (legacy write, corruption) must be quarantined
             // without first loading it whole into memory.
@@ -711,7 +830,9 @@ final class WorkflowStore: ObservableObject {
                let file = Self.decodeStoreFile(data) {
                 return file
             }
-            quarantineCorruptFile(url)
+            if !quarantineCorruptFile(url) {
+                loaded.persistenceBlocked = true
+            }
             return nil
         }
         let main = read(fileURL)
@@ -744,11 +865,28 @@ final class WorkflowStore: ObservableObject {
             }
         }
         guard let file = main ?? backup else {
-            return
+            return loaded
         }
-        templates = Array(file.templates.prefix(Self.maxTemplates))
-        breakers = file.breakers.filter { $0.cooldownUntil > Date() }
-        runs = Array(file.runs.prefix(Self.maxRuns)).map { run in
+        loaded.templates = Array(
+            file.templates.prefix(Self.maxTemplates)
+        )
+        loaded.breakers = file.breakers.filter {
+            $0.cooldownUntil > Date()
+        }
+        // Cap history without ever dropping an active run
+        // that happens to sit past the prefix.
+        let activeCount = file.runs.filter {
+            $0.status.isActive
+        }.count
+        let historyBudget = max(0, Self.maxRuns - activeCount)
+        var historyKept = 0
+        let cappedRuns = file.runs.filter { run in
+            if run.status.isActive { return true }
+            guard historyKept < historyBudget else { return false }
+            historyKept += 1
+            return true
+        }
+        loaded.runs = cappedRuns.map { run in
             var run = run
             // Restore the size invariants current code writes
             // under, for records saved before they existed: node
@@ -812,7 +950,7 @@ final class WorkflowStore: ObservableObject {
             }
             return run
         }
-        activeRunID = runs.first { $0.status.isActive }?.id
+        return loaded
     }
 
     /// Moves a corrupt store file aside as
@@ -820,18 +958,49 @@ final class WorkflowStore: ObservableObject {
     /// its bytes for manual recovery. Failure blocks persistence:
     /// writing anyway would destroy the damaged copy (and, via
     /// rotation, the good backup behind it).
-    private func quarantineCorruptFile(_ url: URL, blockOnFailure: Bool = true) {
+    /// True when the corrupt file was moved aside (or was
+    /// already gone). False means persistence must block:
+    /// writing anyway would destroy the damaged copy.
+    /// Also prunes older corrupt archives for the same file
+    /// to the newest few, so repeated corruption cannot
+    /// accumulate unbounded copies.
+    private nonisolated static func quarantineCorruptFile(
+        _ url: URL
+    ) -> Bool {
         let stamp = Int(Date().timeIntervalSince1970)
         let destination = url.appendingPathExtension(
             "corrupt-\(stamp)-\(UUID().uuidString.prefix(8))"
         )
         do {
-            try fileManager.moveItem(at: url, to: destination)
+            try FileManager.default.moveItem(at: url, to: destination)
         } catch {
-            if blockOnFailure {
-                persistenceBlocked = true
-                saveError = "save_failed"
+            if FileManager.default.fileExists(atPath: url.path) {
+                return false
             }
+            return true
+        }
+        pruneCorruptArchives(for: url, keeping: 3)
+        return true
+    }
+
+    /// Keep only the newest `keeping` `<file>.corrupt-*`
+    /// archives beside `url`; delete older ones.
+    nonisolated static func pruneCorruptArchives(
+        for url: URL, keeping: Int
+    ) {
+        let directory = url.deletingLastPathComponent()
+        let prefix = url.lastPathComponent + ".corrupt-"
+        guard let names = try? FileManager.default
+            .contentsOfDirectory(atPath: directory.path) else {
+            return
+        }
+        let archives = names
+            .filter { $0.hasPrefix(prefix) }
+            .sorted(by: >)
+        for name in archives.dropFirst(max(0, keeping)) {
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent(name)
+            )
         }
     }
 
@@ -1083,7 +1252,7 @@ final class WorkflowStore: ObservableObject {
     /// survive a relaunch, so sending anyway can duplicate.
     @discardableResult
     private func persist() -> Bool {
-        guard !persistenceBlocked else {
+        guard isLoaded, !persistenceBlocked else {
             saveError = "save_failed"
             return false
         }
@@ -1157,7 +1326,7 @@ final class WorkflowStore: ObservableObject {
     }
 
     private func flushPersistAsync(slimPass: Int = 0) {
-        guard !persistenceBlocked else {
+        guard isLoaded, !persistenceBlocked else {
             saveError = "save_failed"
             return
         }
@@ -1353,17 +1522,22 @@ final class WorkflowStore: ObservableObject {
 
     private func trimHistory() {
         guard runs.count > Self.maxRuns else { return }
+        // Active runs are never trimmed, however many there
+        // are; only terminal/draft history is capped, in
+        // original order.
+        let activeCount = runs.filter { $0.status.isActive }.count
+        let historyBudget = max(0, Self.maxRuns - activeCount)
         var kept: [WorkflowRun] = []
-        var terminalKept = 0
+        var historyKept = 0
         for run in runs {
             if run.status.isActive {
                 kept.append(run)
-            } else if terminalKept < Self.maxRuns {
+            } else if historyKept < historyBudget {
                 kept.append(run)
-                terminalKept += 1
+                historyKept += 1
             }
         }
-        runs = Array(kept.prefix(Self.maxRuns + 5))
+        runs = kept
     }
 
     @discardableResult
@@ -2351,6 +2525,21 @@ extension WorkflowStore {
         return "\(url.host?.lowercased() ?? "")\(path)"
     }
 
+    /// Persisted binding form: host+path only, no query or
+    /// fragment. Storing the full URL bound the step to
+    /// transient query state; when the page URL later
+    /// dropped/changed it, the bound conversation no longer
+    /// matched and recovery could re-send. Root/new-chat
+    /// pages keep their URL (no conversation identity yet).
+    private static func boundConversationURL(
+        _ urlString: String
+    ) -> String {
+        guard let key = conversationKey(urlString) else {
+            return urlString
+        }
+        return "https://" + key
+    }
+
     /// True when a snapshot may belong to the bound conversation:
     /// unbound (legacy/root baseline) accepts, a bound step only
     /// accepts its own conversation.
@@ -2559,7 +2748,9 @@ extension WorkflowStore {
                 baselineText: snapshot.assistantText,
                 baselineAccountID: accountID,
                 baselineFingerprint: fingerprint,
-                conversationURL: snapshot.urlString
+                conversationURL: Self.boundConversationURL(
+                    snapshot.urlString
+                )
             )
             // Critical: an unpersisted baseline must not be sent
             // against. Nothing has been filled/clicked yet, so
@@ -2705,7 +2896,9 @@ extension WorkflowStore {
             if !(await passSendGate(runID: runID)) {
                 return .cancelled
             }
-            state.conversationURL = snapshot.urlString
+            state.conversationURL = Self.boundConversationURL(
+                snapshot.urlString
+            )
             _ = saveState(state)
         }
         let reply = await waitForReply(

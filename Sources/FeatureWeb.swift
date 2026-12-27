@@ -394,7 +394,7 @@ enum ReadingPosition {
           ? Math.max(1, inner.scrollHeight - inner.clientHeight) : 1;
         var docRange = doc
           ? Math.max(1, doc.scrollHeight - doc.clientHeight) : 1;
-        var useInner = inner && innerY > 0;
+        var useInner = inner && innerY > 0 && innerRange > 200;
         return {
           y: Math.round(y),
           innerY: Math.round(innerY),
@@ -564,9 +564,12 @@ enum ReadingPosition {
       // non-passive scroll listener forces the compositor to
       // wait on JS before scrolling -- direct scroll jank.
       document.addEventListener('scroll', function(event) {
+        // No layout reads here: scrollHeight/clientHeight
+        // on every scroll event forced layout on the input
+        // path. Record the candidate only; snapshot()
+        // validates its range once in the trailing timer.
         var target = event.target;
-        if (target && target !== document && target.nodeType === 1 &&
-            target.scrollHeight - target.clientHeight > 200) {
+        if (target && target !== document && target.nodeType === 1) {
           lastScroller = target;
         }
         scheduleSave();

@@ -445,6 +445,38 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     // MARK: - WKNavigationDelegate
 
+    /// Non-web schemes a user tap may hand to the system.
+    /// Everything else (app-specific schemes, shortcuts,
+    /// settings deep links, ...) is refused: a page must not
+    /// be able to drive another app just because the user
+    /// tapped a link whose real destination was disguised.
+    private static let externalSchemes: Set<String> = [
+        "tel", "mailto", "sms", "facetime", "facetime-audio",
+    ]
+
+    private static func isMainFrameAction(
+        _ navigationAction: WKNavigationAction
+    ) -> Bool {
+        navigationAction.targetFrame?.isMainFrame ?? true
+    }
+
+    private static func isUserGestureAction(
+        _ navigationAction: WKNavigationAction
+    ) -> Bool {
+        navigationAction.navigationType == .linkActivated
+            || navigationAction.navigationType == .formSubmitted
+    }
+
+    /// Downloads only on a user gesture or in the main frame:
+    /// a subframe must never auto-download (drive-by file)
+    /// without the user tapping it.
+    private static func downloadAllowed(
+        _ navigationAction: WKNavigationAction
+    ) -> Bool {
+        isUserGestureAction(navigationAction)
+            || isMainFrameAction(navigationAction)
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -487,7 +519,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             handleCleartextHTTP(navigationAction, in: webView)
             decisionHandler(.cancel)
         } else if navigationAction.shouldPerformDownload,
-           ["https", "blob", "data"].contains(scheme) {
+           ["https", "blob", "data"].contains(scheme),
+           Self.downloadAllowed(navigationAction) {
             // Explicit download intent (a[download] / context-menu
             // download). WKDownload fetches through this web
             // view's own data store, so the account cookies
@@ -500,16 +533,40 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // a gesture-less programmatic navigation -- let
             // WebKit try, and surface its failure if it cannot.
             decisionHandler(.download)
+        } else if navigationAction.shouldPerformDownload {
+            // Subframe auto-download (no user gesture, not the
+            // main frame) or a download scheme we never serve.
+            decisionHandler(.cancel)
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: t("download_blocked")
+            )
+        } else if scheme == "javascript"
+            || (["data", "blob"].contains(scheme)
+                && Self.isMainFrameAction(navigationAction))
+            || (scheme == "about"
+                && Self.isMainFrameAction(navigationAction)
+                && !Self.isSafeWhileLoadBlocked(url)) {
+            // Main-frame data:/blob:/about: navigation replaces
+            // the chat with attacker-controlled content (and
+            // javascript: runs in the current page's context);
+            // none of them is a legitimate main-frame load.
+            // Subframe data:/blob: embeds still work, and
+            // a[download] was handled above.
+            decisionHandler(.cancel)
         } else if URLPolicy.inAppSchemes.contains(scheme) {
             // Same-page navigation stays in-app even to external sites;
             // the return bar appears for non-Muse, non-auth pages.
             decisionHandler(.allow)
-        } else if navigationAction.navigationType == .linkActivated {
-            // Only a real user tap may hand a non-web scheme
-            // (tel:, mailto:, another app) to the system. A page
-            // redirect/script must never auto-open an external app
-            // -- that escapes this account's data-store
-            // isolation without the user choosing it.
+        } else if navigationAction.navigationType == .linkActivated,
+                  Self.externalSchemes.contains(scheme) {
+            // Only a real user tap may hand a whitelisted
+            // non-web scheme (tel:/mailto:/sms:/facetime:) to
+            // the system. A page redirect/script must never
+            // auto-open an external app -- that escapes this
+            // account's data-store isolation without the user
+            // choosing it -- and arbitrary app schemes are
+            // refused even on a tap.
             UIApplication.shared.open(url, options: [:], completionHandler: nil)
             decisionHandler(.cancel)
         } else {
@@ -556,6 +613,13 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         var request = navigationAction.request
         request.url = upgraded
         if navigationAction.shouldPerformDownload {
+            guard Self.downloadAllowed(navigationAction) else {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_blocked")
+                )
+                return
+            }
             downloadSelfRetain = self
             webView.startDownload(using: request) {
                 [weak self] download in
@@ -615,7 +679,19 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // target=_blank / window.open attachment links, which
         // createWebViewWith loads into this same web view.
         if !navigationResponse.canShowMIMEType || Self.isAttachment(response) {
-            decisionHandler(.download)
+            // Server-driven downloads only from the main
+            // frame: a subframe attachment response is a
+            // drive-by download with no user gesture behind
+            // it that this delegate can verify.
+            if navigationResponse.isForMainFrame {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(.cancel)
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_blocked")
+                )
+            }
         } else {
             decisionHandler(.allow)
         }
@@ -1022,17 +1098,39 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             }
             return nil
         }
+        // A popup loads into THIS web view (there is no second
+        // window), so an unprompted window.open hijacks the
+        // current chat. javaScriptCanOpenWindowsAutomatically
+        // is off, so script popups already need a user
+        // gesture; on top of that, a popup may only take over
+        // the page when it is a real link tap or it comes
+        // from a Muse / sign-in page (the auth flows that
+        // legitimately open windows). Anything else is
+        // dropped and the current page stays put.
+        let sourceHost = navigationAction.sourceFrame.request.url?.host
+        let popupAllowed =
+            navigationAction.navigationType == .linkActivated
+            || URLPolicy.isMuseHost(sourceHost)
+            || URLPolicy.isAuthHost(sourceHost)
         if scheme == "http" {
             // Same https upgrade as the action policy: a
             // cleartext popup/download must neither load under
             // a non-existent ATS exception nor escape to
             // Safari. targetFrame is nil here, so the helper
             // loads/downloads in this web view.
-            handleCleartextHTTP(navigationAction, in: webView)
+            if popupAllowed {
+                handleCleartextHTTP(navigationAction, in: webView)
+            } else if navigationAction.shouldPerformDownload {
+                presentDownloadAlert(
+                    title: t("download_failed"),
+                    message: t("download_blocked")
+                )
+            }
             return nil
         }
         if navigationAction.shouldPerformDownload,
-           ["https", "blob", "data"].contains(scheme) {
+           ["https", "blob", "data"].contains(scheme),
+           popupAllowed {
             // target=_blank / window.open download: start a real
             // WKDownload on this web view (same data store, so
             // cookies apply) instead of loading the file
@@ -1049,16 +1147,26 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             }
             return nil
         }
-        if URLPolicy.inAppSchemes.contains(scheme) {
-            // Muse, sign-in and ordinary external popups all stay
-            // inside this account's web view (the return bar
-            // appears for external pages). Never auto-open Safari:
-            // that would drop the per-account data-store
-            // isolation, including
-            // for window.open calls the user never tapped. The
-            // explicit "open in Safari" button remains available.
+        if navigationAction.shouldPerformDownload {
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: t("download_blocked")
+            )
+            return nil
+        }
+        if scheme == "https", popupAllowed {
+            // Muse, sign-in and user-tapped external popups
+            // stay inside this account's web view (the return
+            // bar appears for external pages). Never auto-open
+            // Safari: that would drop the per-account
+            // data-store isolation. The explicit "open in
+            // Safari" button remains available. data:/blob:/
+            // javascript:/about: popups never load here: they
+            // would replace the chat with page-controlled
+            // content (downloads were handled above).
             webView.load(navigationAction.request)
-        } else if navigationAction.navigationType == .linkActivated {
+        } else if navigationAction.navigationType == .linkActivated,
+                  Self.externalSchemes.contains(scheme) {
             UIApplication.shared.open(url, options: [:], completionHandler: nil)
         }
         return nil

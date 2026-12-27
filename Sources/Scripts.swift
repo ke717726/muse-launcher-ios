@@ -356,6 +356,7 @@ enum InjectedScripts {
       var lastScanAt = 0;
       var observer = null;
       var settled = false;
+      var dirty = false;
       var injectedAt = Date.now();
       var scanWindowMs = 30000;
 
@@ -367,6 +368,7 @@ enum InjectedScripts {
       function latch() {
         if (settled) return;
         settled = true;
+        dirty = false;
         if (debounce) { clearTimeout(debounce); debounce = null; }
         if (observer) { observer.disconnect(); observer = null; }
         document.removeEventListener("load", onLoad, true);
@@ -570,6 +572,7 @@ enum InjectedScripts {
       }
 
       function scan() {
+        dirty = false;
         if (settled) return;
         // Scans are confined to 30s after injection: past
         // that the avatar has settled one way or another,
@@ -630,11 +633,49 @@ enum InjectedScripts {
       document.addEventListener("load", onLoad, true);
       document.addEventListener("error", onError, true);
       try {
-        observer = new MutationObserver(function () {
-          schedule(4000);
+        // Narrow + dirty-flagged: streaming text/class
+        // mutations must not wake this script or churn its
+        // timer. Only an added IMG/header/nav subtree (or
+        // an img src swap) marks dirty, and only the first
+        // dirty mark schedules a scan.
+        observer = new MutationObserver(function (records) {
+          if (settled || dirty) return;
+          for (var i = 0; i < records.length; i++) {
+            var record = records[i];
+            if (record.type === "attributes") {
+              if (record.target && record.target.tagName === "IMG") {
+                dirty = true;
+                break;
+              }
+              continue;
+            }
+            if (record.target && record.target.closest
+                && record.target.closest(
+                  "header, nav, [role='banner']")) {
+              dirty = true;
+              break;
+            }
+            var added = record.addedNodes || [];
+            for (var j = 0; j < added.length; j++) {
+              var node = added[j];
+              if (!node || node.nodeType !== 1) continue;
+              if (node.tagName === "IMG"
+                  || node.tagName === "HEADER"
+                  || node.tagName === "NAV"
+                  || (node.querySelector
+                      && node.querySelector(
+                        "header img, nav img, [role='banner'] img"))) {
+                dirty = true;
+                break;
+              }
+            }
+            if (dirty) break;
+          }
+          if (dirty) schedule(4000);
         });
         observer.observe(document.documentElement, {
-          childList: true, subtree: true
+          childList: true, subtree: true,
+          attributes: true, attributeFilter: ["src"]
         });
       } catch (e) {}
       scan();

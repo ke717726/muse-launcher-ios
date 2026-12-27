@@ -959,7 +959,15 @@ enum CookieJSONBackup {
 
     @MainActor
     static func exportData(for accountID: UUID) async throws -> Data {
-        try exportData(from: await CookieService.allCookies(for: accountID))
+        // Timeout is not an empty store: refuse instead of
+        // writing an empty export the user trusts.
+        guard let cookies = await CookieService
+            .allCookiesIfReadable(for: accountID) else {
+            throw NSError(
+                domain: "MuseLauncher.CookieExport", code: 1
+            )
+        }
+        return try exportData(from: cookies)
     }
 
     /// Import goes through the A4 parser so validation, caps, dedupe
@@ -1720,6 +1728,11 @@ final class DraftBoxStore: ObservableObject {
     /// or nil when both title and body are empty.
     @discardableResult
     func upsert(_ draft: LocalDraft) -> LocalDraft? {
+        // Reload-merge before persisting: another instance
+        // (sheet + list) may have saved/deleted since this
+        // one loaded, and persisting the stale array would
+        // overwrite its changes and resurrect deletions.
+        reload()
         var stored = draft
         stored.accountID = accountID
         stored.title = String(
@@ -1754,12 +1767,21 @@ final class DraftBoxStore: ObservableObject {
     }
 
     func delete(id: UUID) {
+        reload()
         drafts.removeAll { $0.id == id }
         persist()
     }
 
     func delete(at offsets: IndexSet) {
-        drafts.remove(atOffsets: offsets)
+        // Offsets index the list the user saw; capture IDs
+        // first, then reload-merge and delete by ID so a
+        // concurrent save is neither overwritten nor
+        // resurrected.
+        let ids = Set(offsets.compactMap {
+            drafts.indices.contains($0) ? drafts[$0].id : nil
+        })
+        reload()
+        drafts.removeAll { ids.contains($0.id) }
         persist()
     }
 
@@ -1781,7 +1803,12 @@ final class DraftBoxStore: ObservableObject {
             // the next save silently overwrite it.
             let corruptKey = key + ".corrupt"
             if UserDefaults.standard.data(forKey: corruptKey) == nil {
-                UserDefaults.standard.set(data, forKey: corruptKey)
+                // One archive only, size-capped: an oversized
+                // corrupt blob must not pin megabytes in
+                // defaults forever.
+                UserDefaults.standard.set(
+                    Data(data.prefix(1_000_000)), forKey: corruptKey
+                )
             }
             return []
         }
@@ -2125,7 +2152,9 @@ final class BookmarkStore: ObservableObject {
         ) else {
             let corruptKey = Self.defaultsKey + ".corrupt"
             if UserDefaults.standard.data(forKey: corruptKey) == nil {
-                UserDefaults.standard.set(data, forKey: corruptKey)
+                UserDefaults.standard.set(
+                    Data(data.prefix(1_000_000)), forKey: corruptKey
+                )
             }
             bookmarks = []
             return
@@ -2189,6 +2218,10 @@ final class BookmarkStore: ObservableObject {
         title: String, url: URL, accountID: UUID?
     ) -> Bookmark? {
         guard Self.isBookmarkable(url) else { return nil }
+        // Reload-merge (see DraftBoxStore.upsert): never
+        // persist a stale array over another instance's
+        // saves/deletions.
+        reload()
         let cleanTitle = String(
             title.trimmingCharacters(in: .whitespacesAndNewlines)
                 .prefix(Self.maxTitleCharacters)
@@ -2216,6 +2249,7 @@ final class BookmarkStore: ObservableObject {
     /// Star-toggle for the current page; returns the new state.
     @discardableResult
     func toggle(title: String, url: URL, accountID: UUID?) -> Bool {
+        reload()
         if let existing = bookmark(url: url, accountID: accountID) {
             remove(id: existing.id)
             return false
@@ -2224,6 +2258,7 @@ final class BookmarkStore: ObservableObject {
     }
 
     func rename(id: UUID, title: String) {
+        reload()
         guard var target = bookmarks.first(where: { $0.id == id })
         else { return }
         target.title = String(
@@ -2234,6 +2269,7 @@ final class BookmarkStore: ObservableObject {
     }
 
     func markOpened(id: UUID) {
+        reload()
         guard var target = bookmarks.first(where: { $0.id == id })
         else { return }
         target.lastOpenedAt = Date()
@@ -2241,6 +2277,7 @@ final class BookmarkStore: ObservableObject {
     }
 
     func remove(id: UUID) {
+        reload()
         bookmarks.removeAll { $0.id == id }
         persist()
     }
