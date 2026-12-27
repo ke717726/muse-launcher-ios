@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Network
+import WebKit
 
 /// TCP parameters that never consult the system proxy settings:
 /// every direct connection this file makes (reachability check,
@@ -523,12 +524,25 @@ extension ProxyTester {
                 format: t("proxy_stage_exit_ip"),
                 ip, "\(ipResult.milliseconds ?? 0)"
             ))
+            let museOK = await httpsReachable(settings: settings, password: password, url: "https://muse.ai/")
+            lines.append(t(museOK ? "proxy_stage_muse_ok" : "proxy_stage_muse_failed"))
         } else {
             lines.append(String(format: t("proxy_stage_exit_ip_failed"), ipResult.message))
-            return lines.joined(separator: "\n")
         }
-        let museOK = await httpsReachable(settings: settings, password: password, url: "https://muse.ai/")
-        lines.append(t(museOK ? "proxy_stage_muse_ok" : "proxy_stage_muse_failed"))
+        // Stage 4: same data-store proxy path as the account
+        // page. Separates "URLSession proxied" from "WebView
+        // actually proxied" in one screenshot.
+        let webViewResult = await WebViewExitIPProbe.run(
+            settings: settings, password: password
+        )
+        if let ip = webViewResult.exitIP {
+            lines.append(String(format: t("proxy_stage_webview_exit_ip"), ip))
+        } else {
+            lines.append(String(
+                format: t("proxy_stage_webview_exit_ip_failed"),
+                webViewResult.message
+            ))
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -1848,5 +1862,152 @@ private final class LocalProxyClient: @unchecked Sendable {
             node = current.pointee.ai_next
         }
         return candidates
+    }
+}
+
+/// Stage-4 probe: loads an IP echo page in a hidden WKWebView
+/// whose data store gets proxyConfigurations exactly the way
+/// WebViewStore.makeWebView sets it (fresh identifier, proxy
+/// set before the web view exists). If stage 2 passes and
+/// this fails, the WebView network path -- not the proxy --
+/// is the broken layer. One-shot: 15s timeout, store removed
+/// on completion.
+// Main-thread only by construction: run() is @MainActor and
+// the continuation body executes synchronously there;
+// navigation/evaluateJavaScript callbacks and the timeout
+// all arrive on the main queue.
+final class WebViewExitIPProbe: NSObject, WKNavigationDelegate {
+    private var webView: WKWebView?
+    private var storeIdentifier: UUID?
+    private var continuation: CheckedContinuation<ProxyTester.Result, Never>?
+    private var timeoutWork: DispatchWorkItem?
+    private var finished = false
+
+    @MainActor
+    static func run(
+        settings: ProxySettings?, password: String
+    ) async -> ProxyTester.Result {
+        let probe = WebViewExitIPProbe()
+        return await probe.run(settings: settings, password: password)
+    }
+
+    private func run(
+        settings: ProxySettings?, password: String
+    ) async -> ProxyTester.Result {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            let identifier = UUID()
+            storeIdentifier = identifier
+            let dataStore = WKWebsiteDataStore(forIdentifier: identifier)
+            if let settings {
+                guard let proxy = settings.makeConfiguration(
+                    password: password
+                ) else {
+                    finish(ProxyTester.Result(
+                        succeeded: false, exitIP: nil,
+                        milliseconds: nil, message: "invalid"
+                    ))
+                    return
+                }
+                dataStore.proxyConfigurations = [proxy]
+            } else {
+                dataStore.proxyConfigurations = []
+            }
+            let configuration = WKWebViewConfiguration()
+            configuration.websiteDataStore = dataStore
+            let webView = WKWebView(frame: .zero, configuration: configuration)
+            webView.navigationDelegate = self
+            self.webView = webView
+            let work = DispatchWorkItem { [weak self] in
+                self?.finish(ProxyTester.Result(
+                    succeeded: false, exitIP: nil,
+                    milliseconds: nil, message: "timeout-15s"
+                ))
+            }
+            timeoutWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 15, execute: work
+            )
+            if let url = URL(string: "https://api.ipify.org?format=json") {
+                webView.load(URLRequest(url: url))
+            } else {
+                finish(ProxyTester.Result(
+                    succeeded: false, exitIP: nil,
+                    milliseconds: nil, message: "invalid"
+                ))
+            }
+        }
+    }
+
+    private func finish(_ result: ProxyTester.Result) {
+        guard !finished else { return }
+        finished = true
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        webView = nil
+        if let storeIdentifier {
+            WKWebsiteDataStore.remove(
+                forIdentifier: storeIdentifier
+            ) { _ in }
+        }
+        storeIdentifier = nil
+        continuation?.resume(returning: result)
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        webView.evaluateJavaScript(
+            "document.body ? document.body.innerText : ''"
+        ) { [weak self] value, _ in
+            guard let self else { return }
+            var ip: String?
+            if let text = value as? String,
+               let data = text.data(using: .utf8),
+               let object = try? JSONSerialization.jsonObject(with: data)
+                   as? [String: Any],
+               let parsed = object["ip"] as? String {
+                let trimmed = parsed.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                )
+                if !trimmed.isEmpty, trimmed.count <= 64 { ip = trimmed }
+            }
+            if let ip {
+                self.finish(ProxyTester.Result(
+                    succeeded: true, exitIP: ip,
+                    milliseconds: nil, message: "ok"
+                ))
+            } else {
+                self.finish(ProxyTester.Result(
+                    succeeded: false, exitIP: nil,
+                    milliseconds: nil, message: "parse"
+                ))
+            }
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        fail(error)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        fail(error)
+    }
+
+    private func fail(_ error: Error) {
+        let nsError = error as NSError
+        finish(ProxyTester.Result(
+            succeeded: false, exitIP: nil, milliseconds: nil,
+            message: "\(nsError.domain)/\(nsError.code)"
+        ))
     }
 }

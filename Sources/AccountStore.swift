@@ -1584,10 +1584,19 @@ final class AccountStore: ObservableObject {
                     backgroundTask = .invalid
                 }
             }
+            // Proxied accounts live on a rotated identifier;
+            // remove it and the base store, then the mapping.
+            let rotatedID = CookieService.currentIdentifier(for: id)
+            CookieService.clearCurrentIdentifier(for: id)
             var removed = false
             for attempt in 0..<8 {
                 do {
                     try await WKWebsiteDataStore.remove(forIdentifier: id)
+                    if rotatedID != id {
+                        try await WKWebsiteDataStore.remove(
+                            forIdentifier: rotatedID
+                        )
+                    }
                     removed = true
                     break
                 } catch {

@@ -24,6 +24,10 @@ struct BrowserNavigationState: Equatable {
     var isLoading = false
     var progress = 0.0
     var currentURL: URL?
+    /// "domain/code" of the last main-frame navigation
+    /// failure, nil after a successful finish. Surfaced in
+    /// the UI overlay: a silent blank page is undiagnosable.
+    var loadError: String?
 
     var isExternalPage: Bool {
         URLPolicy.isExternalPage(currentURL)
@@ -68,6 +72,11 @@ final class WebViewStore: ObservableObject {
     /// queues during this window instead of navigating around
     /// the cookie timing.
     private var initialLoadPending: Set<UUID> = []
+    /// Serializes data-store cookie migration per account:
+    /// rapid proxy edits must not run two migrations from
+    /// the same source store (the first deletes it, the
+    /// second would copy emptiness over the session).
+    private var storeMigrationTasks: [UUID: Task<Void, Never>] = [:]
     /// Live web-view cap, adaptive to physical memory: <=3 GiB
     /// devices keep only the foreground page (a second WebContent
     /// process is what gets the app jetsammed there), larger
@@ -378,6 +387,31 @@ final class WebViewStore: ObservableObject {
         return makeWebView(for: account, initialURL: resumeURL ?? Self.homeURL)
     }
 
+    /// Per-process salt for rotated data-store identifiers:
+    /// a proxied account gets a virgin store every launch
+    /// (cookies migrated in makeWebView's initial-load
+    /// task), so proxyConfigurations -- whose loopback port
+    /// changes per launch -- is always set before the store
+    /// is first used in this process.
+    private static let dataStoreLaunchSalt = UUID().uuidString
+
+    private func dataStoreIdentifier(
+        for account: Account, fingerprint: String
+    ) -> UUID {
+        guard account.proxySettings != nil else { return account.id }
+        let material = account.id.uuidString + "|" + fingerprint
+            + "|" + Self.dataStoreLaunchSalt
+        var bytes = Array(SHA256.hash(data: Data(material.utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x40
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+
     private func proxyFingerprint(for account: Account) -> String {
         // forceProxy is part of the fingerprint: toggling it with
         // no proxy settings must still rebuild, or the existing
@@ -426,7 +460,12 @@ final class WebViewStore: ObservableObject {
         // iOS 17+ persistent, per-account website data store. Cookies,
         // local storage, IndexedDB and cache are isolated by account UUID.
         // MainActor only: creating a data store off-main traps in WebKit.
-        let dataStore = WKWebsiteDataStore(forIdentifier: account.id)
+        let storeIdentifier = dataStoreIdentifier(
+            for: account, fingerprint: currentFingerprint
+        )
+        let previousStoreIdentifier =
+            CookieService.currentIdentifier(for: account.id)
+        let dataStore = WKWebsiteDataStore(forIdentifier: storeIdentifier)
         var proxyUsable = true
         if let settings = account.proxySettings {
             if let proxy = settings.makeConfiguration(
@@ -565,13 +604,60 @@ final class WebViewStore: ObservableObject {
             self.resumeURLs[accountID] = target
             webView.load(URLRequest(url: target))
         }
-        Task { @MainActor in
+        var migrationFinished = previousStoreIdentifier == storeIdentifier
+        let previousMigration = storeMigrationTasks[accountID]
+        let migrationTask = Task { @MainActor [weak self] in
+            await previousMigration?.value
+            // Superseded before migrating: the newer web
+            // view's task owns migration from the persisted
+            // mapping; copying here could delete its source.
+            if let self, self.webViews[accountID] === webView,
+               previousStoreIdentifier != storeIdentifier {
+                // Re-read the mapping: a serialized earlier
+                // migration may have moved the session to an
+                // intermediate store since makeWebView ran.
+                let sourceIdentifier =
+                    CookieService.currentIdentifier(for: accountID)
+                if sourceIdentifier != storeIdentifier {
+                    let copied = await CookieService.copyCookies(
+                        from: sourceIdentifier, to: storeIdentifier
+                    )
+                    if copied {
+                        // Mapping first, deletion second: a
+                        // crash between them leaves an orphan
+                        // store, never a lost session.
+                        CookieService.setCurrentIdentifier(
+                            storeIdentifier, for: accountID
+                        )
+                        await CookieService.removeStore(
+                            identifier: sourceIdentifier
+                        )
+                    }
+                }
+            }
+            migrationFinished = true
             let cleared = await CredentialService.applyPendingCookies(for: accountID)
             finishInitialLoad(cleared)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
-            MainActor.assumeIsolated { finishInitialLoad(true) }
+        storeMigrationTasks[accountID] = migrationTask
+        // Timeout must not load ahead of cookie migration
+        // (logged-out flash, then stale cookies overwriting
+        // a manual login): extend while migration runs, up
+        // to ~32s total, then fall back to loading anyway.
+        var timeoutAttempts = 0
+        func scheduleInitialLoadTimeout() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                MainActor.assumeIsolated {
+                    if !migrationFinished, timeoutAttempts < 3 {
+                        timeoutAttempts += 1
+                        scheduleInitialLoadTimeout()
+                    } else {
+                        finishInitialLoad(true)
+                    }
+                }
+            }
         }
+        scheduleInitialLoadTimeout()
         return webView
     }
 

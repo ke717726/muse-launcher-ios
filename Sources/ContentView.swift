@@ -742,6 +742,27 @@ struct ContentView: View {
                 .padding(20)
                 .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
             } else if let account = selectedAccount,
+               let loadError = webViewStore.selectedNavigationState.loadError,
+               !webViewStore.selectedNavigationState.isLoading {
+                VStack(spacing: 12) {
+                    Image(systemName: "wifi.exclamationmark").font(.largeTitle)
+                    Text(accountStore.t("page_load_failed"))
+                        .font(.subheadline)
+                        .multilineTextAlignment(.center)
+                    Text(loadError)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Button(accountStore.t("retry")) {
+                        // Rebuild, not reload: a stale loopback
+                        // port in the old proxy configuration
+                        // would fail the same way on reload.
+                        _ = webViewStore.rebuildWebView(for: account)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(20)
+                .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
+            } else if let account = selectedAccount,
                webViewStore.terminatedAccountIDs.contains(account.id) {
                 VStack(spacing: 12) {
                     Image(systemName: "arrow.clockwise.circle").font(.largeTitle)

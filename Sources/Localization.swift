@@ -52,6 +52,10 @@ enum L10n {
             zh: "代理不可用，已阻止加载（不会改走直连）",
             en: "Proxy unavailable; loading blocked (no direct fallback)"
         ),
+        "page_load_failed": Entry(
+            zh: "页面加载失败",
+            en: "Page failed to load"
+        ),
         "load_blocked_cookie": Entry(
             zh: "Cookie 未就绪，已阻止加载",
             en: "Cookies are not ready; loading blocked"
@@ -303,6 +307,8 @@ enum L10n {
         "proxy_stage_exit_ip_failed": Entry(zh: "② 出口 IP 失败（%@）✗", en: "② Exit IP failed (%@) ✗"),
         "proxy_stage_muse_ok": Entry(zh: "③ muse.ai 可达 ✓", en: "③ muse.ai reachable ✓"),
         "proxy_stage_muse_failed": Entry(zh: "③ muse.ai 不可达 ✗", en: "③ muse.ai unreachable ✗"),
+        "proxy_stage_webview_exit_ip": Entry(zh: "④ WebView 出口 IP %@ ✓", en: "④ WebView exit IP %@ ✓"),
+        "proxy_stage_webview_exit_ip_failed": Entry(zh: "④ WebView 出口 IP 失败（%@）✗", en: "④ WebView exit IP failed (%@) ✗"),
         // Task board
         "task_board": Entry(zh: "任务面板", en: "Task board"),
         "task_board_enabled": Entry(zh: "启用任务面板", en: "Enable task board"),

@@ -12,9 +12,89 @@ import WebKit
 enum CookieService {
     static let sessionCookieName = "hatch_sess"
 
+    /// Persisted data-store identifier per account. Accounts
+    /// with a proxy run on a rotated identifier (see
+    /// WebViewStore.makeWebView): the loopback forwarder port
+    /// changes every launch, and a persistent store that was
+    /// already instantiated in this process (e.g. by the
+    /// launch-time login-state check) keeps its old network
+    /// configuration, so the page never picks up the new
+    /// proxy. A virgin identifier per launch guarantees
+    /// proxyConfigurations is set before first use. Every
+    /// cookie reader/writer must resolve through this mapping
+    /// or it would talk to the wrong store.
+    private static func identifierKey(for accountID: UUID) -> String {
+        "ml.dataStoreID.\(accountID.uuidString)"
+    }
+
+    static func currentIdentifier(for accountID: UUID) -> UUID {
+        if let raw = UserDefaults.standard.string(
+            forKey: identifierKey(for: accountID)
+        ), let identifier = UUID(uuidString: raw) {
+            return identifier
+        }
+        return accountID
+    }
+
+    static func setCurrentIdentifier(_ identifier: UUID, for accountID: UUID) {
+        UserDefaults.standard.set(
+            identifier.uuidString, forKey: identifierKey(for: accountID)
+        )
+    }
+
+    static func clearCurrentIdentifier(for accountID: UUID) {
+        UserDefaults.standard.removeObject(
+            forKey: identifierKey(for: accountID)
+        )
+    }
+
     @MainActor
     static func dataStore(for accountID: UUID) -> WKWebsiteDataStore {
-        WKWebsiteDataStore(forIdentifier: accountID)
+        WKWebsiteDataStore(forIdentifier: currentIdentifier(for: accountID))
+    }
+
+    @MainActor
+    static func allCookies(inStore identifier: UUID) async -> [HTTPCookie] {
+        let store = WKWebsiteDataStore(forIdentifier: identifier).httpCookieStore
+        return await withCheckedContinuation { continuation in
+            store.getAllCookies { cookies in
+                continuation.resume(returning: cookies)
+            }
+        }
+    }
+
+    /// Copies every cookie from one store to another and
+    /// verifies by reading the target back. True when the
+    /// old store was empty or the target now holds cookies;
+    /// false means the copy cannot be trusted and the old
+    /// store must be kept (mapping left pointing at it, so
+    /// the next launch retries instead of losing the
+    /// session). Deletion is separate: callers write the
+    /// persisted mapping first, then remove the old store,
+    /// so a crash in between never orphans the session.
+    @MainActor
+    static func copyCookies(from oldID: UUID, to newID: UUID) async -> Bool {
+        guard oldID != newID else { return true }
+        let cookies = await allCookies(inStore: oldID)
+        if cookies.isEmpty { return true }
+        let store = WKWebsiteDataStore(forIdentifier: newID).httpCookieStore
+        for cookie in cookies {
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<Void, Never>) in
+                store.setCookie(cookie) { continuation.resume() }
+            }
+        }
+        return !(await allCookies(inStore: newID)).isEmpty
+    }
+
+    @MainActor
+    static func removeStore(identifier: UUID) async {
+        await withCheckedContinuation {
+            (continuation: CheckedContinuation<Void, Never>) in
+            WKWebsiteDataStore.remove(forIdentifier: identifier) { _ in
+                continuation.resume()
+            }
+        }
     }
 
     @MainActor

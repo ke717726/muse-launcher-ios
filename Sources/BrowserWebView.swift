@@ -146,6 +146,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// home would go direct and defeat the block. Kept in sync
     /// by the store, which owns the reason.
     var loadBlocked = false
+    /// Last main-frame failure as "domain/code"; cleared on
+    /// provisional start and finish. Published via state so
+    /// the overlay can show it instead of a blank page.
+    private var loadError: String?
     /// App language for download alerts; kept in sync by the store.
     var languageMode: LanguageMode = .system
 
@@ -360,7 +364,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             canGoForward: webView.canGoForward,
             isLoading: webView.isLoading,
             progress: webView.estimatedProgress,
-            currentURL: webView.url
+            currentURL: webView.url,
+            loadError: loadError
         )
         // KVO throttle: bucket progress, dedupe, max ~10/s while
         // loading — but only progress-only changes are throttled.
@@ -374,7 +379,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
            now.timeIntervalSince(lastPublishAt) < 0.1,
            last.isLoading, last.currentURL == state.currentURL,
            last.canGoBack == state.canGoBack,
-           last.canGoForward == state.canGoForward {
+           last.canGoForward == state.canGoForward,
+           last.loadError == state.loadError {
             pendingPublish?.cancel()
             let work = DispatchWorkItem { [weak self, weak webView] in
                 guard let self, let webView else { return }
@@ -793,6 +799,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        loadError = nil
         publishState(from: webView)
     }
 
@@ -802,6 +809,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         awaitingRecovery = false
+        loadError = nil
         finishRefreshing(for: webView)
         onFinish(accountID, webView.url)
     }
@@ -811,6 +819,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         didFail navigation: WKNavigation!,
         withError error: Error
     ) {
+        recordLoadError(error)
         recoveryLoadFailed(error)
         finishRefreshing(for: webView)
     }
@@ -820,8 +829,20 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
+        recordLoadError(error)
         recoveryLoadFailed(error)
         finishRefreshing(for: webView)
+    }
+
+    /// -999 (superseded) and WebKitErrorDomain/102 (policy
+    /// cancel / turned into download) are not load failures;
+    /// surfacing them would overlay a healthy page.
+    private func recordLoadError(_ error: Error) {
+        let nsError = error as NSError
+        guard nsError.code != NSURLErrorCancelled,
+              !(nsError.domain == "WebKitErrorDomain" && nsError.code == 102)
+        else { return }
+        loadError = "\(nsError.domain)/\(nsError.code)"
     }
 
     private func recoveryLoadFailed(_ error: Error) {
