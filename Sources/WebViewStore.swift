@@ -604,7 +604,28 @@ final class WebViewStore: ObservableObject {
             self.resumeURLs[accountID] = target
             webView.load(URLRequest(url: target))
         }
+        // Stale-route purge: WebKit keeps hosts it has already
+        // reached on their old route after proxyConfigurations
+        // changes, so a store whose pages (or service worker)
+        // were fetched direct can keep sending API hosts direct
+        // -- requests never reach the forwarder, the shell
+        // loads from cache, and the page hangs warming up.
+        // Once per proxy fingerprint (first proxy enable, any
+        // fingerprint change, and the first launch after this
+        // purge shipped, when no record exists yet) the
+        // network-cache data types are cleared before the
+        // first navigation; cookies/localStorage/IndexedDB
+        // are kept, so the login survives. The cleared
+        // fingerprint is recorded only after the purge
+        // completes, so a hang/crash retries next launch
+        // instead of skipping it forever.
+        let clearedFingerprintKey =
+            "ml.networkCacheClearedFingerprint.\(accountID.uuidString)"
+        let needsNetworkCacheClear = account.proxySettings != nil
+            && UserDefaults.standard.string(forKey: clearedFingerprintKey)
+                != currentFingerprint
         var migrationFinished = previousStoreIdentifier == storeIdentifier
+            && !needsNetworkCacheClear
         let previousMigration = storeMigrationTasks[accountID]
         let migrationTask = Task { @MainActor [weak self] in
             await previousMigration?.value
@@ -635,6 +656,27 @@ final class WebViewStore: ObservableObject {
                     }
                 }
             }
+            // Purge after cookie migration, before first load:
+            // the store being loaded from is the one whose
+            // stale routes must go. A superseded web view
+            // leaves the record unwritten; its replacement
+            // recomputes needsNetworkCacheClear and purges.
+            if needsNetworkCacheClear, let self,
+               self.webViews[accountID] === webView {
+                await Self.clearNetworkCache(of: dataStore)
+                // Record only if this purge actually gated the
+                // first load: if the ~32s timeout already fired
+                // it (purge/migration chain ran long) or the
+                // account was deleted mid-purge, leave the
+                // record unwritten so the next launch purges
+                // again instead of skipping it forever.
+                if !initialLoadFinished,
+                   self.webViews[accountID] === webView {
+                    UserDefaults.standard.set(
+                        currentFingerprint, forKey: clearedFingerprintKey
+                    )
+                }
+            }
             migrationFinished = true
             let cleared = await CredentialService.applyPendingCookies(for: accountID)
             finishInitialLoad(cleared)
@@ -659,6 +701,28 @@ final class WebViewStore: ObservableObject {
         }
         scheduleInitialLoadTimeout()
         return webView
+    }
+
+    /// Clears only the network-cache data types (disk/memory/
+    /// fetch cache + service-worker registrations) that can
+    /// pin already-reached hosts to a stale direct route.
+    /// Cookies, localStorage and IndexedDB are untouched.
+    private static func clearNetworkCache(
+        of dataStore: WKWebsiteDataStore
+    ) async {
+        let types: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeFetchCache,
+            WKWebsiteDataTypeServiceWorkerRegistrations,
+        ]
+        await withCheckedContinuation { continuation in
+            dataStore.removeData(
+                ofTypes: types, modifiedSince: .distantPast
+            ) {
+                continuation.resume()
+            }
+        }
     }
 
     func existingWebView(for accountID: UUID) -> WKWebView? {
@@ -869,6 +933,9 @@ final class WebViewStore: ObservableObject {
         identityRetryFireAt.removeValue(forKey: accountID)
         UserDefaults.standard.removeObject(
             forKey: metaIdentityLocationKey(accountID)
+        )
+        UserDefaults.standard.removeObject(
+            forKey: "ml.networkCacheClearedFingerprint.\(accountID.uuidString)"
         )
         if selectedAccountID == accountID {
             selectedAccountID = nil
