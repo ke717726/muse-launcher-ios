@@ -1145,7 +1145,7 @@ final class AccountStore: ObservableObject {
         var droppedListCorrupt: Bool
         var droppedListPrev: Bool
         var updatedListPrev: String??
-        var cache: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
+        private var cache: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
         var lastRotated: Data?
     }
 
