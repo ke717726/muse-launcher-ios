@@ -3,7 +3,7 @@ name: Unpack MuseLauncher 1.5.6 (42) source
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [MuseLauncher-1.5.6-source.zip]
+    paths: [MuseLauncher-1.5.6-source.zip, MuseLauncher-1.5.6-source__2.zip]
 permissions:
   contents: write
   actions: write
@@ -19,7 +19,7 @@ jobs:
         run: |
           set -e
           ZIP=MuseLauncher-1.5.6-source.zip
-          if ! unzip -t "$ZIP" >/dev/null 2>&1; then ZIP=MuseLauncher-1.5.6-42-proxyfix-source.zip; fi
+          if ! unzip -t "$ZIP" >/dev/null 2>&1; then ZIP=MuseLauncher-1.5.6-source__2.zip; fi
           test -f "$ZIP"
           echo "source zip: $ZIP"
           ls -l "$ZIP"
