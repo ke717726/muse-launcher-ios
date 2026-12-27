@@ -1689,7 +1689,7 @@ final class DraftBoxStore: ObservableObject {
     }
 
     nonisolated static func load(accountID: UUID) -> [LocalDraft] {
-        let key = key(for: accountID)
+        let key = Self.key(for: accountID)
         guard let data = UserDefaults.standard.data(forKey: key),
               data.count <= maxEncodedBytes
         else { return [] }

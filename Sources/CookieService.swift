@@ -662,7 +662,7 @@ enum CookieService {
             // JSON-walking them on the main actor is the cost
             // this cap exists to avoid); skip, don't truncate.
             guard cookie.value.utf8.count <= 64 * 1024 else { continue }
-            if let identity = identity(fromCookieValue: cookie.value,
+            if let identity = Self.identity(fromCookieValue: cookie.value,
                                        cookieName: cookie.name) {
                 return identity
             }
@@ -694,14 +694,14 @@ enum CookieService {
 
         // JWT: three base64url segments; identity lives in the payload.
         if let payload = jwtPayload(decoded),
-           let identity = identity(inJSONObject: payload) {
+           let identity = Self.identity(inJSONObject: payload) {
             return identity
         }
         // JSON cookie (often percent-encoded).
         if decoded.hasPrefix("{") || decoded.hasPrefix("["),
            let data = decoded.data(using: .utf8),
            let object = try? JSONSerialization.jsonObject(with: data),
-           let identity = identity(inJSONObject: object) {
+           let identity = Self.identity(inJSONObject: object) {
             return identity
         }
         // Plain value: an email-shaped value is distinctive enough on

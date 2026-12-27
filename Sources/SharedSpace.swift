@@ -463,7 +463,7 @@ final class SharedSpaceStore: ObservableObject {
         // proves the disk file is still that write) skip the
         // .bak rotation and both fsyncs. Rename-to-same-name and
         // other no-op mutations used to pay full price.
-        if let stat = stat(of: url),
+        if let stat = Self.stat(of: url),
            let cached = cachedBefore,
            cached.size == stat.size, cached.modified == stat.modified,
            cached.data == data {
@@ -480,7 +480,7 @@ final class SharedSpaceStore: ObservableObject {
             )
             if FileManager.default.fileExists(atPath: url.path) {
                 let cachedCommitted: Data? = {
-                    guard let stat = stat(of: url),
+                    guard let stat = Self.stat(of: url),
                           let cached = cachedBefore,
                           cached.size == stat.size,
                           cached.modified == stat.modified else {
@@ -533,7 +533,7 @@ final class SharedSpaceStore: ObservableObject {
             }
             try atomicWrite(data, to: url)
             var cache: (size: Int64, modified: Date, data: Data)?
-            if let stat = stat(of: url),
+            if let stat = Self.stat(of: url),
                stat.size == Int64(data.count) {
                 cache = (
                     size: stat.size, modified: stat.modified,
@@ -831,7 +831,7 @@ final class SharedSpaceStore: ObservableObject {
         actingAccountID: UUID?,
         liveAccountIDs: Set<UUID>
     ) -> SharedSpaceAccess {
-        guard let space = space(id: spaceID) else { return .missing }
+        guard let space = self.space(id: spaceID) else { return .missing }
         if let actingAccountID,
            canUse(spaceID: spaceID, accountID: actingAccountID) {
             return .usable
@@ -847,7 +847,7 @@ final class SharedSpaceStore: ObservableObject {
         spaceID: UUID,
         accounts: [Account]
     ) -> [Account] {
-        guard let space = space(id: spaceID) else { return [] }
+        guard let space = self.space(id: spaceID) else { return [] }
         return space.boundAccounts.compactMap { bound in
             accounts.first { $0.id == bound.id }
         }
@@ -1407,7 +1407,7 @@ final class SharedSpaceStore: ObservableObject {
         entryIDs: [UUID],
         handoffPrompt: String
     ) -> FeedPayloadJob? {
-        guard let space = space(id: spaceID) else { return nil }
+        guard let space = self.space(id: spaceID) else { return nil }
         let selected = entries(for: spaceID).filter { entryIDs.contains($0.id) }
         // Every requested entry must be present; feeding a silent
         // subset of what the user picked is a failure, not a success.
@@ -1775,7 +1775,7 @@ final class SharedSpaceStore: ObservableObject {
         case .locked, .missing:
             return nil
         }
-        guard let space = space(id: spaceID) else { return nil }
+        guard let space = self.space(id: spaceID) else { return nil }
         // A degraded space's entry list is unknown, not empty:
         // exporting it would stage a complete-looking archive
         // with none of the files. Refuse until the manifest is
