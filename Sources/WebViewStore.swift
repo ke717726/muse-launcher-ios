@@ -49,14 +49,14 @@ struct BrowserNavigationState: Equatable {
 /// completion) do not need this: nothing awaits them.
 extension WKWebView {
     @MainActor
-    private final class EvaluationTimeoutBox {
+    private final class EvaluationTimeoutBox<T> {
         private var resumed = false
-        private let continuation: CheckedContinuation<Any?, Error>
+        private let continuation: CheckedContinuation<T, Error>
         var timeoutWorkItem: DispatchWorkItem?
-        init(_ continuation: CheckedContinuation<Any?, Error>) {
+        init(_ continuation: CheckedContinuation<T, Error>) {
             self.continuation = continuation
         }
-        func resume(returning value: Any?) {
+        func resume(returning value: T) {
             guard !resumed else { return }
             resumed = true
             timeoutWorkItem?.cancel()
@@ -833,7 +833,7 @@ final class WebViewStore: ObservableObject {
                     previousMigration, timeout: 35
                 )
             }
-            func unregister() {
+            @MainActor func unregister() {
                 if let self,
                    self.storeMigrationTokens[accountID]
                        == migrationToken {
@@ -851,7 +851,7 @@ final class WebViewStore: ObservableObject {
             // Re-checked after every await before any mutation
             // (mapping write, store deletion, pending-cookie
             // apply).
-            func isCurrent() -> Bool {
+            @MainActor func isCurrent() -> Bool {
                 guard let self else { return false }
                 // Cancellation is part of currency: removeWebView
                 // cancels this task advisorially, and a task
@@ -867,7 +867,7 @@ final class WebViewStore: ObservableObject {
                         == migrationGeneration
                     && !CookieService.isAccountDeleted(accountID)
             }
-            func isLivePage() -> Bool {
+            @MainActor func isLivePage() -> Bool {
                 guard let self, let webView else { return false }
                 return self.webViews[accountID] === webView
             }
@@ -940,7 +940,7 @@ final class WebViewStore: ObservableObject {
         // delegate stays loadBlocked and load() queues meanwhile,
         // so nothing navigates before the gate completes.
         var timeoutAttempts = 0
-        func scheduleInitialLoadTimeout() {
+        @MainActor func scheduleInitialLoadTimeout() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
                 MainActor.assumeIsolated {
                     if gateFinished {
@@ -959,12 +959,12 @@ final class WebViewStore: ObservableObject {
                         // actual store work, so abandoning the
                         // registration cannot race two copies.
                         migrationTask.cancel()
-                        if storeMigrationTokens[accountID]
+                        if self.storeMigrationTokens[accountID]
                             == migrationToken {
-                            storeMigrationTokens.removeValue(
+                            self.storeMigrationTokens.removeValue(
                                 forKey: accountID
                             )
-                            storeMigrationTasks.removeValue(
+                            self.storeMigrationTasks.removeValue(
                                 forKey: accountID
                             )
                         }
@@ -997,7 +997,7 @@ final class WebViewStore: ObservableObject {
         let box = Box()
         await withCheckedContinuation {
             (continuation: CheckedContinuation<Void, Never>) in
-            func resumeOnce() {
+            @MainActor func resumeOnce() {
                 guard !box.resumed else { return }
                 box.resumed = true
                 box.work?.cancel()
@@ -1037,7 +1037,7 @@ final class WebViewStore: ObservableObject {
         let box = Box()
         await withCheckedContinuation {
             (continuation: CheckedContinuation<Void, Never>) in
-            func resumeOnce() {
+            @MainActor func resumeOnce() {
                 guard !box.resumed else { return }
                 box.resumed = true
                 box.work?.cancel()
@@ -3756,7 +3756,7 @@ final class WebViewStore: ObservableObject {
     /// no credentials, no non-standard port, no localhost /
     /// private-IP literal hosts (the source string comes from
     /// page DOM and must not become a LAN probe).
-    static func isDownloadableAvatarURL(_ url: URL) -> Bool {
+    nonisolated static func isDownloadableAvatarURL(_ url: URL) -> Bool {
         if url.scheme == "blob" {
             return true
         }
