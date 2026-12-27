@@ -109,7 +109,7 @@ extension WKWebView {
             let box = EvaluationTimeoutBox(continuation)
             callAsyncJavaScript(
                 script, arguments: [:], in: nil, contentWorld: .page
-            ) { result in
+            , completionHandler: { result in
                 MainActor.assumeIsolated {
                     switch result {
                     case .success(let value):
@@ -118,7 +118,7 @@ extension WKWebView {
                         box.resume(throwing: error)
                     }
                 }
-            }
+            })
             let work = DispatchWorkItem {
                 MainActor.assumeIsolated {
                     box.resume(throwing: EvaluationTimeoutError())
