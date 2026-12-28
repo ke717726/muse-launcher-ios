@@ -190,9 +190,7 @@ struct ContentView: View {
         }
     }
 
-    private func withLifecycle<V: View>(_ view: V) -> some View {
-        view
-            .onAppear {
+    private func handleAppear() {
                 // B4 seed: first run after upgrade keeps the
                 // existing ThemeMode choice (see SettingsView).
                 if !appearanceStore.hadPersistedSettings {
@@ -336,7 +334,11 @@ struct ContentView: View {
                     )
                     accountStore.noteAvatarPrewarmLanded()
                 }
-            }
+                }
+
+    private func withLifecycle<V: View>(_ view: V) -> some View {
+        view
+            .onAppear { handleAppear() }
             .onReceive(
                 NotificationCenter.default.publisher(
                     for: PendingAccountOpen.notification
@@ -378,24 +380,7 @@ struct ContentView: View {
                 updateColdSkeleton()
             }
             .task {
-                // Let the first web view finish creating/loading before
-                // touching per-account cookie stores for login dots.
-                // 1.5.7 (55): a fixed 2s still landed mid-first-load
-                // on slow networks, and the sweep reads every
-                // account's cookie store; wait for the selected
-                // page to finish (bounded ~12s) instead. Login
-                // dots are cosmetic; the first page is not.
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                var waited = 0
-                while webViewStore.selectedNavigationState.isLoading,
-                      waited < 10 {
-                    try? await Task.sleep(
-                        nanoseconds: 1_000_000_000
-                    )
-                    waited += 1
-                    if Task.isCancelled { return }
-                }
-                accountStore.refreshLoginStates()
+                await refreshLoginStatesAfterFirstLoad()
             }
             .onChange(of: accountStore.selectedAccountID) { _, newID in
                 if let skeletonID = coldSkeletonAccountID,
@@ -476,6 +461,32 @@ struct ContentView: View {
                 }
             }
             .task(id: accountStore.taskBoardEnabled) {
+                await pollTaskBoard()
+            }
+    }
+
+            private func refreshLoginStatesAfterFirstLoad() async {
+            // Let the first web view finish creating/loading before
+            // touching per-account cookie stores for login dots.
+            // 1.5.7 (55): a fixed 2s still landed mid-first-load
+            // on slow networks, and the sweep reads every
+            // account's cookie store; wait for the selected
+            // page to finish (bounded ~12s) instead. Login
+            // dots are cosmetic; the first page is not.
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            var waited = 0
+            while webViewStore.selectedNavigationState.isLoading,
+                waited < 10 {
+                try? await Task.sleep(
+                    nanoseconds: 1_000_000_000
+                )
+                waited += 1
+                if Task.isCancelled { return }
+            }
+            accountStore.refreshLoginStates()
+        }
+
+    private func pollTaskBoard() async {
                 // Foreground-only task-board polling. Single owner:
                 // TaskBoardView does not poll (it refreshes once on
                 // open), so accounts are probed once per cycle
@@ -498,7 +509,7 @@ struct ContentView: View {
                             activatedIDs: activatedAccountIDs,
                             webViewStore: webViewStore
                         )
-                        let active = taskBoard.snapshots.values
+                        let active: Bool = taskBoard.snapshots.values
                             .contains {
                                 $0.status == .running
                                     || $0.status == .waitingApproval
@@ -507,7 +518,6 @@ struct ContentView: View {
                     }
                 }
             }
-    }
 
     private func withSheets<V: View>(_ view: V) -> some View {
         view
