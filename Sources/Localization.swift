@@ -81,6 +81,9 @@ enum L10n {
         "page_recycled": Entry(zh: "页面已回收，点按恢复", en: "Page was recycled; tap to restore"),
         "reload_now": Entry(zh: "重新加载", en: "Reload now"),
         "retry": Entry(zh: "重试", en: "Retry"),
+        "cold_start_loading": Entry(
+            zh: "正在打开…", en: "Opening…"
+        ),
         "page_load_failed": Entry(
             zh: "页面加载失败",
             en: "Page failed to load"
@@ -264,7 +267,9 @@ enum L10n {
         "import_password_title": Entry(zh: "输入导入密码", en: "Enter import password"),
         "password": Entry(zh: "密码", en: "Password"),
         "password_again": Entry(zh: "再次输入密码", en: "Enter password again"),
-        "password_min_length": Entry(zh: "密码至少 8 个字符", en: "Password must be at least 8 characters"),
+        "password_min_length": Entry(zh: "密码至少 12 个字符", en: "Password must be at least 12 characters"),
+        "device_auth_reason": Entry(zh: "验证是你本人操作后再导出凭证", en: "Verify it is you before exporting credentials"),
+        "device_auth_failed": Entry(zh: "身份验证未通过，未导出任何内容。请确认已设置锁屏密码/Face ID 后重试。", en: "Authentication failed; nothing was exported. Make sure a passcode/Face ID is set up and try again."),
         "password_mismatch": Entry(zh: "两次输入的密码不一致", en: "Passwords do not match"),
         "export": Entry(zh: "导出", en: "Export"),
         "import": Entry(zh: "导入", en: "Import"),
@@ -609,10 +614,6 @@ enum L10n {
         "feature_desktop_ua": Entry(zh: "桌面版网页（桌面 UA）", en: "Desktop site (desktop user agent)"),
         "feature_desktop_ua_note": Entry(zh: "开启后以桌面 Safari 的身份加载页面，布局可能变为桌面版；切换会刷新当前页面。", en: "Loads pages as desktop Safari; the layout may switch to the desktop version. Toggling reloads the current page."),
         "feature_find_in_page": Entry(zh: "页内查找", en: "Find in page"),
-        "feature_download_complete": Entry(zh: "下载完成", en: "Download complete"),
-        "feature_download_saved": Entry(zh: "已保存到「文件 → 我的 iPhone → Muse Launcher → Downloads」。", en: "Saved to Files > On My iPhone > Muse Launcher > Downloads."),
-        "feature_download_share": Entry(zh: "分享文件", en: "Share file"),
-        "feature_download_too_large": Entry(zh: "文件超过 512MB 上限，已取消下载，未保存到本地。", en: "The file exceeds the 512 MB limit; the download was cancelled and nothing was saved."),
         "feature_login_title": Entry(zh: "这个账号尚未登录", en: "This account is not signed in"),
         "feature_login_message": Entry(zh: "登录后即可继续使用该账号的对话。登录状态只保存在本机，并与其他账号隔离。", en: "Sign in to continue with this account's conversations. The sign-in state stays on this device and is isolated from other accounts."),
         "feature_login_continue": Entry(zh: "前往登录", en: "Go to sign in"),
@@ -656,7 +657,6 @@ enum L10n {
         "fd_draft_copy": Entry(zh: "复制草稿", en: "Copy Draft"),
         "fd_draft_copied": Entry(zh: "已复制", en: "Copied"),
         "fd_draft_saved": Entry(zh: "已保存", en: "Saved"),
-        "fd_draft_delete_title": Entry(zh: "删除这条草稿？", en: "Delete this draft?"),
         "fd_draft_untitled": Entry(zh: "无标题草稿", en: "Untitled draft"),
         "fd_draft_chars": Entry(zh: "%d 字", en: "%d characters"),
         "fd_bookmarks_title": Entry(zh: "书签", en: "Bookmarks"),

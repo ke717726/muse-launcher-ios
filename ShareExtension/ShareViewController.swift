@@ -62,7 +62,9 @@ final class ShareViewController: UIViewController {
         var sharedText = ""
         var sharedURL: String?
 
-        for provider in providers {
+        // Input bounds (56 P2-22): cap provider count and
+        // truncate at capture, not only at save.
+        for provider in providers.prefix(10) {
             if provider.hasItemConformingToTypeIdentifier(
                 UTType.url.identifier
             ) {
@@ -75,7 +77,8 @@ final class ShareViewController: UIViewController {
                        let scheme = url.scheme?.lowercased(),
                        scheme == "https" || scheme == "http" {
                         lock.lock()
-                        if sharedURL == nil {
+                        if sharedURL == nil,
+                           url.absoluteString.count <= 2048 {
                             sharedURL = url.absoluteString
                         }
                         lock.unlock()
@@ -95,7 +98,9 @@ final class ShareViewController: UIViewController {
                        !text.isEmpty {
                         lock.lock()
                         if sharedText.isEmpty {
-                            sharedText = text
+                            sharedText = String(
+                                text.prefix(Self.maxCharacters)
+                            )
                         }
                         lock.unlock()
                     }
@@ -147,7 +152,7 @@ final class ShareViewController: UIViewController {
             "text": text,
             "at": Date().timeIntervalSince1970,
         ]
-        if let sharedURL {
+        if let sharedURL, sharedURL.count <= 2048 {
             payload["url"] = sharedURL
         }
         suite.set(payload, forKey: Self.defaultsKey)

@@ -151,9 +151,12 @@ extension WorkGroup {
         memberIDs = ((try? c.decodeIfPresent(
             [UUID].self, forKey: .memberIDs
         )) ?? nil) ?? []
-        colorHex = ((try? c.decodeIfPresent(
-            String.self, forKey: .colorHex
-        )) ?? nil) ?? AccountPalette.colors[4]
+        colorHex = Account.validatedColorHex(
+            ((try? c.decodeIfPresent(
+                String.self, forKey: .colorHex
+            )) ?? nil),
+            fallback: AccountPalette.colors[4]
+        )
         tags = ((try? c.decodeIfPresent(
             [String].self, forKey: .tags
         )) ?? nil) ?? []

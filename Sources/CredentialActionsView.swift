@@ -1,3 +1,4 @@
+import LocalAuthentication
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
@@ -16,6 +17,28 @@ import UIKit
 ///   presenting the result sheet or an error alert during that
 ///   animation is dropped by SwiftUI while the binding stays true,
 ///   so every later attempt also appeared to do nothing.
+/// Device-owner gate for credential/plaintext-cookie export
+/// and copy (56 audit P1-3). Fail-closed: no passcode or
+/// biometrics set up = no export.
+enum DeviceOwnerAuth {
+    @MainActor
+    static func authenticate(reason: String) async -> Bool {
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(
+            .deviceOwnerAuthentication, error: &error
+        ) else { return false }
+        return await withCheckedContinuation { continuation in
+            context.evaluatePolicy(
+                .deviceOwnerAuthentication,
+                localizedReason: reason
+            ) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+    }
+}
+
 struct CredentialActionsView: View {
     @ObservedObject var store: AccountStore
     var showExport: Bool = true
@@ -25,12 +48,14 @@ struct CredentialActionsView: View {
         case exportPassword
         case importPassword
         case exportResult
+        case importPreview
 
         var id: String {
             switch self {
             case .exportPassword: return "exportPassword"
             case .importPassword: return "importPassword"
             case .exportResult: return "exportResult"
+            case .importPreview: return "importPreview"
             }
         }
     }
@@ -44,6 +69,8 @@ struct CredentialActionsView: View {
     @State private var pendingImportPassword: String?
     @State private var showingFileImporter = false
     @State private var pendingImportData: Data?
+    @State private var pendingImported: [CredentialService.ImportedAccount] = []
+    @State private var confirmImport = false
     @State private var exportFileURL: URL?
     @State private var exportData: Data?
     @State private var exportMissingNames: [String] = []
@@ -131,6 +158,8 @@ struct CredentialActionsView: View {
             }
         case .exportResult:
             exportResultSheet
+        case .importPreview:
+            importPreviewSheet
         }
     }
 
@@ -152,6 +181,15 @@ struct CredentialActionsView: View {
             if let password = pendingImportPassword {
                 pendingImportPassword = nil
                 runImport(password: password)
+            }
+        case .importPreview:
+            if confirmImport {
+                confirmImport = false
+                let imported = pendingImported
+                pendingImported = []
+                doImport(imported)
+            } else {
+                pendingImported = []
             }
         case .exportResult:
             // The staged export contains session cookies; do not
@@ -239,6 +277,42 @@ struct CredentialActionsView: View {
         .presentationDetents([.medium])
     }
 
+    /// Import preview (56 audit P2-14): names/count/login
+    /// state shown before anything is written.
+    private var importPreviewSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text(store.t("imported_count") + "\(pendingImported.count)")
+                }
+                ForEach(Array(pendingImported.enumerated()), id: \.offset) { _, item in
+                    HStack {
+                        Text(item.archive.name)
+                        Spacer()
+                        Text(item.archive.cookiesCaptured && !item.archive.cookies.isEmpty
+                            ? store.t("logged_in")
+                            : store.t("logged_out"))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            .navigationTitle(store.t("import_credentials"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(store.t("cancel")) { activeSheet = nil }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(store.t("import")) {
+                        confirmImport = true
+                        activeSheet = nil
+                    }
+                    .disabled(pendingImported.isEmpty)
+                }
+            }
+        }
+    }
+
     private func startExportFlow() {
         guard !isWorking else { return }
         guard !store.accounts.isEmpty else {
@@ -248,7 +322,21 @@ struct CredentialActionsView: View {
             )
             return
         }
-        presentSheet(.exportPassword)
+        isWorking = true
+        Task { @MainActor in
+            let ok = await DeviceOwnerAuth.authenticate(
+                reason: store.t("device_auth_reason")
+            )
+            isWorking = false
+            if ok {
+                presentSheet(.exportPassword)
+            } else {
+                showResult(
+                    title: store.t("export_credentials"),
+                    message: store.t("device_auth_failed")
+                )
+            }
+        }
     }
 
     private func handlePickedFile(_ result: Result<[URL], Error>) {
@@ -455,7 +543,44 @@ struct CredentialActionsView: View {
                     data: data,
                     password: password
                 )
+                guard !imported.isEmpty else {
+                    isWorking = false
+                    showResult(
+                        title: store.t("import_credentials"),
+                        message: store.t("credential_error")
+                    )
+                    return
+                }
+                pendingImported = imported
+                isWorking = false
+                presentSheet(.importPreview)
+            } catch {
+                isWorking = false
+                showResult(
+                    title: store.t("import_credentials"),
+                    message: errorMessage(for: error, isExport: false)
+                )
+            }
+        }
+    }
+
+    private func doImport(
+        _ imported: [CredentialService.ImportedAccount]
+    ) {
+        guard !isWorking, !imported.isEmpty else { return }
+        isWorking = true
+        Task {
+            defer { isWorking = false }
+            do {
                 let created = store.importAccounts(imported)
+                guard !created.isEmpty else {
+                    isWorking = false
+                    showResult(
+                        title: store.t("import_credentials"),
+                        message: store.t("credential_error")
+                    )
+                    return
+                }
                 var needRelogin: [String] = []
                 for (account, item) in zip(created, imported) {
                     let restored: Bool
@@ -565,7 +690,7 @@ private struct PasswordSheet: View {
             return store.t("password_too_long")
         }
         if requireConfirmation {
-            if password.count < 8 {
+            if password.count < 12 {
                 return store.t("password_min_length")
             }
             if !passwordAgain.isEmpty, password != passwordAgain {
@@ -578,7 +703,7 @@ private struct PasswordSheet: View {
     private var isValid: Bool {
         guard password.count <= 1024 else { return false }
         if requireConfirmation {
-            return password.count >= 8 && password == passwordAgain
+            return password.count >= 12 && password == passwordAgain
         }
         return !password.isEmpty
     }

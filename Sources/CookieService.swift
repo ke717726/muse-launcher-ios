@@ -28,9 +28,26 @@ enum CookieService {
     /// required "/", and export/restore disagreed with the
     /// login badge about the same cookie.
     static func isSessionCookie(_ cookie: HTTPCookie) -> Bool {
-        cookie.name == sessionCookieName
-            && isMuseCookieDomain(cookie.domain)
-            && normalizedPath(cookie.path) == "/"
+        isSessionCookie(
+            name: cookie.name, domain: cookie.domain,
+            path: cookie.path
+        )
+    }
+
+    /// Archive/record form of the same predicate (57 P1-1):
+    /// every hatch_sess usability decision -- import preview,
+    /// restore gate, pending replay -- must agree that only a
+    /// root-path muse-domain cookie is the sign-in. A non-root
+    /// hatch_sess is an ordinary cookie: importing it must
+    /// neither claim a login nor leave a pending copy that
+    /// applyPendingCookies can never verify as usable (which
+    /// blocked the account's first navigation forever).
+    static func isSessionCookie(
+        name: String, domain: String, path: String
+    ) -> Bool {
+        name == sessionCookieName
+            && isMuseCookieDomain(domain)
+            && normalizedPath(path) == "/"
     }
 
     /// The account's own id is its stable data-store identifier.
@@ -79,6 +96,20 @@ enum CookieService {
     @MainActor
     static func isAccountDeleted(_ accountID: UUID) -> Bool {
         deletedAccountIDs.contains(accountID)
+    }
+
+    /// Live account ids, registered by AccountStore on load
+    /// and on every accounts change (57 P1-3). A legacy-store
+    /// mapping that points at ANOTHER live account's id is
+    /// corrupt/tampered: migrating it would copy that
+    /// account's cookies into this one and then DELETE the
+    /// other account's store. The migration refuses instead.
+    @MainActor
+    private static var knownAccountIDs: Set<UUID> = []
+
+    @MainActor
+    static func registerKnownAccountIDs(_ ids: Set<UUID>) {
+        knownAccountIDs = ids
     }
 
     /// In-flight legacy migrations, so concurrent cookie
@@ -150,6 +181,16 @@ enum CookieService {
             return true
         }
         if legacy == accountID {
+            clearLegacyIdentifier(for: accountID)
+            clearLegacyCacheRecord(for: accountID)
+            return true
+        }
+        if knownAccountIDs.contains(legacy) {
+            // Mapping points at another live account (57
+            // P1-3): never copy from or delete that store.
+            // Drop only the bogus mapping; both accounts keep
+            // their own stores and this account proceeds on
+            // its own id store.
             clearLegacyIdentifier(for: accountID)
             clearLegacyCacheRecord(for: accountID)
             return true

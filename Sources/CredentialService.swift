@@ -16,6 +16,67 @@ enum CredentialService {
         var avatarImageData: Data?
     }
 
+    // MARK: - Pending marker fast path (56 audit P1-6)
+    // First navigation used to pay a Keychain read (detached,
+    // but the load gate waited on it) for every account, even
+    // though pending copies exist only right after an import.
+    // UserDefaults mirrors presence: `pending` set BEFORE the
+    // Keychain save (a crash between leaves marker-without-
+    // item, which the full path clears), `checked` records
+    // accounts proven absent once (legacy installs). Fast
+    // path = checked && !pending: no Keychain at all.
+    private nonisolated static let pendingMarkerKey =
+        "muselauncher.pendingCookieAccounts.v1"
+    private nonisolated static let pendingCheckedKey =
+        "muselauncher.pendingCookieChecked.v1"
+
+    // Per-account keys (57 P1-2): the old shared string-array
+    // set was a read-modify-write from detached tasks, so two
+    // accounts marking concurrently could each write back a
+    // set missing the other's id -- a lost `pending` marker
+    // makes the fast path skip a real pending copy. One Bool
+    // key per account has no RMW to lose. Legacy array values
+    // are still honoured on read (upgrade path) but never
+    // written again; the first per-account write supersedes.
+    private nonisolated static func markerPresent(
+        _ key: String, _ id: UUID
+    ) -> Bool {
+        let defaults = UserDefaults.standard
+        if let value = defaults.object(
+            forKey: key + "." + id.uuidString
+        ) as? Bool {
+            return value
+        }
+        return Set(
+            defaults.stringArray(forKey: key) ?? []
+        ).contains(id.uuidString)
+    }
+
+    private nonisolated static func setMarker(
+        _ key: String, _ id: UUID, _ present: Bool
+    ) {
+        UserDefaults.standard.set(
+            present, forKey: key + "." + id.uuidString
+        )
+    }
+
+    nonisolated static func markPendingPresent(_ id: UUID) {
+        setMarker(pendingMarkerKey, id, true)
+        setMarker(pendingCheckedKey, id, true)
+    }
+
+    nonisolated static func markPendingAbsent(_ id: UUID) {
+        setMarker(pendingMarkerKey, id, false)
+        setMarker(pendingCheckedKey, id, true)
+    }
+
+    private nonisolated static func pendingFastPathClear(
+        _ id: UUID
+    ) -> Bool {
+        markerPresent(pendingCheckedKey, id)
+            && !markerPresent(pendingMarkerKey, id)
+    }
+
     // MARK: - Export
 
     @MainActor
@@ -79,7 +140,10 @@ enum CredentialService {
             let captured = readableCookies != nil
                 && CookieService.hasUsableSessionCookie(cookies)
                 && archiveCookies.contains {
-                    $0.name == CookieService.sessionCookieName
+                    CookieService.isSessionCookie(
+                        name: $0.name, domain: $0.domain,
+                        path: $0.path
+                    )
                 }
             if !captured {
                 missingLoginNames.append(account.displayName)
@@ -272,14 +336,17 @@ enum CredentialService {
                 () -> Bool in
                 guard let sessionCookies,
                       !sessionCookies.isEmpty else {
-                    return KeychainHelper.delete(
+                    let deleted = KeychainHelper.delete(
                         account: accountID.uuidString
                     )
+                    if deleted { markPendingAbsent(accountID) }
+                    return deleted
                 }
                 guard let data = try? JSONEncoder()
                     .encode(sessionCookies) else {
                     return false
                 }
+                markPendingPresent(accountID)
                 return KeychainHelper.save(
                     data, account: accountID.uuidString
                 )
@@ -326,7 +393,16 @@ enum CredentialService {
         guard usable.allSatisfy(isValidArchiveCookie) else {
             return false
         }
-        guard usable.contains(where: { $0.name == CookieService.sessionCookieName }) else {
+        // Root-path muse hatch_sess only (57 P1-1): a
+        // non-root namesake is not a usable sign-in, and
+        // accepting it here saved a pending copy that
+        // applyPendingCookies could never verify, blocking
+        // first navigation forever.
+        guard usable.contains(where: {
+            CookieService.isSessionCookie(
+                name: $0.name, domain: $0.domain, path: $0.path
+            )
+        }) else {
             return false
         }
 
@@ -364,14 +440,17 @@ enum CredentialService {
                 // pending copy from an earlier import instead of
                 // letting it resurrect a superseded login on
                 // first open.
-                return KeychainHelper.delete(
+                let deleted = KeychainHelper.delete(
                     account: accountID.uuidString
                 )
+                if deleted { markPendingAbsent(accountID) }
+                return deleted
             }
             guard let pendingData = try? JSONEncoder()
                 .encode(sessionCookies) else {
                 return false
             }
+            markPendingPresent(accountID)
             return KeychainHelper.save(
                 pendingData, account: accountID.uuidString
             )
@@ -426,7 +505,11 @@ enum CredentialService {
     /// @MainActor for the same WebKit threading reason as restoreCookies.
     @MainActor
     static func applyPendingCookies(for accountID: UUID) async -> Bool {
-        await enqueuePending(accountID: accountID) {
+        if pendingFastPathClear(accountID),
+           !CookieService.isAccountDeleted(accountID) {
+            return true
+        }
+        return await enqueuePending(accountID: accountID) {
             await applyPendingCookiesSerialized(for: accountID)
         }
     }
@@ -475,6 +558,7 @@ enum CredentialService {
         let decoded: [CredentialArchive.ArchiveCookie]
         switch load {
         case .absent:
+            markPendingAbsent(accountID)
             return true
         case .decoded(let cookies):
             decoded = cookies
@@ -533,11 +617,20 @@ enum CredentialService {
                 }
             }
             guard allPresent else { return false }
-            // When the session cookie itself is pending, it must
-            // also be usable (right domain, unexpired), not
-            // merely present.
+            // When a usable (root-path muse) session cookie is
+            // pending, it must also be usable in the store
+            // (unexpired), not merely present. A pending copy
+            // holding only a NON-root hatch_sess (older build /
+            // cookie import) is verified by the exact read-back
+            // above alone (57 P1-1): requiring hasUsable there
+            // could never pass and blocked first navigation
+            // permanently; exact presence lets pending be
+            // deleted and navigation proceed.
             if cookies.contains(where: {
-                $0.name == CookieService.sessionCookieName
+                CookieService.isSessionCookie(
+                    name: $0.name, domain: $0.domain,
+                    path: $0.path
+                )
             }) {
                 return CookieService.hasUsableSessionCookie(storeCookies)
             }
@@ -602,6 +695,7 @@ enum CredentialService {
             if case .notFound = KeychainHelper.loadDetailed(
                 account: accountID.uuidString
             ) {
+                markPendingAbsent(accountID)
                 return true
             }
             return false

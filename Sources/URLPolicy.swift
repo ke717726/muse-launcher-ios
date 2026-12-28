@@ -69,13 +69,8 @@ enum URLPolicy {
         "accounts.google.com",
         "appleid.apple.com"
     ]
-    /// Origins allowed media-capture permission without a prompt.
-    private static let mediaTrustedDomains = [
-        "muse.ai",
-        "meta.ai",
-        "metaaiusercontent.com",
-        "ecto1usercontent.com"
-    ]
+    /// Media-capture without a prompt: exact muse.ai only
+    /// (56 P2-12). Subdomains and usercontent hosts prompt.
 
     static func hostMatches(_ host: String, domains: [String]) -> Bool {
         let normalized = host.lowercased()
@@ -116,8 +111,7 @@ enum URLPolicy {
     }
 
     static func isMediaTrustedHost(_ host: String?) -> Bool {
-        guard let host else { return false }
-        return hostMatches(host, domains: mediaTrustedDomains)
+        host?.lowercased() == "muse.ai"
     }
 
     /// True when the page is a regular external site (not Muse, not a

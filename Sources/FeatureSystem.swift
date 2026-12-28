@@ -4,6 +4,7 @@ import AppIntents
 import CryptoKit
 import Foundation
 import ImageIO
+import Network
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
@@ -213,6 +214,78 @@ extension AccountListSnapshot {
         self.savedAtEpoch = savedAtEpoch
         self.selectedAccountID = selectedAccountID
         self.entries = entries
+    }
+}
+
+// MARK: - Cold-start DNS/TLS preconnect (1.5.7 (55))
+
+/// One-shot DNS + TCP + TLS warm-up for the host the first
+/// page needs, fired from App init in parallel with store load
+/// and first web-view creation. NWConnection with .tls resolves
+/// the host through the system resolver and completes the TLS
+/// handshake (SNI only: no HTTP request, no cookies, no account
+/// data), then cancels immediately.
+///
+/// Honest scope: WKWebView runs in the WebContent process with
+/// its own connection pool, so this does NOT hand the page a
+/// ready socket. What it warms is the system DNS cache and the
+/// network route/radio, which the WebContent process then hits
+/// warm instead of paying a cold resolver round trip inside the
+/// first navigation. No static-resource prefetch: muse.ai is a
+/// dynamic app and prefetched bundles risk serving stale code.
+///
+/// Cost: one short TLS handshake once per cold start, utility
+/// queue, 4s hard timeout, nothing retained after ready/fail.
+/// Skipped in Low Power Mode, where the extra radio wake is
+/// exactly what the mode exists to avoid.
+@MainActor
+enum ColdStartPreconnect {
+    private static var didRun = false
+    private static var inFlight: [NWConnection] = []
+
+    static func runOnce() {
+        guard !didRun,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled
+        else { return }
+        didRun = true
+        for host in ["muse.ai"] {
+            let parameters = NWParameters.tls
+            // Metered / Low Data Mode links: the warm-up is
+            // an optimisation, never worth metered bytes.
+            parameters.prohibitsExpensiveNetwork = true
+            parameters.prohibitsConstrainedNetwork = true
+            let connection = NWConnection(
+                host: NWEndpoint.Host(host),
+                port: 443,
+                using: parameters
+            )
+            inFlight.append(connection)
+            // Weak capture + handler cleared on terminal
+            // state: a strong capture would let the
+            // connection retain itself through its own
+            // handler for the process lifetime.
+            connection.stateUpdateHandler = { [weak connection] state in
+                switch state {
+                case .ready, .failed, .cancelled:
+                    connection?.stateUpdateHandler = nil
+                    connection?.cancel()
+                    Task { @MainActor in
+                        inFlight.removeAll { $0 === connection }
+                    }
+                default:
+                    break
+                }
+            }
+            connection.start(
+                queue: DispatchQueue.global(qos: .utility)
+            )
+            // Hard stop: a hung handshake must never keep the
+            // radio (or this process) awake past cold start.
+            DispatchQueue.global(qos: .utility)
+                .asyncAfter(deadline: .now() + 4) {
+                    connection.cancel()
+                }
+        }
     }
 }
 
@@ -473,6 +546,70 @@ struct ColdStartAccountBarView: View {
             .foregroundColor(.white)
             .frame(width: 28, height: 28)
             .background(entry.color, in: Circle())
+    }
+}
+
+// MARK: - Cold-start skeleton first screen (1.5.7 (55))
+
+/// Static cached first screen shown over the first dynamic
+/// page while it loads behind it. Deliberately inert: fixed
+/// placeholder bars, one system spinner, no shimmer loop, no
+/// timers, no image decode -- the whole point is to cost
+/// ~nothing while the WebContent process does the heavy work.
+/// Background matches the web view's theme background so the
+/// fade-out has no colour jump. Account identity comes from
+/// the synchronously loaded store (same data the B1 snapshot
+/// bar shows), never from the network.
+struct ColdSkeletonView: View {
+    var accountName: String
+    var avatarText: String
+    var color: Color
+    var dark: Bool
+    var loadingText: String
+
+    var body: some View {
+        ZStack {
+            (dark
+                ? Color(red: 0.05, green: 0.055, blue: 0.067)
+                : Color(red: 0.957, green: 0.965, blue: 0.976))
+                .ignoresSafeArea()
+            VStack(spacing: 18) {
+                Text(avatarText.isEmpty
+                    ? String(accountName.prefix(1))
+                    : avatarText)
+                    .font(.title2.bold())
+                    .foregroundColor(.white)
+                    .frame(width: 56, height: 56)
+                    .background(color, in: Circle())
+                Text(accountName)
+                    .font(.headline)
+                    .foregroundColor(dark ? .white : .primary)
+                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 10) {
+                    bar(width: 220)
+                    bar(width: 300)
+                    bar(width: 260)
+                    bar(width: 180)
+                }
+                .padding(.top, 8)
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(loadingText)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.top, 10)
+            }
+            .padding(24)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(loadingText)
+    }
+
+    private func bar(width: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(Color.secondary.opacity(dark ? 0.25 : 0.18))
+            .frame(width: width, height: 14)
     }
 }
 
@@ -753,7 +890,13 @@ enum ContentRuleLists {
 
     @MainActor
     static func applyCached(to controller: WKUserContentController) {
-        _ = nextGeneration(for: controller)
+        // No generation bump (57 P1-10): bumping invalidated
+        // an in-flight apply() compile, so the fresh list
+        // never installed and the controller stayed fail-open
+        // (or on a stale list) until the next flag change.
+        // apply() instead re-checks the flags before
+        // installing, so a disable landing mid-compile still
+        // wins without killing the compile's result.
         // Cached-only fast path must not strip an installed
         // list merely because its replacement is not compiled
         // yet (a fail-open window on every rebuild before the
@@ -802,6 +945,13 @@ enum ContentRuleLists {
         }
         guard generations[ObjectIdentifier(controller)]
             == generation else { return }
+        // Flags flipped while compiling (applyCached already
+        // installed the disabled state without bumping the
+        // generation, 57 P1-10): do not resurrect a list the
+        // user just turned off.
+        guard FeatureFlags.domainLockEnabled == wantLock,
+              FeatureFlags.trackerBlockingEnabled == wantTracker
+        else { return }
         // Compile failure retains the previously installed
         // list for that feature instead of failing open: the
         // old code removed everything and re-added only the
@@ -1824,8 +1974,11 @@ enum PendingAccountOpen {
         let stamp = defaults.double(forKey: stampKey)
         defaults.removeObject(forKey: defaultsKey)
         defaults.removeObject(forKey: stampKey)
-        guard stamp > 0,
-              Date().timeIntervalSince1970 - stamp <= maxAge,
+        // Age bounded both ways (57 P2): a future stamp
+        // (clock change / tampered defaults) had negative
+        // age and stayed "fresh" until real time caught up.
+        let age = Date().timeIntervalSince1970 - stamp
+        guard stamp > 0, age >= -60, age <= maxAge,
               let id = UUID(uuidString: raw) else { return nil }
         return id
     }

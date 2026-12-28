@@ -369,6 +369,61 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         return true
     }
 
+    /// Non-Muse download starts (drive-by bound, 56 P2-10):
+    /// at most 3 per rolling minute per account page, on top
+    /// of concurrency/size caps. Muse host exempt.
+    private var nonMuseDownloadStarts: [Date] = []
+
+    private func admitNonMuseDownload(host: String?) -> Bool {
+        if URLPolicy.isMuseHost(host) { return true }
+        let now = Date()
+        nonMuseDownloadStarts = nonMuseDownloadStarts.filter {
+            now.timeIntervalSince($0) < 60
+        }
+        guard nonMuseDownloadStarts.count < 3 else {
+            presentBlockedDownloadAlert(
+                message: t("download_busy"), host: host
+            )
+            return false
+        }
+        nonMuseDownloadStarts.append(now)
+        return true
+    }
+
+    /// Confirmation for a non-Muse download with no user
+    /// gesture (script/subframe drive-by). Completion is
+    /// always called exactly once; no presenter = refuse.
+    private func confirmNonMuseDownload(
+        host: String?,
+        webView: WKWebView,
+        completion: @escaping (Bool) -> Void
+    ) {
+        DispatchQueue.main.async { [self] in
+            guard let presenter = downloadPresenter() else {
+                completion(false)
+                return
+            }
+            let alert = UIAlertController(
+                title: localized(
+                    zh: "下载文件？", en: "Download file?"
+                ),
+                message: localized(
+                    zh: "\(host ?? "") 想要下载一个文件到本机。",
+                    en: "\(host ?? "") wants to download a file to this device."
+                ),
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(
+                title: t("cancel"), style: .cancel
+            ) { _ in completion(false) })
+            alert.addAction(UIAlertAction(
+                title: localized(zh: "下载", en: "Download"),
+                style: .default
+            ) { _ in completion(true) })
+            presenter.present(alert, animated: true)
+        }
+    }
+
     init(
         accountID: UUID,
         onStateChange: @escaping (UUID, BrowserNavigationState) -> Void,
@@ -602,13 +657,27 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // schemes means a subframe, a cross-origin blob, or
             // a gesture-less programmatic navigation -- let
             // WebKit try, and surface its failure if it cannot.
-            if rejectIfServerDownloadsFull(
-                host: navigationAction.sourceFrame
-                    .request.url?.host ?? url.host
-            ) {
+            let sourceHost = navigationAction.sourceFrame
+                .request.url?.host ?? url.host
+            if rejectIfServerDownloadsFull(host: sourceHost) {
                 decisionHandler(.cancel)
-            } else {
+            } else if !URLPolicy.isMuseHost(sourceHost),
+                      !Self.isUserGestureAction(navigationAction) {
+                // Non-Muse, no gesture: confirm first.
+                confirmNonMuseDownload(
+                    host: sourceHost, webView: webView
+                ) { [self] confirmed in
+                    if confirmed,
+                       admitNonMuseDownload(host: sourceHost) {
+                        decisionHandler(.download)
+                    } else {
+                        decisionHandler(.cancel)
+                    }
+                }
+            } else if admitNonMuseDownload(host: sourceHost) {
                 decisionHandler(.download)
+            } else {
+                decisionHandler(.cancel)
             }
         } else if navigationAction.shouldPerformDownload {
             // Subframe auto-download (no user gesture, not the
@@ -778,12 +847,27 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // bound is native instead: at most
             // maxConcurrentServerDownloads in flight, the
             // 512 MB cap, and the 60 s stall watchdog.
-            if rejectIfServerDownloadsFull(
-                host: webView.url?.host ?? response.url?.host
-            ) {
+            let pageHost = webView.url?.host ?? response.url?.host
+            if rejectIfServerDownloadsFull(host: pageHost) {
                 decisionHandler(.cancel)
-            } else {
+            } else if !URLPolicy.isMuseHost(pageHost),
+                      !navigationResponse.isForMainFrame {
+                // Hidden-iframe drive-by from a non-Muse page:
+                // confirm + rate-limit instead of auto-saving.
+                confirmNonMuseDownload(
+                    host: pageHost, webView: webView
+                ) { [self] confirmed in
+                    if confirmed,
+                       admitNonMuseDownload(host: pageHost) {
+                        decisionHandler(.download)
+                    } else {
+                        decisionHandler(.cancel)
+                    }
+                }
+            } else if admitNonMuseDownload(host: pageHost) {
                 decisionHandler(.download)
+            } else {
+                decisionHandler(.cancel)
             }
         } else {
             decisionHandler(.allow)
@@ -1379,7 +1463,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             completionHandler()
         }
         let alert = UIAlertController(
-            title: nil, message: message, preferredStyle: .alert
+            title: frame.request.url?.host ?? webView.url?.host,
+            message: message, preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(
             title: "OK", style: .default
@@ -1400,7 +1485,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             completionHandler(value)
         }
         let alert = UIAlertController(
-            title: nil, message: message, preferredStyle: .alert
+            title: frame.request.url?.host ?? webView.url?.host,
+            message: message, preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(
             title: "Cancel", style: .cancel
@@ -1427,7 +1513,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             completionHandler(value)
         }
         let alert = UIAlertController(
-            title: nil, message: prompt, preferredStyle: .alert
+            title: frame.request.url?.host ?? webView.url?.host,
+            message: prompt, preferredStyle: .alert
         )
         alert.addTextField { textField in
             textField.text = defaultText
@@ -1681,6 +1768,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // the JS gesture gate is bypassable by direct
         // handler posts, so external concurrency is the
         // native hard bound (see userContentController).
+        if isExternal, !admitNonMuseDownload(host: nil) {
+            return
+        }
         let externalInFlight = blobTransfers.values
             .filter { $0.isExternal }.count
         guard blobTransfers.count < 2,
@@ -1983,6 +2073,56 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// and any destination an in-flight download has reserved.
     /// Runs off the main thread; reports how many were removed.
     private func clearOlderDownloads(keeping keptURL: URL) {
+        // Second confirmation with count + total size (56
+        // P1-9): one tap used to delete every older download.
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let summary = DownloadFileStore.downloadsSummary(
+                except: keptURL
+            )
+            DispatchQueue.main.async { [self] in
+                guard summary.count > 0,
+                      let presenter = downloadPresenter() else {
+                    presentDownloadAlert(
+                        title: localized(
+                            zh: "清理完成", en: "Cleanup complete"
+                        ),
+                        message: localized(
+                            zh: "没有可清理的旧下载文件。",
+                            en: "There are no older downloads to clear."
+                        )
+                    )
+                    return
+                }
+                let sizeText = ByteCountFormatter.string(
+                    fromByteCount: summary.bytes,
+                    countStyle: .file
+                )
+                let alert = UIAlertController(
+                    title: localized(
+                        zh: "删除旧下载？",
+                        en: "Delete older downloads?"
+                    ),
+                    message: localized(
+                        zh: "将删除 \(summary.count) 个旧下载文件（共 \(sizeText)），刚下载的文件保留。此操作不可恢复。",
+                        en: "This deletes \(summary.count) older download(s) (\(sizeText) total); the file you just downloaded is kept. This cannot be undone."
+                    ),
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(
+                    title: t("cancel"), style: .cancel
+                ))
+                alert.addAction(UIAlertAction(
+                    title: localized(zh: "删除", en: "Delete"),
+                    style: .destructive
+                ) { [self] _ in
+                    performClearOlderDownloads(keeping: keptURL)
+                })
+                presenter.present(alert, animated: true)
+            }
+        }
+    }
+
+    private func performClearOlderDownloads(keeping keptURL: URL) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let removed = DownloadFileStore.clearDownloads(except: keptURL)
             presentDownloadAlert(
@@ -2179,6 +2319,38 @@ enum DownloadFileStore {
     /// and destinations reserved by in-flight downloads (their
     /// partial files must not vanish mid-write). Returns how
     /// many files were removed. Call off the main thread.
+    /// Count + total bytes clearDownloads would remove.
+    static func downloadsSummary(
+        except keptURL: URL
+    ) -> (count: Int, bytes: Int64) {
+        guard let directory = downloadsDirectory() else {
+            return (0, 0)
+        }
+        reservationLock.lock()
+        let reserved = reservedDestinations
+        reservationLock.unlock()
+        guard let entries = try? FileManager.default
+            .contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [
+                    .isRegularFileKey, .fileSizeKey,
+                ]
+            ) else { return (0, 0) }
+        var count = 0
+        var bytes: Int64 = 0
+        for entry in entries
+        where entry != keptURL && !reserved.contains(entry) {
+            let values = try? entry.resourceValues(
+                forKeys: [.isRegularFileKey, .fileSizeKey]
+            )
+            if values?.isRegularFile == true {
+                count += 1
+                bytes += Int64(values?.fileSize ?? 0)
+            }
+        }
+        return (count, bytes)
+    }
+
     static func clearDownloads(except keptURL: URL) -> Int {
         guard let directory = downloadsDirectory() else { return 0 }
         reservationLock.lock()
@@ -2240,8 +2412,17 @@ enum DownloadFileStore {
         var name = raw.replacingOccurrences(of: "\\", with: "/")
         name = (name as NSString).lastPathComponent
         name = name.replacingOccurrences(of: ":", with: "-")
+        // Strip controls plus bidi overrides/isolates and
+        // directional marks (56 P2-22): "invoice\u{202E}fdp.exe"
+        // must not display as a different extension in Files.
+        let bidiControls: Set<UInt32> = [
+            0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C,
+            0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069,
+            0xFEFF,
+        ]
         name = String(name.unicodeScalars.filter {
             !CharacterSet.controlCharacters.contains($0)
+                && !bidiControls.contains($0.value)
         })
         // No hidden files, no "." / "..", no leading/trailing space.
         while name.hasPrefix(".") || name.hasPrefix(" ") {

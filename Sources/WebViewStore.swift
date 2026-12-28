@@ -156,6 +156,9 @@ final class WebViewStore: ObservableObject {
     /// blank page.
     @Published private(set) var loadBlockedReasons: [UUID: LoadBlockedReason] = [:]
     private var recentAccountIDs: [UUID] = []
+    /// Pages created by prewarm and not yet really used: the
+    /// hidden identity probe must not evict them (56 P1-5).
+    private var prewarmedAccountIDs: Set<UUID> = []
     private var resumeURLs: [UUID: URL] = [:]
     /// Latest explicit load requested while the account could not
     /// navigate yet (pending-cookie cleanup in flight, load
@@ -240,6 +243,7 @@ final class WebViewStore: ObservableObject {
     /// reference to self remains, so unregistering there
     /// needs no isolation hop.
     nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var lowPowerObserver: NSObjectProtocol?
 
     /// Set by the UI layer whenever theme / auto-approve / selection change.
     var themeDark: Bool = false {
@@ -251,17 +255,26 @@ final class WebViewStore: ObservableObject {
     var selectedAccountID: UUID? {
         didSet {
             guard oldValue != selectedAccountID else { return }
-            if let old = oldValue, let previous = webViews[old] {
-                previous.resignTextInputIfNeeded()
-                // A hidden page must not keep playing media (the
-                // second live web view otherwise decodes audio/
-                // video invisibly). JS is deliberately NOT paused:
-                // task-board/workflow probes run on the background
-                // account by design.
-                previous.pauseAllMediaPlayback(completionHandler: nil)
-            }
+            // Resign-input + pause-media for the outgoing page
+            // live ONLY in BrowserWebView's hide/unhost (57
+            // P1-13): doing it here too meant every switch paid
+            // both twice in the same turn (two resign walks,
+            // two media pauses) for no extra safety -- the view
+            // lifecycle always runs on a switch.
             publishSelectedNavigationState()
-            applyAutoApprove(); applyTaskProbe()
+            // Big scanner scripts land a frame later, not in
+            // the switch turn (56 audit P1-7); a rapid
+            // re-switch supersedes via the captured id.
+            let appliedID = selectedAccountID
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.selectedAccountID == appliedID
+                    else { return }
+                    self.applyAutoApprove()
+                    self.applyTaskProbe()
+                }
+            }
         }
     }
 
@@ -297,6 +310,11 @@ final class WebViewStore: ObservableObject {
         if let memoryWarningObserver {
             NotificationCenter.default.removeObserver(
                 memoryWarningObserver
+            )
+        }
+        if let lowPowerObserver {
+            NotificationCenter.default.removeObserver(
+                lowPowerObserver
             )
         }
     }
@@ -384,11 +402,21 @@ final class WebViewStore: ObservableObject {
     private var lastUsedLoaded = false
 
     private func touch(_ id: UUID, recordUse: Bool = true) {
+        // Prewarm (recordUse=false) must not move the LRU at
+        // all: bumping recency made the ranking reinforce its
+        // own pick forever and shielded the prewarmed page
+        // from eviction (56 audit P2-18). A brand-new prewarm
+        // page enters at the LRU end so it is evicted first.
+        guard recordUse else {
+            prewarmedAccountIDs.insert(id)
+            if !recentAccountIDs.contains(id) {
+                recentAccountIDs.insert(id, at: 0)
+            }
+            return
+        }
+        prewarmedAccountIDs.remove(id)
         recentAccountIDs.removeAll { $0 == id }
         recentAccountIDs.append(id)
-        // Prewarm must not count as use, or the ranking would
-        // reinforce its own pick forever.
-        guard recordUse else { return }
         // Load first: writing a dict that only holds this
         // launch's touches would erase the persisted history
         // the prewarm ranking reads after a relaunch.
@@ -595,6 +623,27 @@ final class WebViewStore: ObservableObject {
     }
 
     private func makeWebView(for account: Account, initialURL: URL) -> WKWebView {
+        if lowPowerObserver == nil {
+            // Low Power Mode dropping the cap to 1 only took
+            // effect on the NEXT page creation (57 P2): evict
+            // down to the new cap the moment it engages.
+            lowPowerObserver = NotificationCenter.default
+                .addObserver(
+                    forName: Notification.Name
+                        .NSProcessInfoPowerStateDidChange,
+                    object: nil, queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              ProcessInfo.processInfo
+                                .isLowPowerModeEnabled,
+                              let keep = self.selectedAccountID
+                                ?? self.webViews.keys.first
+                        else { return }
+                        self.evictExcessWebViews(keeping: keep)
+                    }
+                }
+        }
         if memoryWarningObserver == nil {
             memoryWarningObserver = NotificationCenter.default.addObserver(
                 forName: UIApplication.didReceiveMemoryWarningNotification,
@@ -661,7 +710,17 @@ final class WebViewStore: ObservableObject {
                     identifier: ContentRuleLists.trackerBlockingIdentifier
                 ) == nil)
 
-        let webView = WKWebView(frame: .zero, configuration: configuration)
+        // Estimated window size, not .zero: a prewarmed page
+        // laid out at 0x0 picks wrong breakpoints/images and
+        // reflows visibly on switch (56 audit P1-4). SwiftUI
+        // resizes to the real frame when the page is shown.
+        let estimatedBounds = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.screen.bounds
+            ?? CGRect(x: 0, y: 0, width: 390, height: 844)
+        let webView = WKWebView(
+            frame: estimatedBounds, configuration: configuration
+        )
         // A1 + C1: desktop-UA preference (default off = mobile
         // Safari UA, the previous hard-coded value) and native
         // find-in-page. reload: false -- nothing loaded yet.
@@ -1239,11 +1298,27 @@ final class WebViewStore: ObservableObject {
         // Detach before stopLoading so the resulting KVO
         // ticks cannot publish state for the dying page, and
         // so no trailing publish or recovery reload can fire
-        // after teardown. No auto-approve/task-probe stop
-        // scripts are evaluated into the page being destroyed:
-        // its JS context dies with it.
+        // after teardown.
         delegates[accountID]?.detach()
+        // Pool bookkeeping must not outlive the page (57
+        // P1-16): a stale prewarmed mark shielded the NEXT
+        // page for this account from hidden-probe eviction
+        // accounting and misranked prewarm.
+        prewarmedAccountIDs.remove(accountID)
         if let webView = webViews.removeValue(forKey: accountID) {
+            // Stop the scanner/probe scripts explicitly (57
+            // P1-16): the web view may be retained past this
+            // teardown (hosting container, in-flight snapshot
+            // closures), and its JS timers/observers otherwise
+            // keep running in the detached page.
+            webView.evaluateJavaScript(
+                InjectedScripts.autoApproveStopScript,
+                completionHandler: nil
+            )
+            webView.evaluateJavaScript(
+                InjectedScripts.taskProbeStopScript,
+                completionHandler: nil
+            )
             webView.stopLoading()
             webView.navigationDelegate = nil
             webView.uiDelegate = nil
@@ -2474,6 +2549,9 @@ final class WebViewStore: ObservableObject {
     private var identityMetaFallbackDoneThisLaunch: Set<UUID> = []
     private var identityMetaFallbackResults: [UUID: String] = [:]
     private var identityProbeInFlight: Set<UUID> = []
+    /// Accounts whose sign-in transition re-armed one heavy
+    /// identity round despite a known identity.
+    private var identityHeavyAfterLogin: Set<UUID> = []
     private var identityLastLoginState: [UUID: LoginState] = [:]
     private var identityPageNotReadyRetries: [UUID: Int] = [:]
     private var identityRetryTasks: [UUID: Task<Void, Never>] = [:]
@@ -2585,6 +2663,7 @@ final class WebViewStore: ObservableObject {
     }
 
     private func clearIdentityGates(accountID: UUID) {
+        identityHeavyAfterLogin.insert(accountID)
         identityLastProbeAt.removeValue(forKey: accountID)
         identityProbedThisLaunch.remove(accountID)
         identityFetchDoneThisLaunch.remove(accountID)
@@ -2736,6 +2815,21 @@ final class WebViewStore: ObservableObject {
             identityProbedThisLaunch.insert(accountID)
             return .detected(identity)
         }
+
+        // Known identity (56 audit P1-5): cookie light check
+        // above is all that runs per launch/switch. Heavy DOM
+        // sources + hidden Meta page only on manual force, on
+        // a Meta account page, or once after a sign-in
+        // transition (identity may have changed). Otherwise
+        // re-check lightly at idle (30 min) instead of
+        // re-running every heavy source every launch.
+        if alreadyKnown, !force, !metaPageBypass,
+           !identityHeavyAfterLogin.contains(accountID) {
+            identityProbedThisLaunch.insert(accountID)
+            scheduleIdentityRetry(accountID: accountID, delay: 1800)
+            return .rateLimited
+        }
+        identityHeavyAfterLogin.remove(accountID)
 
         guard let webView = webViews[accountID] else {
             schedulePageNotReadyRetry(accountID: accountID)
@@ -3089,7 +3183,9 @@ final class WebViewStore: ObservableObject {
         // 1-slot low-memory cap).
         while webViews.count >= Self.maxLiveWebViews {
             guard let victim = recentAccountIDs.first(where: {
-                $0 != accountID && $0 != selectedAccountID && webViews[$0] != nil
+                $0 != accountID && $0 != selectedAccountID
+                    && !prewarmedAccountIDs.contains($0)
+                    && webViews[$0] != nil
             }) else {
                 identityMetaFallbackResults[accountID] =
                     "skipped:live-webview-cap"
@@ -3455,12 +3551,16 @@ final class WebViewStore: ObservableObject {
         guard hostOK() else { return nil }
         let raw: Any?
         if asyncBody {
+            // Bounded tighter (57 P2): a wedged page held the
+            // per-account probe slot (and its retry schedule)
+            // for 30s/20s per source; identity sources that
+            // have not answered in 15s/10s are not about to.
             raw = try? await webView.callAsyncJavaScript(
-                script, timeout: 30
+                script, timeout: 15
             )
         } else {
             raw = try? await webView.evaluateJavaScript(
-                script, timeout: 20
+                script, timeout: 10
             )
         }
         // The hidden Meta fallback web view is not the live one;

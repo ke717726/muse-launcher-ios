@@ -873,20 +873,29 @@ final class WorkflowStore: ObservableObject {
         guard let file = main ?? backup else {
             return loaded
         }
+        // Dedupe by id on load (56 P2-20): duplicate ids
+        // break ForEach identity and run lookup; first wins.
+        var seenTemplateIDs = Set<UUID>()
         loaded.templates = Array(
-            file.templates.prefix(Self.maxTemplates)
+            file.templates
+                .filter { seenTemplateIDs.insert($0.id).inserted }
+                .prefix(Self.maxTemplates)
         )
+        var seenRunIDs = Set<UUID>()
+        let dedupedRuns = file.runs.filter {
+            seenRunIDs.insert($0.id).inserted
+        }
         loaded.breakers = file.breakers.filter {
             $0.cooldownUntil > Date()
         }
         // Cap history without ever dropping an active run
         // that happens to sit past the prefix.
-        let activeCount = file.runs.filter {
+        let activeCount = dedupedRuns.filter {
             $0.status.isActive
         }.count
         let historyBudget = max(0, Self.maxRuns - activeCount)
         var historyKept = 0
-        let cappedRuns = file.runs.filter { run in
+        let cappedRuns = dedupedRuns.filter { run in
             if run.status.isActive { return true }
             guard historyKept < historyBudget else { return false }
             historyKept += 1
@@ -901,6 +910,12 @@ final class WorkflowStore: ObservableObject {
             // summary embedding every full output (or a legacy
             // uncapped output) otherwise keeps the store bloated
             // and the detail view rendering megabytes of text.
+            var seenNodeIDs = Set<String>()
+            run.nodes = Array(
+                run.nodes
+                    .filter { seenNodeIDs.insert($0.id).inserted }
+                    .prefix(WorkflowPlanParser.maxNodes)
+            )
             if run.summary.utf8.count > 200_000 {
                 run.summary = String(run.summary.prefix(200_000))
             }
@@ -1673,7 +1688,8 @@ extension WorkflowStore {
         refreshReadyStates(runID: runID)
         run = self.run(id: runID) ?? run
 
-        if run.nodes.allSatisfy({ $0.status.satisfiesDependency }) {
+        if !run.nodes.isEmpty,
+           run.nodes.allSatisfy({ $0.status.satisfiesDependency }) {
             completeRun(runID: runID)
             return .finished
         }
@@ -2466,9 +2482,14 @@ extension WorkflowStore {
         baselineCount: Int,
         baselineText: String
     ) -> Bool {
-        snapshot.assistantCount > baselineCount
-            || (!snapshot.assistantText.isEmpty
-                && snapshot.assistantText != baselineText)
+        // Count growth ONLY (57 P1-7). The old text-diff arm
+        // accepted the PREVIOUS reply still streaming/editing
+        // (same message, changing text) -- or a re-rendered
+        // old reply -- as this step's new reply. baselineText
+        // is kept in the signature/state for persisted-state
+        // compatibility but no longer proves newness.
+        _ = baselineText
+        return snapshot.assistantCount > baselineCount
     }
 
     /// Whether a snapshot is real page evidence at all. A failed
@@ -2896,7 +2917,14 @@ extension WorkflowStore {
             nodeID: nodeID,
             baselineCount: state.baselineCount,
             baselineText: state.baselineText,
-            boundConversationURL: state.conversationURL
+            boundConversationURL: state.conversationURL,
+            onBindConversation: { bound in
+                // Persist the in-wait binding so a relaunch
+                // recovery waits on the same conversation.
+                var updated = state
+                updated.conversationURL = bound
+                _ = saveState(updated)
+            }
         )
         // A cancel/delete/pause landing as the reply arrived must
         // not hand the reply to the caller, whose next step is
@@ -2913,7 +2941,8 @@ extension WorkflowStore {
         nodeID: String?,
         baselineCount: Int,
         baselineText: String,
-        boundConversationURL: String? = nil
+        boundConversationURL: String? = nil,
+        onBindConversation: ((String) -> Void)? = nil
     ) async -> ReplyOutcome {
         guard let webViewStore else {
             return .attention(WorkflowAttention(
@@ -2927,6 +2956,14 @@ extension WorkflowStore {
             return .cancelled
         }
         var deadline = Date().addingTimeInterval(Self.stepTimeoutSeconds)
+        // Mutable binding (57 P1-8): a root/new-chat send
+        // creates the conversation URL asynchronously; the
+        // single pre-wait snapshot often still saw root, so
+        // the whole wait ran unbound and any chat's reply
+        // could finish the step. Bind from the first in-wait
+        // snapshot that both names a conversation and shows
+        // this prompt's activity, then enforce it.
+        var boundURL = boundConversationURL
         var sawActivity = false
         var lastText = ""
         var lastChangeAt = Date()
@@ -2974,8 +3011,24 @@ extension WorkflowStore {
             // status) finish this step. Keep waiting; returning
             // to the bound chat resumes acceptance, otherwise
             // the step timeout stops for the user.
+            if Self.conversationKey(boundURL) == nil,
+               Self.conversationKey(snapshot.urlString) != nil,
+               (snapshot.status == .running
+                || snapshot.status == .waitingApproval
+                || Self.hasNewReply(
+                    snapshot,
+                    baselineCount: baselineCount,
+                    baselineText: baselineText
+                )) {
+                boundURL = Self.boundConversationURL(
+                    snapshot.urlString
+                )
+                if let boundURL {
+                    onBindConversation?(boundURL)
+                }
+            }
             guard Self.snapshotMatchesConversation(
-                snapshot, boundURL: boundConversationURL
+                snapshot, boundURL: boundURL
             ) else {
                 continue
             }
@@ -3034,11 +3087,18 @@ extension WorkflowStore {
         if let snapshot = finalSnapshot,
            Self.isUsableSnapshot(snapshot),
            Self.snapshotMatchesConversation(
-               snapshot, boundURL: boundConversationURL
+               snapshot, boundURL: boundURL
            ),
            !snapshot.assistantText.isEmpty,
-           snapshot.status != .running,
-           snapshot.status != .waitingApproval,
+           // Idle AND stable (57 P1-9): unknown/waiting or a
+           // text that changed since the last poll is a
+           // half-finished reply; taking it at the deadline
+           // fed truncated output to the next step. It must
+           // be the same text the loop last saw, unchanged
+           // for >=6s, on an idle page.
+           snapshot.status == .idle,
+           snapshot.assistantText == lastText,
+           Date().timeIntervalSince(lastChangeAt) >= 6,
            Self.hasNewReply(
                snapshot,
                baselineCount: baselineCount,

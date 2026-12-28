@@ -14,6 +14,29 @@ func fdText(_ key: String, _ language: LanguageMode) -> String {
     L10n.text(key, language: language)
 }
 
+/// Per-element lossy decode (56 P2-19): one damaged draft/
+/// bookmark skips only itself instead of emptying the list.
+struct LossyElement<T: Decodable>: Decodable {
+    var value: T?
+    init(from decoder: Decoder) throws {
+        value = try? T(from: decoder)
+    }
+}
+
+/// Archives unreadable bytes once under `<key>.corrupt`.
+/// Returns true when an archive copy exists afterwards.
+@discardableResult
+func archiveCorruptDefaults(_ data: Data, key: String) -> Bool {
+    let corruptKey = key + ".corrupt"
+    if UserDefaults.standard.data(forKey: corruptKey) != nil {
+        return true
+    }
+    UserDefaults.standard.set(
+        Data(data.prefix(1_000_000)), forKey: corruptKey
+    )
+    return UserDefaults.standard.data(forKey: corruptKey) != nil
+}
+
 // MARK: - A4: Cookie multi-format import parser
 
 /// Parses the three shapes desktop tools produce into [HTTPCookie]:
@@ -70,10 +93,9 @@ enum CookieImportParser {
         /// Entries dropped: invalid, expired, off-domain, over cap.
         var skipped: Int
         var hasSessionCookie: Bool {
-            cookies.contains {
-                $0.name == CookieService.sessionCookieName
-                    && CookieService.isMuseCookieDomain($0.domain)
-            }
+            // Root-path muse only (57 P1-1), same predicate as
+            // login state / restore / pending replay.
+            cookies.contains(where: CookieService.isSessionCookie)
         }
     }
 
@@ -688,7 +710,14 @@ enum CookieImportService {
                 hasSessionCookie: false, pendingSaved: false
             )
         }
-        let hasSession = cookies.contains {
+        let hasSession = cookies.contains(
+            where: CookieService.isSessionCookie
+        )
+        // Any muse hatch_sess (even non-root) means this
+        // import supersedes the previous login state, so the
+        // pending copy must be replaced/cleared to mirror it
+        // even though only a root-path one counts as a login.
+        let carriesSessionName = cookies.contains {
             $0.name == CookieService.sessionCookieName
                 && CookieService.isMuseCookieDomain($0.domain)
         }
@@ -713,7 +742,7 @@ enum CookieImportService {
         }.count
 
         var pendingSaved = true
-        if hasSession {
+        if carriesSessionName {
             // Session-only cookies need the pending copy to survive
             // relaunch; a persistent hatch_sess needs the stale copy
             // gone. Either way pending must mirror this import.
@@ -1302,8 +1331,19 @@ struct CookieBackupView: View {
                     if let exportData,
                        let json = String(data: exportData, encoding: .utf8) {
                         Button(fdText("fd_cookie_export_copy", language)) {
-                            LocalPasteboard.setString(json, sensitive: true)
-                            status = fdText("fd_draft_copied", language)
+                            // Plaintext session cookies to the
+                            // pasteboard: re-authenticate first.
+                            Task { @MainActor in
+                                let ok = await DeviceOwnerAuth.authenticate(
+                                    reason: L10n.text("device_auth_reason", language: language)
+                                )
+                                if ok {
+                                    LocalPasteboard.setString(json, sensitive: true)
+                                    status = fdText("fd_draft_copied", language)
+                                } else {
+                                    status = L10n.text("device_auth_failed", language: language)
+                                }
+                            }
                         }
                     }
                 } header: {
@@ -1399,6 +1439,23 @@ struct CookieBackupView: View {
     }
 
     private func makeExport() {
+        guard !working else { return }
+        working = true
+        status = nil
+        Task { @MainActor in
+            let ok = await DeviceOwnerAuth.authenticate(
+                reason: L10n.text("device_auth_reason", language: language)
+            )
+            guard ok else {
+                working = false
+                status = L10n.text("device_auth_failed", language: language)
+                return
+            }
+            makeExportAuthed()
+        }
+    }
+
+    private func makeExportAuthed() {
         working = true
         status = nil
         let target = accountID
@@ -1604,6 +1661,10 @@ final class DraftBoxStore: ObservableObject {
 
     let accountID: UUID
     @Published private(set) var drafts: [LocalDraft] = []
+    @Published private(set) var saveError: String?
+    /// Stored payload unreadable as a whole: persist is
+    /// blocked so the empty list never overwrites it.
+    private var loadBlocked = false
 
     private var defaultsKey: String { Self.key(for: accountID) }
 
@@ -1617,8 +1678,10 @@ final class DraftBoxStore: ObservableObject {
     }
 
     func reload() {
-        drafts = Self.load(accountID: accountID)
-            .sorted { $0.updatedAt > $1.updatedAt }
+        let loaded = Self.load(accountID: accountID)
+        drafts = loaded.drafts.sorted { $0.updatedAt > $1.updatedAt }
+        loadBlocked = loaded.blocked
+        if loadBlocked { saveError = "save_failed" }
     }
 
     /// Insert or update; returns the stored draft (caps applied),
@@ -1659,7 +1722,10 @@ final class DraftBoxStore: ObservableObject {
               drafts.count > 1 {
             total -= drafts.removeLast().body.count
         }
-        persist()
+        guard persist() else {
+            reload()
+            return nil
+        }
         return stored
     }
 
@@ -1682,33 +1748,38 @@ final class DraftBoxStore: ObservableObject {
         persist()
     }
 
-    private func persist() {
-        guard let data = try? JSONEncoder().encode(drafts),
-              data.count <= Self.maxEncodedBytes else { return }
+    @discardableResult
+    private func persist() -> Bool {
+        guard !loadBlocked,
+              let data = try? JSONEncoder().encode(drafts),
+              data.count <= Self.maxEncodedBytes else {
+            saveError = "save_failed"
+            return false
+        }
         UserDefaults.standard.set(data, forKey: defaultsKey)
+        saveError = nil
+        return true
     }
 
-    nonisolated static func load(accountID: UUID) -> [LocalDraft] {
+    nonisolated static func load(
+        accountID: UUID
+    ) -> (drafts: [LocalDraft], blocked: Bool) {
         let key = Self.key(for: accountID)
-        guard let data = UserDefaults.standard.data(forKey: key),
-              data.count <= maxEncodedBytes
-        else { return [] }
-        guard let decoded = try? JSONDecoder().decode(
-            [LocalDraft].self, from: data
-        ) else {
-            // Keep the unreadable copy aside once instead of letting
-            // the next save silently overwrite it.
-            let corruptKey = key + ".corrupt"
-            if UserDefaults.standard.data(forKey: corruptKey) == nil {
-                // One archive only, size-capped: an oversized
-                // corrupt blob must not pin megabytes in
-                // defaults forever.
-                UserDefaults.standard.set(
-                    Data(data.prefix(1_000_000)), forKey: corruptKey
-                )
-            }
-            return []
+        guard let data = UserDefaults.standard.data(forKey: key)
+        else { return ([], false) }
+        guard data.count <= maxEncodedBytes,
+              let elements = try? JSONDecoder().decode(
+                  [LossyElement<LocalDraft>].self, from: data
+              ) else {
+            archiveCorruptDefaults(data, key: key)
+            return ([], true)
         }
+        if elements.contains(where: { $0.value == nil }) {
+            // Preserve original bytes before any later save
+            // rewrites the list without the damaged elements.
+            archiveCorruptDefaults(data, key: key)
+        }
+        let decoded = elements.compactMap(\.value)
         var seen: Set<UUID> = []
         var total = 0
         var result: [LocalDraft] = []
@@ -1728,7 +1799,7 @@ final class DraftBoxStore: ObservableObject {
             total += draft.body.count
             result.append(draft)
         }
-        return result
+        return (result, false)
     }
 
     /// Account-deletion hook.
@@ -1833,6 +1904,11 @@ struct DraftBoxView: View {
                 if let status {
                     Text(status).font(.footnote)
                 }
+                if store.saveError != nil {
+                    Text(L10n.text("save_failed", language: language))
+                        .font(.footnote)
+                        .foregroundColor(.red)
+                }
             }
             .navigationTitle(fdText("fd_drafts_title", language))
             .navigationBarTitleDisplayMode(.inline)
@@ -1858,7 +1934,7 @@ struct DraftBoxView: View {
                 DraftEditorView(
                     draft: LocalDraft(accountID: accountID),
                     language: language,
-                    onSave: { store.upsert($0) },
+                    onSave: { store.upsert($0) != nil },
                     onUse: { text in
                         onUse(text)
                         dismiss()
@@ -1869,7 +1945,7 @@ struct DraftBoxView: View {
                 DraftEditorView(
                     draft: draft,
                     language: language,
-                    onSave: { store.upsert($0) },
+                    onSave: { store.upsert($0) != nil },
                     onUse: { text in
                         onUse(text)
                         dismiss()
@@ -1883,17 +1959,18 @@ struct DraftBoxView: View {
 struct DraftEditorView: View {
     var draft: LocalDraft
     var language: LanguageMode = .system
-    var onSave: (LocalDraft) -> Void = { _ in }
+    var onSave: (LocalDraft) -> Bool = { _ in true }
     var onUse: (String) -> Void = { _ in }
 
     @Environment(\.dismiss) private var dismiss
     @State private var title: String
     @State private var bodyText: String
     @State private var saved = false
+    @State private var saveFailed = false
 
     init(
         draft: LocalDraft, language: LanguageMode = .system,
-        onSave: @escaping (LocalDraft) -> Void = { _ in },
+        onSave: @escaping (LocalDraft) -> Bool = { _ in true },
         onUse: @escaping (String) -> Void = { _ in }
     ) {
         self.draft = draft
@@ -1952,7 +2029,11 @@ struct DraftEditorView: View {
                         LocalPasteboard.setString(bodyText)
                     }
                     .disabled(bodyText.isEmpty)
-                    if saved {
+                    if saveFailed {
+                        Text(L10n.text("save_failed", language: language))
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                    } else if saved {
                         Text(fdText("fd_draft_saved", language))
                             .font(.footnote)
                             .foregroundColor(.secondary)
@@ -1969,8 +2050,7 @@ struct DraftEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L10n.text("save", language: language)) {
-                        save()
-                        dismiss()
+                        if save() { dismiss() }
                     }
                     .disabled(isEmpty)
                 }
@@ -1978,12 +2058,15 @@ struct DraftEditorView: View {
         }
     }
 
-    private func save() {
+    @discardableResult
+    private func save() -> Bool {
         var updated = draft
         updated.title = title
         updated.body = bodyText
-        onSave(updated)
-        saved = true
+        let ok = onSave(updated)
+        saved = ok
+        saveFailed = !ok
+        return ok
     }
 }
 
@@ -2033,28 +2116,34 @@ final class BookmarkStore: ObservableObject {
     nonisolated static let maxEncodedBytes = 2 * 1024 * 1024
 
     @Published private(set) var bookmarks: [Bookmark] = []
+    @Published private(set) var saveError: String?
+    private var loadBlocked = false
 
     init() { reload() }
 
     func reload() {
         guard let data = UserDefaults.standard.data(
             forKey: Self.defaultsKey
-        ), data.count <= Self.maxEncodedBytes else {
-            bookmarks = []
-            return
-        }
-        guard let decoded = try? JSONDecoder().decode(
-            [Bookmark].self, from: data
         ) else {
-            let corruptKey = Self.defaultsKey + ".corrupt"
-            if UserDefaults.standard.data(forKey: corruptKey) == nil {
-                UserDefaults.standard.set(
-                    Data(data.prefix(1_000_000)), forKey: corruptKey
-                )
-            }
             bookmarks = []
+            loadBlocked = false
             return
         }
+        guard data.count <= Self.maxEncodedBytes,
+              let elements = try? JSONDecoder().decode(
+                  [LossyElement<Bookmark>].self, from: data
+              ) else {
+            archiveCorruptDefaults(data, key: Self.defaultsKey)
+            bookmarks = []
+            loadBlocked = true
+            saveError = "save_failed"
+            return
+        }
+        loadBlocked = false
+        if elements.contains(where: { $0.value == nil }) {
+            archiveCorruptDefaults(data, key: Self.defaultsKey)
+        }
+        let decoded = elements.compactMap(\.value)
         var seen: Set<UUID> = []
         bookmarks = decoded
             .sorted { $0.createdAt > $1.createdAt }
@@ -2138,7 +2227,10 @@ final class BookmarkStore: ObservableObject {
         if bookmarks.count > Self.maxBookmarks {
             bookmarks = Array(bookmarks.prefix(Self.maxBookmarks))
         }
-        persist()
+        guard persist() else {
+            reload()
+            return nil
+        }
         return created
     }
 
@@ -2186,11 +2278,18 @@ final class BookmarkStore: ObservableObject {
         persist()
     }
 
-    private func persist() {
-        guard let data = try? JSONEncoder().encode(bookmarks),
+    @discardableResult
+    private func persist() -> Bool {
+        guard !loadBlocked,
+              let data = try? JSONEncoder().encode(bookmarks),
               data.count <= Self.maxEncodedBytes
-        else { return }
+        else {
+            saveError = "save_failed"
+            return false
+        }
         UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        saveError = nil
+        return true
     }
 
     /// Account-deletion hook: drop that account's own bookmarks
@@ -2248,14 +2347,19 @@ struct BookmarkListView: View {
                                 }
                                 status = nil
                             } else {
-                                store.add(
+                                let added = store.add(
                                     title: currentTitle,
                                     url: currentURL,
                                     accountID: accountID
                                 )
-                                status = fdText(
-                                    "fd_bookmark_added", language
-                                )
+                                status = added != nil
+                                    ? fdText(
+                                        "fd_bookmark_added", language
+                                    )
+                                    : L10n.text(
+                                        "save_failed",
+                                        language: language
+                                    )
                             }
                         } label: {
                             Label(

@@ -200,6 +200,11 @@ final class SharedSpaceStore: ObservableObject {
     /// in the load window can never overwrite the on-disk
     /// index/manifests with the empty initial state.
     private var isLoaded = false
+    /// Index file existed but neither it nor .bak decoded: the
+    /// empty in-memory library is NOT truth. Blocked: every
+    /// persist/import refuses, so corrupt bytes are never
+    /// overwritten by an empty index (56 audit P1-1).
+    @Published private(set) var isIndexBlocked = false
 
     init() {
         loadAsync()
@@ -276,6 +281,7 @@ final class SharedSpaceStore: ObservableObject {
             var loadedEntries: [UUID: [SharedFileEntry]] = [:]
             var loadedDegraded: Set<UUID> = []
             var loadedEnabled = true
+            let indexBlocked = index == nil && (FileManager.default.fileExists(atPath: indexURL.path) || FileManager.default.fileExists(atPath: indexURL.appendingPathExtension("bak").path))
             if let index {
                 loadedEnabled = index.enabled
                 // Duplicate space IDs (corrupt/tampered index)
@@ -321,8 +327,22 @@ final class SharedSpaceStore: ObservableObject {
                         loadedEntries[space.id] = Array(
                             manifest.entries
                                 .filter {
-                                    seenEntryIDs.insert($0.id)
-                                        .inserted
+                                    // storedFileName is a bare
+                                    // file name (57 P2): a
+                                    // corrupt/tampered manifest
+                                    // carrying "../" or a path
+                                    // must not alias files
+                                    // outside files/ on
+                                    // delete/rename/share.
+                                    !$0.storedFileName.isEmpty
+                                        && !$0.storedFileName
+                                            .contains("/")
+                                        && !$0.storedFileName
+                                            .contains("\\")
+                                        && $0.storedFileName != ".."
+                                        && $0.storedFileName != "."
+                                        && seenEntryIDs.insert($0.id)
+                                            .inserted
                                         && seenStoredNames.insert(
                                             $0.storedFileName
                                                 .lowercased()
@@ -360,6 +380,8 @@ final class SharedSpaceStore: ObservableObject {
                     self.spaces = loadedSpaces
                     self.entriesBySpace = loadedEntries
                     self.degradedSpaceIDs = loadedDegraded
+                    self.isIndexBlocked = indexBlocked
+                    if indexBlocked { self.saveError = "save_failed" }
                     self.isLoaded = true
                 }
             }
@@ -624,7 +646,7 @@ final class SharedSpaceStore: ObservableObject {
 
     @discardableResult
     private func persistIndex() -> Bool {
-        guard isLoaded else { return false }
+        guard isLoaded, !isIndexBlocked else { if isIndexBlocked { saveError = "save_failed" }; return false }
         let ok = writeJSON(
             IndexFile(version: 1, enabled: isEnabled, spaces: spaces),
             to: indexFileURL
@@ -637,8 +659,14 @@ final class SharedSpaceStore: ObservableObject {
     private func persistManifest(spaceID: UUID) -> Bool {
         // A deleted space's manifest must never be rewritten
         // (that recreates its directory after deletion).
-        guard isLoaded, space(id: spaceID) != nil,
+        // Degraded (manifest unreadable) spaces are read-only:
+        // persisting the empty in-memory entry list would erase
+        // the on-disk manifest and orphan every real file.
+        guard isLoaded, !isIndexBlocked,
+              !degradedSpaceIDs.contains(spaceID),
+              space(id: spaceID) != nil,
               !deletedSpaceIDs.contains(spaceID) else {
+            if isIndexBlocked || degradedSpaceIDs.contains(spaceID) { saveError = "save_failed" }
             return false
         }
         let ok = writeJSON(
@@ -714,7 +742,7 @@ final class SharedSpaceStore: ObservableObject {
         boundAccounts: [SharedSpace.BoundAccount]
     ) -> SharedSpace? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 32,
+        guard isLoaded, !isIndexBlocked, !trimmed.isEmpty, trimmed.count <= 32,
               !boundAccounts.isEmpty,
               spaces.count < Self.maxSpaces else {
             return nil
@@ -958,7 +986,6 @@ final class SharedSpaceStore: ObservableObject {
             await rollbackImportedEntries(entries, spaceID: spaceID)
             return false
         }
-        degradedSpaceIDs.remove(spaceID)
         return true
     }
 
@@ -1083,6 +1110,13 @@ final class SharedSpaceStore: ObservableObject {
         payload: ImportPayload,
         persistManifestAfter: Bool
     ) async -> Result<SharedFileEntry, ImportError> {
+        // Blocked index / degraded manifest: importing would
+        // persist an entry list that erases unreadable on-disk
+        // state. Refuse before copying any bytes.
+        guard !isIndexBlocked, !degradedSpaceIDs.contains(spaceID) else {
+            saveError = "save_failed"
+            return .failure(.saveFailed)
+        }
         guard space(id: spaceID) != nil,
               !deletedSpaceIDs.contains(spaceID) else {
             return .failure(.unreadable)
@@ -1194,9 +1228,6 @@ final class SharedSpaceStore: ObservableObject {
                 await rollbackImportedEntries([entry], spaceID: spaceID)
                 return .failure(.saveFailed)
             }
-            // Only a landed manifest rebuild clears the degraded
-            // flag (see `persistImportedEntries`).
-            degradedSpaceIDs.remove(spaceID)
         }
         return .success(entry)
     }
@@ -2282,8 +2313,12 @@ final class SharedSpaceStore: ObservableObject {
                 return .failure(.invalidArchive)
             }
         }
+        // Root path only (57 P2): a user file stored as
+        // files/manifest.json used to count as a second
+        // manifest and the whole import self-rejected; a
+        // nested manifest must never be adopted either.
         let manifestEntries = archive.filter {
-            ($0.path as NSString).lastPathComponent == Self.manifestFileName
+            $0.path == Self.manifestFileName
         }
         guard manifestEntries.count == 1,
               let manifestEntry = manifestEntries.first, manifestEntry.size <= 8 * 1024 * 1024,
@@ -2320,7 +2355,10 @@ final class SharedSpaceStore: ObservableObject {
         let suggestedName = (spaceObject?["name"] as? String)
             ?? (root["name"] as? String)
             ?? "Shared Space"
-        let colorHex = (spaceObject?["colorHex"] as? String) ?? AccountPalette.colors[4]
+        let colorHex = Account.validatedColorHex(
+            spaceObject?["colorHex"] as? String,
+            fallback: AccountPalette.colors[4]
+        )
         let rawEntries = (root["entries"] as? [[String: Any]])
             ?? (root["items"] as? [[String: Any]])
             ?? (root["files"] as? [[String: Any]])
@@ -2364,7 +2402,8 @@ final class SharedSpaceStore: ObservableObject {
             } else {
                 return .failure(.missingFiles)
             }
-            guard resolvedPaths.insert(
+            guard resolvedPath != Self.manifestFileName,
+                  resolvedPaths.insert(
                       resolvedPath.lowercased()
                   ).inserted,
                   let extracted = byPath[resolvedPath] else {
@@ -2427,7 +2466,7 @@ final class SharedSpaceStore: ObservableObject {
         for file in pending.files {
             // Space deleted mid-commit: stop, keep staging
             // for retry, never persist into a recreated dir.
-            guard self.space(id: space.id) != nil,
+            guard space(id: space.id) != nil,
                   !deletedSpaceIDs.contains(space.id) else {
                 return .failure(.saveFailed)
             }
@@ -2458,7 +2497,7 @@ final class SharedSpaceStore: ObservableObject {
                 return .failure(.saveFailed)
             }
         }
-        guard self.space(id: space.id) != nil,
+        guard space(id: space.id) != nil,
               !deletedSpaceIDs.contains(space.id) else {
             return .failure(.saveFailed)
         }
@@ -2513,7 +2552,12 @@ final class SharedSpaceStore: ObservableObject {
         }
         if name.isEmpty { name = "file" }
         if name.count > 120 {
-            let ext = (name as NSString).pathExtension
+            // Truncate the extension too (57 P2): a 500-char
+            // "extension" survived whole and the result blew
+            // past the cap / filesystem limits downstream.
+            let ext = String(
+                (name as NSString).pathExtension.prefix(16)
+            )
             let stem = String((name as NSString).deletingPathExtension.prefix(100))
             name = ext.isEmpty ? stem : "\(stem).\(ext)"
         }

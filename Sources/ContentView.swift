@@ -66,10 +66,22 @@ struct ContentView: View {
     /// fallback bar (the store loads synchronously, so the
     /// normal first frame already has real accounts).
     @State private var coldSnapshot: AccountListSnapshot?
+    /// 1.5.7 (55) cold-start skeleton: the account whose first
+    /// dynamic page is still loading behind a static cached
+    /// first screen (account tile + placeholder bars). Armed
+    /// once per process in onAppear, dismissed on first finish
+    /// (+settle), on error/blocked/terminated, on account
+    /// switch, or by an 8s hard timeout -- it can never wedge
+    /// the page. Toolbar and account bar stay live above it.
+    @State private var coldSkeletonAccountID: UUID?
+    @State private var coldSkeletonArmed = true
+    @State private var coldSkeletonTimeoutTask: Task<Void, Never>?
+    @State private var coldSkeletonSettleTask: Task<Void, Never>?
     @State private var pendingColdSelectID: UUID?
     @State private var feedNotice: FeedNotice?
     @State private var prewarmTask: Task<Void, Never>?
     @State private var prewarmScheduledID: UUID?
+    @State private var lastEnsuredAccountID: UUID?
     @Namespace private var accountBarNamespace
     /// Keyboard state is deliberately NOT observed here.
     /// KeyboardActivityCenter is the single source (shared with
@@ -94,11 +106,21 @@ struct ContentView: View {
         var stagedIsImage: Bool = false
     }
 
-    init(accountStore: AccountStore, webViewStore: WebViewStore) {
-        // Do not touch @MainActor-isolated store state here; seeding of
-        // activated accounts happens in onAppear on the main actor.
+    init(
+        accountStore: AccountStore,
+        webViewStore: WebViewStore,
+        initialSkeletonAccountID: UUID? = nil
+    ) {
         _accountStore = ObservedObject(wrappedValue: accountStore)
         _webViewStore = ObservedObject(wrappedValue: webViewStore)
+        // Arm the skeleton before the first frame (56 P2-16):
+        // onAppear arming could flash one dynamic frame. The
+        // id is computed by the App (stores are @MainActor;
+        // this init must not touch them). Pending-open may
+        // retarget in onAppear's armColdSkeleton.
+        _coldSkeletonAccountID = State(
+            initialValue: initialSkeletonAccountID
+        )
     }
 
     private var selectedAccount: Account? {
@@ -199,6 +221,13 @@ struct ContentView: View {
                 } else if let selected = accountStore.selectedAccount {
                     activatedAccountIDs.insert(selected.id)
                 }
+                // Arm the skeleton BEFORE the first web view
+                // is created/mounted, so the first rendered
+                // frame of the page area is the static first
+                // screen, never a blank/half-laid-out dynamic
+                // page. Selection (incl. pending open) is
+                // already settled above.
+                armColdSkeleton()
                 syncWebViewStore()
                 ensureActivatedWebViews()
                 workflowStore.configure(
@@ -337,14 +366,42 @@ struct ContentView: View {
                 of: webViewStore.selectedNavigationState
             ) { _, _ in
                 scheduleLoginPromptConfirmation()
+                updateColdSkeleton()
+            }
+            // Blocked/terminated are set without a navigation
+            // publish; watch them directly so the skeleton
+            // yields to their overlay immediately.
+            .onChange(of: webViewStore.loadBlockedReasons) { _, _ in
+                updateColdSkeleton()
+            }
+            .onChange(of: webViewStore.terminatedAccountIDs) { _, _ in
+                updateColdSkeleton()
             }
             .task {
                 // Let the first web view finish creating/loading before
                 // touching per-account cookie stores for login dots.
+                // 1.5.7 (55): a fixed 2s still landed mid-first-load
+                // on slow networks, and the sweep reads every
+                // account's cookie store; wait for the selected
+                // page to finish (bounded ~12s) instead. Login
+                // dots are cosmetic; the first page is not.
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
+                var waited = 0
+                while webViewStore.selectedNavigationState.isLoading,
+                      waited < 10 {
+                    try? await Task.sleep(
+                        nanoseconds: 1_000_000_000
+                    )
+                    waited += 1
+                    if Task.isCancelled { return }
+                }
                 accountStore.refreshLoginStates()
             }
             .onChange(of: accountStore.selectedAccountID) { _, newID in
+                if let skeletonID = coldSkeletonAccountID,
+                   newID != skeletonID {
+                    dismissColdSkeleton()
+                }
                 if let newID {
                     activatedAccountIDs.insert(newID)
                 }
@@ -933,6 +990,23 @@ struct ContentView: View {
                 } else {
                     ProgressView()
                 }
+                // 1.5.7 (55): static skeleton over the first
+                // dynamic page while it loads in the
+                // background; error/blocked overlays below
+                // still render above it.
+                if coldSkeletonAccountID == account.id {
+                    ColdSkeletonView(
+                        accountName: account.displayName,
+                        avatarText: account.avatarText,
+                        color: account.color,
+                        dark: effectiveDark,
+                        loadingText: accountStore.t(
+                            "cold_start_loading"
+                        )
+                    )
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1337,6 +1411,87 @@ struct ContentView: View {
         }
     }
 
+
+    // MARK: - Cold-start skeleton (1.5.7 (55))
+
+    /// Arm the skeleton for the account cold start is opening.
+    /// Once per process: a later onAppear (sheet, foreground)
+    /// never re-covers a page the user is already reading.
+    private func armColdSkeleton() {
+        guard coldSkeletonArmed else { return }
+        coldSkeletonArmed = false
+        // Init may have pre-armed for the stored selection; a
+        // pending-open switch retargets below.
+        guard let account = selectedAccount,
+              webViewStore.loadBlockedReasons[account.id] == nil
+        else { return }
+        // Page already finished before first frame (restored
+        // state): nothing to cover.
+        let state = webViewStore.selectedNavigationState
+        if state.currentURL != nil, !state.isLoading,
+           state.loadError == nil {
+            return
+        }
+        coldSkeletonAccountID = account.id
+        // Hard timeout: a page that never finishes (hung
+        // WebContent, captive portal) must reveal itself --
+        // and its own error UI -- instead of hiding behind
+        // the skeleton forever.
+        coldSkeletonTimeoutTask?.cancel()
+        coldSkeletonTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled else { return }
+            dismissColdSkeleton()
+        }
+    }
+
+    /// Re-evaluate the skeleton on navigation-state flips.
+    /// Ready = first finish (URL committed, not loading);
+    /// a short settle then lets the dynamic page's first
+    /// layout land before the fade, instead of revealing
+    /// mid-hydration shift. Loading again (redirect chain)
+    /// cancels a pending dismissal.
+    private func updateColdSkeleton() {
+        guard let skeletonID = coldSkeletonAccountID,
+              selectedAccount?.id == skeletonID else { return }
+        let state = webViewStore.selectedNavigationState
+        if state.loadError != nil
+            || webViewStore.loadBlockedReasons[skeletonID] != nil
+            || webViewStore.terminatedAccountIDs
+                .contains(skeletonID) {
+            dismissColdSkeleton()
+            return
+        }
+        guard state.currentURL != nil, !state.isLoading else {
+            return
+        }
+        // Settle is a SEPARATE task from the 8s hard
+        // timeout: cancelling the timeout here would let a
+        // redirect/SPA re-load that then hangs keep the
+        // skeleton forever.
+        coldSkeletonSettleTask?.cancel()
+        coldSkeletonSettleTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled,
+                  coldSkeletonAccountID == skeletonID,
+                  selectedAccount?.id == skeletonID,
+                  !webViewStore.selectedNavigationState.isLoading
+            else { return }
+            dismissColdSkeleton()
+        }
+    }
+
+    private func dismissColdSkeleton() {
+        coldSkeletonTimeoutTask?.cancel()
+        coldSkeletonTimeoutTask = nil
+        coldSkeletonSettleTask?.cancel()
+        coldSkeletonSettleTask = nil
+        guard coldSkeletonAccountID != nil else { return }
+        withAnimation(.easeOut(duration: 0.25)) {
+            coldSkeletonAccountID = nil
+        }
+    }
+
     /// Creates the selected account's web view outside of body
     /// evaluation. Creation publishes navigation state, which must not
     /// happen during a SwiftUI update pass.
@@ -1348,7 +1503,16 @@ struct ContentView: View {
         // touch(). Non-selected accounts keep any existing web
         // view; webView(for:) returns it as-is on selection.
         guard let selectedAccount else { return }
-        _ = webViewStore.webView(for: selectedAccount)
+        // Dedupe (56 P1-7): onChange(selected)+onChange(ids)+
+        // onAppear fire ensure in the same switch turn; a
+        // live page for the same selection needs no re-touch.
+        if lastEnsuredAccountID != selectedAccount.id
+            || webViewStore.existingWebView(
+                for: selectedAccount.id
+            ) == nil {
+            lastEnsuredAccountID = selectedAccount.id
+            _ = webViewStore.webView(for: selectedAccount)
+        }
         scheduleAdaptivePrewarm(selectedID: selectedAccount.id)
     }
 
@@ -1370,6 +1534,24 @@ struct ContentView: View {
         let webStore = webViewStore
         prewarmTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
+            // 1.5.7 (55) prewarm review: never start the
+            // second WebContent process while the selected
+            // (cold-start) page is still loading -- on a slow
+            // first load the old fixed 2.5s delay landed
+            // mid-navigation and the two pages competed for
+            // CPU/network exactly when the visible one needed
+            // both. Wait for finish, bounded at ~12s.
+            var waited = 0
+            while webStore.selectedNavigationState.isLoading,
+                  waited < 12 {
+                try? await Task.sleep(
+                    nanoseconds: 1_000_000_000
+                )
+                waited += 1
+                guard !Task.isCancelled,
+                      store.selectedAccountID == selectedID
+                else { break }
+            }
             guard !Task.isCancelled,
                   store.selectedAccountID == selectedID,
                   scenePhase == .active,
@@ -1432,9 +1614,13 @@ struct ContentView: View {
         // Fresh cookie probe first: pending-cookie apply or a
         // just-finished page load may already have restored
         // the session behind the cached loggedOut.
-        accountStore.refreshLoginState(id: accountID)
         loginPromptTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            // Wait for the fresh probe itself, not a guessed
+            // fixed delay (56 P2-15), then a short settle.
+            _ = await accountStore.refreshLoginStateAwait(
+                id: accountID
+            )
+            try? await Task.sleep(nanoseconds: 600_000_000)
             guard !Task.isCancelled,
                   selectedAccount?.id == accountID,
                   accountStore.loginStates[accountID] == .loggedOut,
@@ -1764,7 +1950,7 @@ struct ContentView: View {
         }
         let text = share.composerText
         guard let account = selectedAccount else {
-            LocalPasteboard.setString(text)
+            LocalPasteboard.setString(text, sensitive: true)
             feedNotice = FeedNotice(
                 title: accountStore.t("feature_share_received"),
                 message: accountStore.t(
@@ -1787,7 +1973,7 @@ struct ContentView: View {
                   accountStore.accounts.contains(
                       where: { $0.id == account.id }
                   ) else {
-                LocalPasteboard.setString(text)
+                LocalPasteboard.setString(text, sensitive: true)
                 feedNotice = FeedNotice(
                     title: accountStore.t(
                         "feature_share_received"
@@ -1991,6 +2177,7 @@ private struct WorkflowSaveErrorAlert: ViewModifier {
 /// Toolbar-triggered sheet flags. Kept out of ContentView
 /// @State so a toolbar tap re-renders only ToolbarSheetHost,
 /// not the toolbar + web-view ZStack + account bar tree.
+@MainActor
 final class ToolbarSheetState: ObservableObject {
     @Published var showingAccountList = false
     @Published var showingSettings = false

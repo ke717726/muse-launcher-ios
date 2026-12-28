@@ -98,7 +98,11 @@ struct Account: Identifiable, Codable, Equatable, Sendable {
         ) ?? (avatarImageFileName == nil ? .auto : .custom)
         autoAvatarURLHash = try container.decodeIfPresent(String.self, forKey: .autoAvatarURLHash)
             .flatMap { $0.isEmpty ? nil : $0 }
-        colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex) ?? "2563EB"
+        colorHex = Account.validatedColorHex(
+            try container.decodeIfPresent(
+                String.self, forKey: .colorHex
+            )
+        )
         tags = Array(
             (try container.decodeIfPresent([String].self, forKey: .tags) ?? [])
                 .prefix(20)
@@ -290,6 +294,34 @@ struct AccountDraft {
 enum AccountLimits {
     static let maxStoredAccounts = 500
     static let maxAccountsFileSize = 16 * 1024 * 1024
+    /// Single source for group/thread caps: decode truncation,
+    /// create and commit validation must agree, or a candidate
+    /// past the cap is written then silently truncated on the
+    /// next load (56 audit P1-2).
+    static let maxWorkGroups = 100
+    static let maxMergedThreads = 1000
+}
+
+extension Account {
+    /// Exactly 6 hex digits (optional leading #), uppercased;
+    /// anything else falls back (57 P2). Stored/imported
+    /// colorHex was only prefix-truncated, so a corrupt or
+    /// hostile value round-tripped forever and Color(hex:)
+    /// silently rendered the default while pickers compared
+    /// against a value that could never match.
+    static func validatedColorHex(
+        _ raw: String?, fallback: String = "2563EB"
+    ) -> String {
+        guard var value = raw?.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        ) else { return fallback }
+        if value.hasPrefix("#") { value.removeFirst() }
+        guard value.count == 6,
+              value.allSatisfy({ $0.isHexDigit }) else {
+            return fallback
+        }
+        return value.uppercased()
+    }
 }
 
 enum AccountPalette {

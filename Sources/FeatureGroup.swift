@@ -914,8 +914,13 @@ final class GroupDispatchCoordinator: ObservableObject {
     /// Queued steps cancel immediately; running steps get their task
     /// cancelled and settle as .cancelled when the executor returns.
     func cancel(jobID: UUID) {
+        cancel(jobID: jobID, pumpAfter: true)
+    }
+
+    private func cancel(jobID: UUID, pumpAfter: Bool) {
         cancelledJobIDs.insert(jobID)
         guard let jobIndex = jobs.firstIndex(where: { $0.id == jobID }) else {
+            if pumpAfter { pump() }
             return
         }
         for stepIndex in jobs[jobIndex].steps.indices {
@@ -930,13 +935,18 @@ final class GroupDispatchCoordinator: ObservableObject {
                 break
             }
         }
-        pump()
+        if pumpAfter { pump() }
     }
 
     func cancelAll() {
+        // Batch first, pump once (57 P1-4): cancelling one job
+        // at a time pumped after each, and pump started queued
+        // steps of jobs not yet cancelled -- "cancel all"
+        // briefly dispatched the very work it was stopping.
         for job in jobs where !job.isFinished {
-            cancel(jobID: job.id)
+            cancel(jobID: job.id, pumpAfter: false)
         }
+        pump()
     }
 
     /// Pausing stops starting new steps; running steps finish normally.
@@ -1394,7 +1404,10 @@ struct GroupMentionComposerView: View {
             isSubmitting = false
             switch result {
             case .dispatched(_, _, _, _, let warnings, _):
-                text = ""
+                // Only clear the exact submitted draft (57 P2):
+                // text typed while submit was in flight is a
+                // new draft, not part of what was sent.
+                if text == draft { text = "" }
                 if warnings.contains(.reviewDegradedNoReviewer) {
                     notice = FeatureGroupL10n.text(
                         "group_dispatch_review_degraded", language: language

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Static validation for MuseLauncher 1.5.7 (53). No iOS SDK required for
+# Static validation for MuseLauncher 1.5.7 (57). No iOS SDK required for
 # the structured checks; the default mode additionally parses every Swift
 # source with swiftc when available.
 #
@@ -55,10 +55,11 @@ from pathlib import Path
 
 MODE, DEFAULT_ROOT = sys.argv[1], Path(sys.argv[2])
 ARGS = sys.argv[3:]
-VERSION, BUILD, BUNDLE = "1.5.7", "53", "com.misskey24.muselauncher"
+VERSION, BUILD, BUNDLE = "1.5.7", "57", "com.misskey24.muselauncher"
 USAGE_KEYS = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
               "NSPhotoLibraryUsageDescription",
-              "NSPhotoLibraryAddUsageDescription"]
+              "NSPhotoLibraryAddUsageDescription",
+              "NSFaceIDUsageDescription"]
 PRIVACY = {
     "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
     "NSPrivacyAccessedAPICategoryFileTimestamp": ["C617.1"],
@@ -798,5 +799,5 @@ if ! command -v swiftc >/dev/null 2>&1; then
   echo "error: swiftc not found; install Xcode Command Line Tools or Swift." >&2
   exit 2
 fi
-find "$ROOT/Sources" -type f -name '*.swift' -print0 | xargs -0 swiftc -frontend -parse
+find "$ROOT/Sources" "$ROOT/ShareExtension" -type f -name '*.swift' -print0 | xargs -0 swiftc -frontend -parse
 printf '%s\n' "Swift syntax parse passed. (This is not an iOS/Xcode build or runtime test.)"

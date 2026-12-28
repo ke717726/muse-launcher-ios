@@ -393,10 +393,10 @@ enum InjectedScripts {
       var settled = false;
       var dirty = false;
       var injectedAt = Date.now();
-      var scanWindowMs = 30000;
+      var scanWindowMs = 12000;
 
       // Terminal state reached (healthy, forced visible, or
-      // placeholder hidden) or the 30s scan window expired:
+      // placeholder hidden) or the 12s scan window expired:
       // disconnect everything so streaming mutations and
       // image loads never wake this script again. A fresh
       // document re-injects it via the user script.
@@ -609,7 +609,7 @@ enum InjectedScripts {
       function scan() {
         dirty = false;
         if (settled) return;
-        // Scans are confined to 30s after injection: past
+        // Scans are confined to 12s after injection: past
         // that the avatar has settled one way or another,
         // and the observer/listeners come down with the latch.
         if (Date.now() - injectedAt > scanWindowMs) {
@@ -653,7 +653,7 @@ enum InjectedScripts {
 
       function schedule(delay) {
         if (settled) return;
-        // Never arm a scan past the 30s window: cap the
+        // Never arm a scan past the 12s window: cap the
         // delay at the window's end, where scan() latches.
         var remaining = injectedAt + scanWindowMs - Date.now();
         if (remaining <= 0) { latch(); return; }
@@ -675,7 +675,12 @@ enum InjectedScripts {
         // dirty mark schedules a scan.
         observer = new MutationObserver(function (records) {
           if (settled || dirty) return;
-          for (var i = 0; i < records.length; i++) {
+          // Record budget (57 P1-15): a streaming reply can
+          // deliver thousands of records per batch; scanning
+          // them all for a header avatar is pure burn. The
+          // first 200 decide; a real header change re-fires.
+          var recordCap = Math.min(records.length, 200);
+          for (var i = 0; i < recordCap; i++) {
             var record = records[i];
             if (record.type === "attributes") {
               if (record.target && record.target.tagName === "IMG") {
@@ -708,10 +713,23 @@ enum InjectedScripts {
           }
           if (dirty) schedule(4000);
         });
+        // Narrowed observation (57 P1-15): src-attribute
+        // watching on the whole document woke this observer
+        // for every streamed image swap. Attributes are
+        // watched only inside header/nav/banner roots;
+        // childList on the document still catches a header
+        // that mounts late.
         observer.observe(document.documentElement, {
-          childList: true, subtree: true,
-          attributes: true, attributeFilter: ["src"]
+          childList: true, subtree: true
         });
+        var headerRoots = document.querySelectorAll(
+          "header, nav, [role='banner']");
+        for (var r = 0; r < headerRoots.length && r < 8; r++) {
+          observer.observe(headerRoots[r], {
+            childList: true, subtree: true,
+            attributes: true, attributeFilter: ["src"]
+          });
+        }
       } catch (e) {}
       scan();
       setTimeout(scan, 4100);
@@ -1000,13 +1018,13 @@ enum InjectedScripts {
         if (EXCLUDE_LABEL.test(label)) return 0;
         // Permanent/session-wide grants are never auto-tapped.
         if (PERMANENT.test(label)) return 0;
+        // 56 P2-11: only an explicit Allow-once is ever
+        // tapped. Plain Allow/Approve (standing grant),
+        // menu-opening Allow and Review are left to the
+        // user -- heuristic context/risk matching is not
+        // proof enough for a standing grant, and unknown
+        // verbs already fail the low-risk gate below.
         if (ALLOW_ONCE.test(label)) return 1;
-        if (ALLOW.test(label)) {
-          var hasMenu = el.getAttribute("aria-haspopup") === "menu" ||
-                        el.getAttribute("aria-haspopup") === "true";
-          return hasMenu ? 2 : 3;
-        }
-        if (REVIEW.test(label)) return 4;
         return 0;
       }
 
@@ -1197,10 +1215,18 @@ enum InjectedScripts {
         return out;
       }
       function mutationRelevant(records) {
-        for (var i = 0; i < records.length && i < 1000; i++) {
+        // Total budget across the whole batch (57 P1-14):
+        // per-record caps alone allowed 1000 records x 1000
+        // added nodes, each with a 4000-char text walk, in
+        // one mutation callback during streaming. 600 nodes
+        // examined total; an approval card re-fires on its
+        // own mutations and the 30s interval backstops.
+        var budget = 600;
+        for (var i = 0; i < records.length && budget > 0; i++) {
           var added = records[i].addedNodes;
           if (!added) continue;
-          for (var j = 0; j < added.length && j < 1000; j++) {
+          for (var j = 0; j < added.length && budget > 0; j++) {
+            budget -= 1;
             var node = added[j];
             if (node.nodeType === 1) {
               var label = node.getAttribute
@@ -1250,9 +1276,9 @@ enum InjectedScripts {
         // Mutation debounce is the primary trigger; the interval
         // is only a backstop for cards that appear without a DOM
         // mutation we observe (or that the keyword gate above
-        // misses), so it runs at 15s instead of waking a full
-        // scan every 6s for the page's whole life.
-        if (!state.timer) state.timer = setInterval(scan, 15000);
+        // misses), so it runs at 30s (57 P1-14) instead of
+        // waking a full scan for the page's whole life.
+        if (!state.timer) state.timer = setInterval(scan, 30000);
         schedule();
       };
       state.resume();
@@ -1452,8 +1478,23 @@ enum InjectedScripts {
               // Bounded before normalizing: a huge last message
               // must not be copied/whitespace-collapsed whole on
               // every poll just to keep 160 characters.
-              summary = (messages[messages.length - 1].textContent || "")
-                .substring(0, 400).trim().replace(/\\s+/g, " ")
+              // First 400 chars via text-node walk (57 P2):
+              // textContent materialised the whole (possibly
+              // huge) last message just to keep 400 chars.
+              var head = "";
+              var walker = document.createTreeWalker(
+                messages[messages.length - 1],
+                NodeFilter.SHOW_TEXT);
+              var textNode;
+              var visitedNodes = 0;
+              while (head.length < 400
+                     && visitedNodes < 200
+                     && (textNode = walker.nextNode()) !== null) {
+                visitedNodes += 1;
+                head += (textNode.nodeValue || "")
+                  .substring(0, 400 - head.length);
+              }
+              summary = head.trim().replace(/\\s+/g, " ")
                 .substring(0, 160);
             }
           } catch (e) {}

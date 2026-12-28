@@ -186,6 +186,10 @@ struct WorkGroupDetailView: View {
     @State private var showingManualContinue = false
     @State private var showingDispatch = false
     @State private var isScanning = false
+    /// Set on disappear so an unstructured-Task scan stops
+    /// activating member pages after the sheet closes (57
+    /// P1-12); reset when a new scan starts.
+    @State private var scanCancelled = false
     @State private var scanMessage: String?
     /// A7 dispatch coordinator. Owned here so the queue
     /// survives the panel sheet being dismissed/reopened;
@@ -255,8 +259,13 @@ struct WorkGroupDetailView: View {
                     accountID: accountID, isAvailable: false
                 )
         }
-        let fraction = quota.freeBarFraction
-            ?? quota.extraBarFraction
+        // Any bucket with balance left means not exhausted
+        // (57 P1-11): free=0 with extra>0 used to report
+        // fraction 0 and auto-picking skipped the account.
+        // Fraction is the best bucket's; units already sum.
+        let fraction = [quota.freeBarFraction,
+                        quota.extraBarFraction]
+            .compactMap { $0 }.max()
         let units = [quota.freeRemaining, quota.extraRemaining]
             .compactMap { $0 }
         return GroupQuotaSnapshot(
@@ -329,13 +338,45 @@ struct WorkGroupDetailView: View {
         guard ready else {
             return fail("group_dispatch_executor_not_ready")
         }
-        let baseline = await webViewStore.workflowSnapshot(
-            accountID: account.id
-        )
-        let baselineCount = baseline.flatMap {
-            $0.isValid ? $0.assistantCount : nil
-        } ?? 0
-        let baselineText = baseline?.assistantText ?? ""
+        // Page-busy fence (57 P1-5): a cancelled/timed-out
+        // step on this account may leave the previous reply
+        // still streaming. Sending into that page mixes the
+        // two conversations (the new prompt queues behind /
+        // interrupts the old reply and its text can be read
+        // as this step's). Wait for a valid idle snapshot
+        // before baselining; unknown is not idle.
+        var pageIdle = false
+        for _ in 0..<40 {
+            if Task.isCancelled {
+                return fail("group_dispatch_executor_failed")
+            }
+            if let snapshot = await webViewStore
+                .workflowSnapshot(accountID: account.id),
+               snapshot.isValid, snapshot.status == .idle {
+                pageIdle = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+        }
+        guard pageIdle else {
+            return fail("group_dispatch_executor_not_ready")
+        }
+        // Bind the reply to a message count (56 P1-8): a
+        // text change alone can be the previous reply still
+        // streaming/editing. No valid baseline = do not send.
+        var baselineCount: Int?
+        for _ in 0..<3 {
+            if let baseline = await webViewStore.workflowSnapshot(
+                accountID: account.id
+            ), baseline.isValid {
+                baselineCount = baseline.assistantCount
+                break
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        guard let baselineCount else {
+            return fail("group_dispatch_executor_not_ready")
+        }
         let outcome = await webViewStore.workflowSend(
             accountID: account.id,
             text: context.resolvedPrompt,
@@ -351,13 +392,16 @@ struct WorkGroupDetailView: View {
         case .cancelled, .sendNotConfirmed:
             return fail("group_dispatch_executor_failed")
         }
-        // Reply wait: poll the (heavy) snapshot at 3s, never
-        // under the keyboard (workflowSnapshot itself defers
-        // then), until a new assistant message is idle and
-        // its text is stable across two polls.
+        // Reply wait: only a NEW assistant message (count
+        // above baseline), and completion needs >=3
+        // CONSECUTIVE idle polls with unchanged text (57
+        // P1-6). The old rule (text stable across two polls
+        // + one idle) accepted a mid-stream pause where the
+        // status flickered idle once, truncating the reply
+        // the next step then built on.
         let deadline = Date().addingTimeInterval(240)
         var lastText = ""
-        var stablePolls = 0
+        var idleStablePolls = 0
         while Date() < deadline {
             if Task.isCancelled {
                 return fail("group_dispatch_executor_failed")
@@ -365,33 +409,27 @@ struct WorkGroupDetailView: View {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard let snapshot = await webViewStore
                 .workflowSnapshot(accountID: account.id),
-                  snapshot.isValid else {
+                  snapshot.isValid,
+                  snapshot.assistantCount > baselineCount,
+                  !snapshot.assistantText.isEmpty else {
+                idleStablePolls = 0
                 continue
             }
-            let isNewReply = snapshot.assistantCount
-                > baselineCount
-                || (!snapshot.assistantText.isEmpty
-                    && snapshot.assistantText != baselineText)
-            guard isNewReply else { continue }
-            if snapshot.assistantText == lastText,
-               !snapshot.assistantText.isEmpty {
-                stablePolls += 1
+            if snapshot.status == .idle,
+               snapshot.assistantText == lastText {
+                idleStablePolls += 1
             } else {
-                stablePolls = 0
+                idleStablePolls = 0
                 lastText = snapshot.assistantText
             }
-            let finished = snapshot.status == .idle
-                || snapshot.status == .unknown
-            if finished, stablePolls >= 1,
-               !lastText.isEmpty {
+            if idleStablePolls >= 3 {
                 return .success(
                     String(lastText.prefix(20_000))
                 )
             }
         }
-        if !lastText.isEmpty {
-            return .success(String(lastText.prefix(20_000)))
-        }
+        // Timeout: any partial text is truncated, never a
+        // success the next step would build on.
         return fail("group_dispatch_executor_timeout")
     }
 
@@ -525,6 +563,7 @@ struct WorkGroupDetailView: View {
                 }
             }
             .onDisappear {
+                scanCancelled = true
                 dispatchCoordinator.cancelAll()
             }
             .task {
@@ -735,8 +774,15 @@ struct WorkGroupDetailView: View {
 
     private func scan(activateAll: Bool) async {
         guard !isScanning else { return }
+        scanCancelled = false
         isScanning = true
         defer { isScanning = false }
+        // Sheet closed mid-scan (57 P1-12): the .task caller
+        // is cancelled on disappear, but the activate-all
+        // caller is an unstructured Task that is not. Check
+        // cancellation before every activation/scan so a
+        // dismissed sheet stops building member pages; the
+        // button path also checks via scanCancelled below.
         var scannedAny = false
         // Activate members ONE at a time: building every member
         // page at once can exceed the live-webview cap and evict
@@ -744,11 +790,13 @@ struct WorkGroupDetailView: View {
         var retry: [Account] = []
         for account in members
         where activateAll || activatedIDs.contains(account.id) {
+            if Task.isCancelled || scanCancelled { return }
             if activateAll,
                webViewStore.existingWebView(for: account.id) == nil {
                 onActivateMembers([account])
                 // Wait for the page to exist and settle (bounded).
                 for _ in 0..<24 {
+                    if Task.isCancelled || scanCancelled { return }
                     try? await Task.sleep(
                         nanoseconds: 250_000_000
                     )
@@ -781,8 +829,10 @@ struct WorkGroupDetailView: View {
         // Second pass only for members that produced nothing
         // (sidebar may hydrate late); no new pages are built.
         if activateAll, !retry.isEmpty {
+            if Task.isCancelled || scanCancelled { return }
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             for account in retry {
+                if Task.isCancelled || scanCancelled { return }
                 guard webViewStore.existingWebView(
                     for: account.id
                 ) != nil else { continue }

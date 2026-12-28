@@ -29,7 +29,15 @@ import WebKit
 /// pretending to be a first run.
 @MainActor
 final class AccountStore: ObservableObject {
-    @Published private(set) var accounts: [Account] = []
+    @Published private(set) var accounts: [Account] = [] {
+        didSet {
+            // Legacy-migration cross-account guard (57 P1-3)
+            // needs the live id set current at all times.
+            CookieService.registerKnownAccountIDs(
+                Set(accounts.map(\.id))
+            )
+        }
+    }
     @Published private(set) var selectedAccountID: UUID?
     @Published private(set) var themeMode: ThemeMode = .system
     @Published private(set) var languageMode: LanguageMode = .system
@@ -191,6 +199,10 @@ final class AccountStore: ObservableObject {
         // with the empty placeholder. That data-safety risk
         // outweighs shaving a bounded one-off parse at launch.
         load()
+        // didSet does not fire for assignments during init.
+        CookieService.registerKnownAccountIDs(
+            Set(accounts.map(\.id))
+        )
         scheduleDeferredMergedThreadsDecode()
         // Compat cleanup (proxy feature removed in 1.5.7 (48)):
         // delete the per-account proxy passwords and the proxy
@@ -861,9 +873,9 @@ final class AccountStore: ObservableObject {
                         .flatMap(AvatarImageSource.init(rawValue:)),
                     autoAvatarURLHash: (object["autoAvatarURLHash"] as? String)
                         .flatMap { $0.isEmpty ? nil : String($0.prefix(128)) },
-                    colorHex: String(
-                        (object["colorHex"] as? String ?? AccountPalette.colors[0])
-                            .prefix(16)
+                    colorHex: Account.validatedColorHex(
+                        object["colorHex"] as? String,
+                        fallback: AccountPalette.colors[0]
                     ),
                     // Unknown keys in legacy records (fields
                     // of removed features, e.g. proxy) are
@@ -922,14 +934,14 @@ final class AccountStore: ObservableObject {
         // still pays only for the first 100 entries; any
         // whole-array failure falls back to the tolerant
         // per-entry decode below, preserving skip semantics.
-        let wholeDecoded: [WorkGroup]? = array.count <= 100
+        let wholeDecoded: [WorkGroup]? = array.count <= AccountLimits.maxWorkGroups
             ? try? JSONDecoder().decode([WorkGroup].self, from: data)
             : nil
         var groups: [WorkGroup] = []
         var seenIDs = Set<UUID>()
-        var skipped = array.count > 100
+        var skipped = array.count > AccountLimits.maxWorkGroups
         let fallbackDecoder = JSONDecoder()
-        for (index, entry) in array.prefix(100).enumerated() {
+        for (index, entry) in array.prefix(AccountLimits.maxWorkGroups).enumerated() {
             var group: WorkGroup
             if let wholeDecoded {
                 group = wholeDecoded[index]
@@ -952,7 +964,10 @@ final class AccountStore: ObservableObject {
             var seenMembers = Set<UUID>()
             group.memberIDs = Array(group.memberIDs.prefix(500))
                 .filter { seenMembers.insert($0).inserted }
-            group.colorHex = String(group.colorHex.prefix(16))
+            group.colorHex = Account.validatedColorHex(
+                group.colorHex,
+                fallback: AccountPalette.colors[4]
+            )
             group.tags = Array(
                 group.tags.prefix(20).map { String($0.prefix(32)) }
             )
@@ -979,15 +994,15 @@ final class AccountStore: ObservableObject {
         // decode in one pass; anything else falls back to
         // tolerant per-entry decoding.
         let wholeDecoded: [MergedThreadRecord]? =
-            array.count <= 1000
+            array.count <= AccountLimits.maxMergedThreads
             ? try? decoder.decode(
                   [MergedThreadRecord].self, from: data
               )
             : nil
         var threads: [MergedThreadRecord] = []
         var seenIDs = Set<String>()
-        var skipped = array.count > 1000
-        for (index, entry) in array.prefix(1000).enumerated() {
+        var skipped = array.count > AccountLimits.maxMergedThreads
+        for (index, entry) in array.prefix(AccountLimits.maxMergedThreads).enumerated() {
             var record: MergedThreadRecord
             if let wholeDecoded {
                 record = wholeDecoded[index]
@@ -1068,7 +1083,7 @@ final class AccountStore: ObservableObject {
             Account(
                 id: item.id, seq: Int64(index + 1),
                 name: String(item.name.prefix(64)),
-                colorHex: String(item.colorHex.prefix(16))
+                colorHex: Account.validatedColorHex(item.colorHex)
             )
         }
         nextSeq = Int64(legacy.accounts.count + 1)
@@ -1627,6 +1642,27 @@ final class AccountStore: ObservableObject {
             saveError = accountLimitMessage()
             return false
         }
+        // Group/thread candidates obey the same caps decode
+        // truncates at; writing past them loses the tail on
+        // next load. And while a raw fallback exists the
+        // in-memory list is a truncated/partial decode: a
+        // candidate derived from it must never overwrite the
+        // raw payload (that permanently deletes the unseen
+        // tail). Refuse loudly; raw stays on disk verbatim.
+        if let candidateGroups {
+            guard candidateGroups.count <= AccountLimits.maxWorkGroups,
+                  pendingWorkGroupsRaw == nil else {
+                saveError = t("save_failed")
+                return false
+            }
+        }
+        if let candidateThreads {
+            guard candidateThreads.count <= AccountLimits.maxMergedThreads,
+                  pendingMergedThreadsRaw == nil else {
+                saveError = t("save_failed")
+                return false
+            }
+        }
         var seen = Set<UUID>()
         for account in candidateAccounts {
             guard seen.insert(account.id).inserted,
@@ -1986,13 +2022,17 @@ final class AccountStore: ObservableObject {
             tags: draft.parsedTags
         )
         if let imageData = draft.newAvatarImageData {
-            account.avatarImageFileName = saveAvatarImage(
+            guard let savedName = saveAvatarImage(
                 data: imageData,
                 accountID: account.id,
                 extension: draft.newAvatarImageExtension
-            )
-            // A hand-picked image is custom even if saving the file
-            // failed: automatic fetching must not second-guess it.
+            ) else {
+                // Never report success without the image the
+                // user picked (56 audit P2-19).
+                saveError = t("save_failed")
+                return nil
+            }
+            account.avatarImageFileName = savedName
             account.avatarImageSource = .custom
             account.autoAvatarURLHash = nil
         }
@@ -2039,11 +2079,17 @@ final class AccountStore: ObservableObject {
                 (autoAvatarGenerations[id] ?? 0) + 1
         }
         if let imageData = draft.newAvatarImageData {
-            newFileName = saveAvatarImage(
+            guard let savedName = saveAvatarImage(
                 data: imageData,
                 accountID: id,
                 extension: draft.newAvatarImageExtension
-            )
+            ) else {
+                // Save failed: keep the old avatar (clearing
+                // the name here deleted the old file below).
+                saveError = t("save_failed")
+                return false
+            }
+            newFileName = savedName
             account.avatarImageFileName = newFileName
             account.avatarImageSource = .custom
             account.autoAvatarURLHash = nil
@@ -2108,8 +2154,12 @@ final class AccountStore: ObservableObject {
             accounts: candidate,
             selectedID: newSelection,
             nextSeq: nextSeq,
-            groups: candidateGroups,
-            threads: candidateThreads
+            // Raw fallback present: omit candidates (commit
+            // would refuse them) so account deletion still
+            // proceeds and the raw group/thread payload is
+            // preserved verbatim instead of truncated-overwritten.
+            groups: pendingWorkGroupsRaw == nil ? candidateGroups : nil,
+            threads: pendingMergedThreadsRaw == nil ? candidateThreads : nil
         ) else {
             return false
         }
@@ -2319,6 +2369,10 @@ final class AccountStore: ObservableObject {
 
     @discardableResult
     func createGroup(draft: WorkGroupDraft) -> WorkGroup? {
+        guard workGroups.count < AccountLimits.maxWorkGroups else {
+            saveError = t("save_failed")
+            return nil
+        }
         guard draft.isValid(isNew: true) else { return nil }
         let alreadyGrouped = Set(workGroups.flatMap(\.memberIDs))
         let memberIDs = accounts.map(\.id).filter {
@@ -2546,6 +2600,17 @@ final class AccountStore: ObservableObject {
                 $0.groupID != groupID || keep.contains($0.id)
             }
         }
+        // Global cap too: 80/group x many groups used to pass
+        // 1000, get truncated on next load, and the truncated
+        // candidate then overwrote the raw tail permanently.
+        // Evict globally oldest first.
+        if candidate.count > AccountLimits.maxMergedThreads {
+            let keep = Set(
+                candidate.sorted { $0.lastSeenAt > $1.lastSeenAt }
+                    .prefix(AccountLimits.maxMergedThreads).map(\.id)
+            )
+            candidate = candidate.filter { keep.contains($0.id) }
+        }
         guard candidate != mergedThreads else { return }
         // Publish now, persist batched (see
         // pendingThreadScanCommit). The flush commits whatever
@@ -2742,6 +2807,23 @@ final class AccountStore: ObservableObject {
                 refreshLoginStates(force: queuedForce)
             }
         }
+    }
+
+    /// Awaitable variant: callers that must act on the fresh
+    /// result (login-prompt confirmation) wait for this probe
+    /// instead of guessing with a fixed delay (56 audit P2-15).
+    @discardableResult
+    func refreshLoginStateAwait(id: UUID) async -> LoginState {
+        let token = UUID()
+        loginStateProbeTokens[id] = token
+        let state = await CookieService.loginState(for: id)
+        lastLoginProbeAt[id] = Date()
+        guard loginStateProbeTokens[id] == token,
+              accounts.contains(where: { $0.id == id }) else {
+            return loginStates[id] ?? .unknown
+        }
+        if loginStates[id] != state { loginStates[id] = state }
+        return state
     }
 
     func refreshLoginState(id: UUID) {
