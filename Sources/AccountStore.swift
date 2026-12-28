@@ -98,8 +98,8 @@ final class AccountStore: ObservableObject {
     /// tiles showing the letter placeholder re-render with the
     /// image. Observers already watch this store; the bump is
     /// the only publish an async load causes.
-    @Published private(set) var avatarCacheVersion = 0
-    private var avatarVersionBumpScheduled = false
+    @Published private(set) var avatarCacheVersion: Int = 0
+    private var avatarVersionBumpScheduled: Bool = false
     /// refreshLoginStates coalescing: one cookie sweep at a
     /// time; a call landing mid-sweep queues exactly one
     /// trailing sweep instead of stacking a second full pass

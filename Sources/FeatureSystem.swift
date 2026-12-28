@@ -1121,18 +1121,24 @@ struct FeatureSettingsSection: View {
     }
 
     var body: some View {
-        Section {
-            Toggle(t("feature_domain_lock"), isOn: domainLockBinding)
-            Text(t("feature_domain_lock_note"))
-                .font(.footnote)
-                .foregroundColor(.secondary)
-            Toggle(
-                t("feature_tracker_blocking"),
-                isOn: trackerBlockingBinding
+        // Rows only: SettingsView owns the section header
+        // (浏览与安全) so the desktop-UA row joins this
+        // group, per the approved settings design.
+        Toggle(isOn: domainLockBinding) {
+            SettingsRowLabel(
+                title: t("feature_domain_lock"),
+                subtitle: t("feature_domain_lock_note"),
+                systemImage: "lock.fill",
+                color: .purple
             )
-            Text(t("feature_tracker_blocking_note"))
-                .font(.footnote)
-                .foregroundColor(.secondary)
+        }
+        Toggle(isOn: trackerBlockingBinding) {
+            SettingsRowLabel(
+                title: t("feature_tracker_blocking"),
+                subtitle: t("feature_tracker_blocking_note"),
+                systemImage: "shield.fill",
+                color: .teal
+            )
         }
     }
 

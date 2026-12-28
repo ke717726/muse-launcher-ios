@@ -358,19 +358,49 @@ enum InjectedScripts {
     /// renders as a blank white disc (seen on iPhone 15 /
     /// iOS 17.1.2: the ~60pt circle above the name plate stays
     /// empty while the rest of the page, including the native
-    /// account-bar avatar, is fine). The size/position are the
-    /// page's own header design — nothing here shrinks a
-    /// healthy avatar. Only a strictly identified header
+    /// account-bar avatar, is fine). The frame is the FIRST
+    /// (original, 61) style ke chose: an opaque page-coloured
+    /// pill backdrop (border-radius 999, 12px side padding
+    /// when floating and not full-width), floating avatar
+    /// capped at 56px -- NOT the transparent frame tried
+    /// earlier in 68. Only a strictly identified header
     /// avatar (top of page, horizontally centred, square,
     /// labelled muse/avatar, inside header/nav/banner, or
     /// with a short name label directly underneath) is
-    /// touched, and only when it is actually broken:
-    /// loaded-but-invisible (a fade-in that never completed)
-    /// is forced visible; a failed load is retried once with
-    /// a cache-busting URL (srcset cleared so the retry is
-    /// not overridden); a still-broken avatar's empty
-    /// placeholder container is hidden so no white disc
-    /// covers the header, leaving the name plate alone.
+    /// touched. A loaded image is NEVER hidden, faded or
+    /// pixel-judged (68 avatar fix: a mostly-white/light
+    /// real avatar sampled as "blank", was retried through
+    /// a mutated signed URL, then faded/hidden -- a white
+    /// disc is a better outcome than a missing avatar).
+    /// Loaded-but-invisible (a fade-in that never
+    /// completed) is forced visible; a genuinely failed
+    /// load (naturalWidth 0) is retried once, keeping any
+    /// existing query string byte-for-byte (signed CDN
+    /// URLs) and cache-busting only a query-less URL; a
+    /// still-broken avatar is left as-is and latched,
+    /// never display:none'd. A healthy avatar does NOT
+    /// latch inside the scan window (68 white-disc
+    /// follow-up): React re-renders replaced the wrapper
+    /// after the old healthy latch and the white disc
+    /// returned, so fixed scans + header class/style
+    /// mutations re-apply the original pill frame until
+    /// the window ends or the route re-arms it. The
+    /// ancestor chain is recoloured to the page
+    /// background up to 10 levels (the white disc
+    /// container sat beyond the old 3-level cap when no
+    /// plate wrapper was recognised, which is why the
+    /// disc survived), a disc carrying only an
+    /// SVG/initials placeholder keeps its glyph on the
+    /// page-coloured disc, and the name plate keeps its
+    /// font untouched on the same pill.
+    /// Only frame backgrounds are recoloured: the avatar
+    /// picture itself is never erased (its picture may
+    /// be a CSS background-image on the IMG/div, which
+    /// background-image:none would erase), so the real
+    /// avatar displays inside the original frame, and
+    /// the name plate text below it is never hidden --
+    /// its opacity/visibility/display/color are restored
+    /// if a fade-in left them invisible.
     /// A rendered size beyond any plausible header avatar
     /// (>180px, i.e. unconstrained natural size) is capped.
     /// Scans are debounced off DOM mutations, bounded to
@@ -383,7 +413,7 @@ enum InjectedScripts {
     /// once the avatar is healthy or terminally repaired
     /// (forced visible, placeholder hidden), disconnecting
     /// the mutation observer and load/error listeners, and
-    /// scans are confined to a 12s window after injection
+    /// scans are confined to a 30s window after injection
     /// (re-armed once per SPA route change, 62)
     /// either way: a header avatar settles at page load, so
     /// nothing here may keep waking on streaming mutations.
@@ -392,15 +422,15 @@ enum InjectedScripts {
       if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
       if (window.__mlHeaderAvatarRepair) return;
       window.__mlHeaderAvatarRepair = true;
-      var retried = new WeakSet();
-      var watched = new WeakSet();
+      var retried = new Set();
+      var watched = new Set();
       var debounce = null;
       var lastScanAt = 0;
       var observer = null;
       var settled = false;
       var dirty = false;
       var injectedAt = Date.now();
-      var scanWindowMs = 12000;
+      var scanWindowMs = 30000;
       var lastRearmAt = 0;
       var rearmTimer = null;
       var latchToken = 0;
@@ -412,8 +442,8 @@ enum InjectedScripts {
       }
       var lastRearmURL = location.pathname + location.search;
 
-      // Terminal state reached (healthy, forced visible, or
-      // placeholder hidden) or the 12s scan window expired:
+      // Terminal state reached (healthy, forced visible,
+      // or broken-and-retried) or the 30s scan window expired:
       // disconnect everything so streaming mutations and
       // image loads never wake this script again. A fresh
       // document re-injects it via the user script.
@@ -421,6 +451,8 @@ enum InjectedScripts {
         if (settled) return;
         settled = true;
         dirty = false;
+        retried.clear();
+        watched.clear();
         if (debounce) { clearTimeout(debounce); debounce = null; }
         if (observer) { observer.disconnect(); observer = null; }
         document.removeEventListener("load", onLoad, true);
@@ -445,28 +477,40 @@ enum InjectedScripts {
           + (img.getAttribute("title") || "")).toLowerCase();
       }
 
-      function hasNameLabelBelow(img, rect) {
+      function nameLabelBelow(img, rect) {
         var host = img;
-        for (var up = 0; up < 3 && host.parentElement; up++) {
+        for (var up = 0; up < 4 && host.parentElement; up++) {
           var siblings = host.parentElement.children || [];
-          for (var i = 0; i < siblings.length && i < 10; i++) {
+          for (var i = 0; i < siblings.length && i < 12; i++) {
             var sib = siblings[i];
             if (sib === host || sib === img) continue;
-            var text = (sib.textContent || "").trim();
-            if (!text || text.length > 24 || /\\s/.test(text)) continue;
+            if (sib.contains && sib.contains(img)) continue;
             var sibRect = sib.getBoundingClientRect();
+            if (sibRect.width > 260 || sibRect.height > 80) {
+              continue;
+            }
+            var text = (sib.textContent || "").trim();
+            // Name plates may contain spaces ("Muse
+            // Spark"); the old single-token rule never
+            // recognised them, so neither the disc nor
+            // the plate frame was ever applied.
+            if (!text || text.length > 40) continue;
             var centerX = rect.left + rect.width / 2;
             var sibCenterX = sibRect.left + sibRect.width / 2;
             if (sibRect.top >= rect.bottom - 12
                 && sibRect.top <= rect.bottom + 64
                 && Math.abs(sibCenterX - centerX)
                   <= Math.max(56, rect.width)) {
-              return true;
+              return sib;
             }
           }
           host = host.parentElement;
         }
-        return false;
+        return null;
+      }
+
+      function hasNameLabelBelow(img, rect) {
+        return !!nameLabelBelow(img, rect);
       }
 
       // Strict identity: geometry alone could match a message
@@ -480,7 +524,7 @@ enum InjectedScripts {
         var rect = img.getBoundingClientRect();
         var width = rect.width, height = rect.height;
         // 62: small header avatars (20-35pt) also float over
-        // messages and need the backdrop; below 36pt the
+        // messages; below 36pt the
         // identity check below must be strong (label or
         // header ancestor), never geometry/name-plate alone.
         if (width < 20 || height < 20) return false;
@@ -494,22 +538,26 @@ enum InjectedScripts {
         if (Math.abs(centerX - viewportWidth / 2)
             > viewportWidth * 0.18) return false;
         var label = ownLabel(img);
-        if (label.indexOf("muse") !== -1
-            || label.indexOf("avatar") !== -1) return true;
+        if (/(^|[^a-z])(muse|avatar)([^a-z]|$)/
+              .test(label)) return true;
         if (img.closest("header, nav, [role='banner']")) return true;
         if (width < 36 || height < 36) return false;
         return hasNameLabelBelow(img, rect);
       }
 
-      // 1.5.7 (61): the centred header avatar + name plate
-      // floats (sticky/fixed) over the scrolling messages
-      // with a transparent background, so message text ran
-      // underneath and through it. Give the floating host an
-      // opaque page-coloured backdrop (a pill when it is not
-      // full-width) and cap an oversized floating avatar, so
-      // text scrolls cleanly behind the header instead of
-      // colliding with it. In-flow headers only gain the
-      // page background colour, which is invisible.
+      // Original (first) frame style, restored at ke's
+      // request: opaque page-coloured pill backdrop,
+      // floating avatar capped at 56px, 12px side
+      // padding -- the 61 design, not a transparent
+      // frame. Floating is judged on every ancestor,
+      // not just the header host: a static header can
+      // still contain a fixed/absolute avatar overlay
+      // (the 68 screenshot: ~60px white disc + name
+      // plate over the bubble, cap and backdrop both
+      // missed). The white disc itself is recoloured
+      // to the page background through the whole
+      // ancestor chain so the real avatar picture --
+      // never erased -- displays inside the pill.
       function pageBackground() {
         var vars = ["--background", "--bg",
                     "--color-background", "--surface"];
@@ -518,12 +566,6 @@ enum InjectedScripts {
         for (var i = 0; i < vars.length; i++) {
           var value = rootStyle.getPropertyValue(vars[i]).trim();
           if (!value) continue;
-          // Component-triple variables (the shadcn pattern):
-          // --background: 0 0% 100% is only a colour inside
-          // hsl(var(--background)); used bare as
-          // background-color it is invalid and the backdrop
-          // silently stayed transparent. Same for rgb and
-          // oklch component triples.
           if (/^-?[\\d.]+(deg)?\\s+[\\d.]+%\\s+[\\d.]+%(\\s*\\/\\s*[\\d.%]+)?$/
                 .test(value)) {
             return "hsl(var(" + vars[i] + "))";
@@ -549,82 +591,311 @@ enum InjectedScripts {
                "(prefers-color-scheme: dark)").matches
           ? "#111114" : "#ffffff";
       }
-
-      function applyHeaderBackdrop(img) {
-        try {
-          var host = img.closest(
-            "header, nav, [role='banner']");
-          if (!host) {
-            var node = img.parentElement;
-            for (var d = 0; node && d < 3; d++) {
-              var r = node.getBoundingClientRect();
-              if (r.width <= 380
-                  && (node.textContent || "").trim().length > 0) {
-                host = node;
-                break;
-              }
-              node = node.parentElement;
+      function plateWrapper(el) {
+        var candidate = null;
+        var node = el.parentElement;
+        for (var d = 0; node && d < 6; d++) {
+          var r = node.getBoundingClientRect();
+          if (r.width <= 340 && r.height <= 280) {
+            var text = (node.textContent || "").trim();
+            if (text.length > 0 && text.length <= 48) {
+              candidate = node;
             }
           }
-          if (!host) return;
-          var position = window.getComputedStyle(host).position;
-          var floating = position === "fixed"
-            || position === "sticky" || position === "absolute";
-          host.style.setProperty(
-            "background-color", pageBackground(), "important");
-          host.style.setProperty(
-            "backdrop-filter", "none", "important");
-          var rect = host.getBoundingClientRect();
-          if (floating
-              && rect.width < window.innerWidth * 0.92) {
-            host.style.setProperty(
-              "border-radius", "999px", "important");
-            host.style.setProperty(
-              "padding-left", "12px", "important");
-            host.style.setProperty(
-              "padding-right", "12px", "important");
+          node = node.parentElement;
+        }
+        return candidate;
+      }
+
+      // Pseudo-element backdrops cannot be styled inline;
+      // one shared class rule covers ::before/::after.
+      function ensurePseudoStyle() {
+        var style = document.getElementById(
+          "ml-header-frame-style");
+        if (!style) {
+          style = document.createElement("style");
+          style.id = "ml-header-frame-style";
+          (document.head || document.documentElement)
+            .appendChild(style);
+        }
+        // Rewritten each apply so a light/dark switch
+        // recolours pseudo backdrops with the page.
+        style.textContent =
+          ".ml-header-frame::before,"
+          + ".ml-header-frame::after{"
+          + "background:" + pageBackground() + " !important;"
+          + "box-shadow:none !important;"
+          + "border-color:transparent !important;}";
+      }
+
+      // Frame backgrounds only: never color, opacity,
+      // display or visibility, so avatar/name-plate
+      // content cannot be hidden by this helper.
+      // keepPseudo spares ::before/::after (they may carry
+      // the avatar glyph or the name text itself).
+      function makeFrameBackground(node, keepPseudo, keepImage) {
+        if (!node || !node.style) return;
+        if (!keepPseudo && node.classList) {
+          node.classList.add("ml-header-frame");
+        }
+        node.style.setProperty(
+          "background-color", pageBackground(), "important");
+        // keepImage: the picture itself is a CSS
+        // background-image; only the disc colour behind
+        // it is recoloured, the image is never removed.
+        if (!keepImage) {
+          node.style.setProperty(
+            "background-image", "none", "important");
+        }
+        node.style.setProperty(
+          "box-shadow", "none", "important");
+        node.style.setProperty(
+          "border-color", "transparent", "important");
+        node.style.setProperty(
+          "backdrop-filter", "none", "important");
+        node.style.setProperty(
+          "-webkit-backdrop-filter", "none", "important");
+      }
+
+      function pseudoHasContent(node) {
+        try {
+          var parts = ["::before", "::after"];
+          for (var i = 0; i < parts.length; i++) {
+            var ps = window.getComputedStyle(node, parts[i]);
+            if (!ps) continue;
+            var content = ps.content || "";
+            if (content && content !== "none"
+                && content !== "normal"
+                && content !== '""' && content !== "''") {
+              return true;
+            }
+            if (ps.backgroundImage
+                && ps.backgroundImage !== "none") return true;
           }
-          var imgRect = img.getBoundingClientRect();
-          if (floating && imgRect.width > 56) {
-            img.style.setProperty(
+        } catch (e) {}
+        return false;
+      }
+
+      // discMode: false for a real IMG avatar (only its
+      // disc colour/border/shadow are recoloured; a
+      // picture in its own background-image is never
+      // removed), "full" for a placeholder disc whose
+      // glyph/text/SVG stays on the page-coloured disc,
+      // "color" for a CSS background-image avatar disc
+      // (colour recoloured, image stays).
+      function applyHeaderFrame(el, discMode) {
+        try {
+          ensurePseudoStyle();
+          var host = el.closest(
+            "header, nav, [role='banner']");
+          makeFrameBackground(host, host && pseudoHasContent(host));
+          var wrapper = plateWrapper(el);
+          makeFrameBackground(
+            wrapper, wrapper && pseudoHasContent(wrapper));
+          // Chain from the avatar up to the wrapper: any
+          // white disc container in between takes the
+          // page colour, but never recolour a large
+          // container and never erase the avatar picture
+          // itself.
+          var node = el;
+          for (var d = 0; node && d < 10; d++) {
+            if (node === el) {
+              if (discMode === "full") {
+                makeFrameBackground(node);
+              } else if (discMode === "color") {
+                makeFrameBackground(node, false, true);
+              } else if (el.tagName === "IMG") {
+                // Only the disc colour behind a (possibly
+                // transparent-PNG) IMG is recoloured; its
+                // background-image, if that is where the
+                // picture lives, is never removed. Border
+                // and shadow are disc chrome, not picture.
+                el.style.setProperty(
+                  "background-color", pageBackground(),
+                  "important");
+                el.style.setProperty(
+                  "border-color", "transparent",
+                  "important");
+                el.style.setProperty(
+                  "box-shadow", "none", "important");
+                el.style.setProperty(
+                  "outline", "none", "important");
+                // Loaded-but-blank hardening (ke:真头像
+                // 必须显示不空白）: a stuck fade-in, a
+                // whitening filter, or a backdrop sibling
+                // painting over the IMG all leave a white
+                // disc with a perfectly loaded picture
+                // underneath. Force the picture visible
+                // and above the frame backdrop; position
+                // relative with no offsets does not move
+                // it in layout.
+                el.style.setProperty(
+                  "opacity", "1", "important");
+                el.style.setProperty(
+                  "visibility", "visible", "important");
+                el.style.setProperty(
+                  "filter", "none", "important");
+                // Only a static IMG gains relative (an
+                // absolutely centred avatar must keep
+                // its positioning); z-index then lifts
+                // it over any backdrop sibling.
+                if (window.getComputedStyle(el).position
+                    === "static") {
+                  el.style.setProperty(
+                    "position", "relative", "important");
+                }
+                el.style.setProperty(
+                  "z-index", "2", "important");
+              }
+            } else if (node === wrapper) {
+              makeFrameBackground(node, pseudoHasContent(node));
+            } else {
+              if (node === document.body
+                  || node === document.documentElement
+                  || node.tagName === "MAIN") break;
+              var nr = node.getBoundingClientRect();
+              var npos = window.getComputedStyle(node).position;
+              var floatingHost = (npos === "fixed"
+                  || npos === "sticky" || npos === "absolute")
+                && nr.top < 220;
+              // A fade-in stuck on an ancestor hides the
+              // whole avatar+plate while a sibling disc
+              // stays white; restore chain visibility.
+              var chainStyle = window.getComputedStyle(node);
+              if (parseFloat(chainStyle.opacity) < 0.99) {
+                node.style.setProperty(
+                  "opacity", "1", "important");
+              }
+              if (chainStyle.visibility === "hidden") {
+                node.style.setProperty(
+                  "visibility", "visible", "important");
+              }
+              if ((nr.width <= 440 && nr.height <= 360)
+                  || floatingHost) {
+                // An ancestor carrying a background-image
+                // may be the avatar layer itself: clear
+                // its colour only, keep the image.
+                var nstyle = window.getComputedStyle(node);
+                makeFrameBackground(node, pseudoHasContent(node),
+                  !!(nstyle.backgroundImage
+                     && nstyle.backgroundImage !== "none"));
+              }
+            }
+            if (node === wrapper) break;
+            node = node.parentElement;
+          }
+          var rect = el.getBoundingClientRect();
+          // Name plate (ke): page-coloured pill background,
+          // font untouched, text always visible -- restore
+          // a stuck fade-in and
+          // a transparent text colour (inherit keeps the
+          // page's light/dark colour), never hide it.
+          var plate = nameLabelBelow(el, rect);
+          if (plate) {
+            makeFrameBackground(plate, pseudoHasContent(plate));
+            var plateStyle = window.getComputedStyle(plate);
+            if (parseFloat(plateStyle.opacity) < 0.99) {
+              plate.style.setProperty(
+                "opacity", "1", "important");
+            }
+            if (plateStyle.visibility === "hidden") {
+              plate.style.setProperty(
+                "visibility", "visible", "important");
+            }
+            if (plateStyle.display === "none") {
+              plate.style.setProperty(
+                "display", "block", "important");
+            }
+            if (plateStyle.color === "transparent"
+                || plateStyle.color === "rgba(0, 0, 0, 0)") {
+              plate.style.setProperty(
+                "color", "inherit", "important");
+            }
+          }
+          // Sibling backdrop discs/pills overlapping the
+          // avatar (empty, no media) join the pill colour.
+          [el.parentElement,
+           wrapper ? wrapper.parentElement : null
+          ].forEach(function (parent) {
+            if (!parent) return;
+            var kids = parent.children || [];
+            for (var k = 0; k < kids.length && k < 12; k++) {
+              var kid = kids[k];
+              if (kid === el || kid === wrapper) continue;
+              if (kid.contains && kid.contains(el)) continue;
+              var kr = kid.getBoundingClientRect();
+              if (kr.width > 320 || kr.height > 260) continue;
+              if (kr.right < rect.left - 24
+                  || kr.left > rect.right + 24
+                  || kr.bottom < rect.top - 24
+                  || kr.top > rect.bottom + 80) continue;
+              if ((kid.textContent || "").trim()) continue;
+              if (kid.querySelector
+                  && kid.querySelector(
+                       "img, canvas, video")) continue;
+              // A sibling carrying a background-image may
+              // BE the avatar layer: clear its disc colour
+              // only. An SVG-only sibling keeps its glyph
+              // and loses its opaque disc background.
+              var kidStyle = window.getComputedStyle(kid);
+              if (pseudoHasContent(kid)) continue;
+              makeFrameBackground(kid, false,
+                !!(kidStyle.backgroundImage
+                   && kidStyle.backgroundImage !== "none"));
+            }
+          });
+          var floating = false;
+          var up = el;
+          for (var f = 0; up && f < 8; f++) {
+            var pos = window.getComputedStyle(up).position;
+            if (pos === "fixed" || pos === "sticky") {
+              floating = true;
+              break;
+            }
+            if (pos === "absolute") {
+              var ur = up.getBoundingClientRect();
+              if (ur.top < 160 && ur.width <= 320) {
+                floating = true;
+                break;
+              }
+            }
+            up = up.parentElement;
+          }
+          // Original pill: floating, not full-width ->
+          // capsule radius + 12px side padding on the
+          // plate wrapper (or header host).
+          var pill = wrapper || host;
+          if (floating && pill) {
+            var pillRect = pill.getBoundingClientRect();
+            if (pillRect.width < window.innerWidth * 0.92) {
+              pill.style.setProperty(
+                "border-radius", "999px", "important");
+              pill.style.setProperty(
+                "padding-left", "12px", "important");
+              pill.style.setProperty(
+                "padding-right", "12px", "important");
+            }
+          }
+          if (floating && el.tagName === "IMG"
+              && rect.width > 56) {
+            el.style.setProperty(
               "width", "56px", "important");
-            img.style.setProperty(
+            el.style.setProperty(
               "height", "56px", "important");
-            img.style.setProperty(
+            el.style.setProperty(
               "object-fit", "cover", "important");
           }
         } catch (e) {}
       }
 
-      function hidePlaceholder(img) {
-        // Hide the highest empty, avatar-sized ancestor (the
-        // white disc), never an ancestor carrying text such
-        // as the name plate.
-        var rect = img.getBoundingClientRect();
-        var target = img;
-        var node = img.parentElement;
-        for (var depth = 0; node && depth < 4; depth++) {
-          var nodeRect = node.getBoundingClientRect();
-          var text = (node.textContent || "").trim();
-          if (text.length > 0) break;
-          if (nodeRect.width > rect.width * 1.7 + 16
-              || nodeRect.height > rect.height * 1.7 + 16) break;
-          target = node;
-          node = node.parentElement;
-        }
-        try {
-          target.style.setProperty("display", "none", "important");
-        } catch (e) {}
-      }
-
       function retryLoad(img) {
-        applyHeaderBackdrop(img);
+        applyHeaderFrame(img);
         retried.add(img);
         var src = img.currentSrc || img.src || "";
         if (src.indexOf("https:") !== 0) {
-          // blob:/data: cannot be re-fetched; a broken one
-          // stays broken, so drop the placeholder.
-          hidePlaceholder(img);
+          // blob:/data: cannot be re-fetched. Leave the
+          // element exactly as-is (never hide an avatar
+          // we could not prove empty) and latch.
           latch();
           return;
         }
@@ -639,10 +910,18 @@ enum InjectedScripts {
             }
           }
           var url = new URL(src, location.href);
-          url.searchParams.set("ml_avatar_retry", String(Date.now()));
+          // Signed/versioned CDN URLs: keep the query
+          // byte-for-byte -- appending a parameter can
+          // invalidate the signature and turn a working
+          // avatar into a 403. Cache-bust only a
+          // query-less URL, and only here, where the
+          // load has already genuinely failed.
+          if (!url.search) {
+            url.searchParams.set(
+              "ml_avatar_retry", String(Date.now()));
+          }
           img.src = url.href;
         } catch (e) {
-          hidePlaceholder(img);
           latch();
           return;
         }
@@ -661,7 +940,7 @@ enum InjectedScripts {
       }
 
       function repair(img) {
-        if (settled) return;
+        if (settled) return false;
         // Load/error events (and the retry/watch timers) call
         // repair() directly, bypassing scan()'s guard: each call
         // does several getBoundingClientRect reads, and a page
@@ -672,10 +951,45 @@ enum InjectedScripts {
         // so a deferred header avatar is still repaired.
         if (editingActive()) {
           schedule(4000);
-          return;
+          return false;
         }
         try {
-          if (!isHeaderAvatar(img)) return;
+          if (!isHeaderAvatar(img)) return false;
+          applyHeaderFrame(img);
+          // Lazy-load placeholder patterns leave a blank
+          // disc with the real picture never requested:
+          // data-src/data-original not yet swapped in, or
+          // a 1x1 transparent placeholder pixel in src
+          // while srcset carries the real candidate.
+          // Point the IMG at the real URL once; a loaded
+          // real avatar (natural size > 2px) is never
+          // pixel-judged or re-sourced.
+          var lazySrc = img.getAttribute("data-src")
+            || img.getAttribute("data-original") || "";
+          var placeholderPixel = img.complete
+            && img.naturalWidth > 0 && img.naturalWidth <= 2
+            && img.naturalHeight <= 2;
+          if ((!img.src && lazySrc)
+              || (placeholderPixel && lazySrc)) {
+            img.src = lazySrc;
+            return true;
+          }
+          if (placeholderPixel && !retried.has(img)) {
+            var srcset = img.getAttribute("srcset") || "";
+            var candidates = srcset.split(",");
+            var best = "";
+            for (var ci = 0; ci < candidates.length; ci++) {
+              var urlPart = candidates[ci].trim()
+                .split(/\\s+/)[0];
+              if (urlPart) best = urlPart;
+            }
+            if (best && best !== img.src) {
+              retried.add(img);
+              img.removeAttribute("srcset");
+              img.src = best;
+              return true;
+            }
+          }
           var rect = img.getBoundingClientRect();
           if (rect.width > 180 || rect.height > 180) {
             // Unconstrained natural size, not header design.
@@ -683,32 +997,45 @@ enum InjectedScripts {
             img.style.setProperty("max-height", "128px", "important");
             img.style.setProperty("object-fit", "cover", "important");
           }
+          // No pixel/blank judgement here, ever: a real
+          // light/white avatar must not be retried through
+          // a mutated URL or faded out for looking blank.
           if (img.complete && img.naturalWidth > 0) {
-            // Loaded but blank: the page's fade-in never
+            // Loaded but invisible: the page's fade-in never
             // completed (onLoad raced hydration/cache).
             var style = window.getComputedStyle(img);
-            if (parseFloat(style.opacity) < 0.99
-                || style.visibility === "hidden") {
+            if (parseFloat(style.opacity) < 0.99) {
               img.style.setProperty("opacity", "1", "important");
+            }
+            if (style.visibility === "hidden") {
               img.style.setProperty(
                 "visibility", "visible", "important");
             }
-            applyHeaderBackdrop(img);
-            // Healthy (or just forced visible): latch off.
-            latch();
-            return;
+            if (style.display === "none") {
+              img.style.setProperty(
+                "display", "block", "important");
+            }
+            applyHeaderFrame(img);
+            // Healthy (or just forced visible): do NOT
+            // latch inside the scan window. A React
+            // re-render replacing the wrapper after the
+            // old healthy latch brought the white disc
+            // back for the rest of the document; the
+            // fixed scans and header class/style
+            // mutations re-apply the frame until the
+            // window ends (latch timer) or a route
+            // change re-arms it.
+            return true;
           }
           if (img.complete && img.naturalWidth === 0
               && (img.currentSrc || img.src)) {
-            // Broken avatar: the name plate still floats over
-            // messages, so the host gets its opaque backdrop
-            // even though the image itself is hidden/retried.
-            applyHeaderBackdrop(img);
-            if (retried.has(img)) {
-              hidePlaceholder(img);
-              latch();
-            } else retryLoad(img);
-            return;
+            // Broken avatar: retry once; if it stays
+            // broken leave it in place (alt/placeholder)
+            // and latch -- never hide it.
+            applyHeaderFrame(img);
+            if (retried.has(img)) latch();
+            else retryLoad(img);
+            return true;
           }
           // Still loading: give a slow network time, then treat
           // a never-completing load like a failed one.
@@ -716,23 +1043,24 @@ enum InjectedScripts {
             watched.add(img);
             setTimeout(function () {
               if (settled || !img.isConnected) return;
-              if (img.complete && img.naturalWidth > 0) {
+              if (img.complete) {
                 repair(img);
-              } else if (!retried.has(img)) {
-                retryLoad(img);
-              } else {
-                hidePlaceholder(img);
-                latch();
               }
+              // Still incomplete after 15s: a slow load is
+              // left alone -- restarting or hiding it is
+              // how a real avatar disappears on 4G. The
+              // load listener / scan window settle it.
             }, 15000);
           }
+          return true;
         } catch (e) {}
+        return false;
       }
 
       function scan() {
         dirty = false;
         if (settled) return;
-        // Scans are confined to 12s after injection: past
+        // Scans are confined to 30s after injection: past
         // that the avatar has settled one way or another,
         // and the observer/listeners come down with the latch.
         if (Date.now() - injectedAt > scanWindowMs) {
@@ -767,16 +1095,143 @@ enum InjectedScripts {
         }
         collect(document.querySelectorAll(
           "header img, nav img, [role='banner'] img"), 24);
-        collect(document.images || [], 24);
+        // The header avatar is not always among the
+        // first 24 images in DOM order (message media
+        // can precede it); geometry in isHeaderAvatar
+        // rejects the rest.
+        collect(document.images || [], 60);
+        var identified = false;
         for (var i = 0; i < candidates.length && i < 500; i++) {
           if (settled) break;
-          repair(candidates[i]);
+          if (repair(candidates[i])) identified = true;
         }
+        if (!settled && !identified) scanPlaceholderDiscs();
+      }
+
+      // Non-IMG placeholder: the blank disc may be an
+      // empty rounded div/span/button with no image at
+      // all, which the IMG scan can never see. Strict
+      // identity (centred, top, square 36-96px, fully
+      // rounded, opaque background, no text, no media
+      // child, name plate directly below) and only
+      // after 8s, so a slow-mounting real avatar on 4G
+      // is not hidden before its image arrives. Roots
+      // are header/nav/banner plus fixed/sticky/absolute
+      // top-level overlays, all bounded.
+      function scanPlaceholderDiscs() {
+        // 2.5s: recolouring a disc background cannot hide
+        // a late-mounting real avatar (IMG/SVG/text/
+        // background-image all stay), so the old 8s
+        // wait only left the white disc up longer.
+        if (Date.now() - injectedAt < 2500) return;
+        try {
+          var roots = [];
+          var headerRoots = document.querySelectorAll(
+            "header, nav, [role='banner']");
+          for (var h = 0; h < headerRoots.length && h < 8; h++) {
+            roots.push(headerRoots[h]);
+          }
+          var bodyChildren = document.body
+            ? document.body.children : [];
+          for (var b = 0; b < bodyChildren.length && b < 50; b++) {
+            var child = bodyChildren[b];
+            var pos = window.getComputedStyle(child).position;
+            if (pos === "fixed" || pos === "sticky"
+                || pos === "absolute") {
+              if (child.getBoundingClientRect().top <= 220) {
+                roots.push(child);
+              }
+            }
+            // The floating overlay is often nested one
+            // level below a static body child; the old
+            // direct-children-only roots never saw it.
+            var grand = child.children || [];
+            for (var g = 0; g < grand.length && g < 24; g++) {
+              var gpos = window.getComputedStyle(grand[g])
+                .position;
+              if (gpos !== "fixed" && gpos !== "sticky"
+                  && gpos !== "absolute") continue;
+              if (grand[g].getBoundingClientRect().top > 220) {
+                continue;
+              }
+              roots.push(grand[g]);
+            }
+          }
+          var seenRoots = new Set();
+          var checked = 0;
+          for (var r = 0; r < roots.length; r++) {
+            if (seenRoots.has(roots[r])) continue;
+            seenRoots.add(roots[r]);
+            if (roots[r].getElementsByTagName
+                && roots[r].getElementsByTagName("*").length
+                   > 800
+                && !roots[r].closest(
+                     "header, nav, [role='banner']")) {
+              continue;
+            }
+            var found = roots[r].querySelectorAll(
+              "div, span, button, a");
+            var nodes = [roots[r]];
+            for (var q = 0; q < found.length && q < 400; q++) {
+              nodes.push(found[q]);
+            }
+            for (var i = 0; i < nodes.length && checked < 300;
+                 i++, checked++) {
+              var el = nodes[i];
+              var elText = (el.textContent || "").trim();
+              if (elText.length > 2) continue;
+              if (el.querySelector(
+                    "img, canvas, video")) continue;
+              var hasSVG = !!el.querySelector("svg");
+              var rect = el.getBoundingClientRect();
+              if (rect.width < 24 || rect.width > 120
+                  || rect.height < 24 || rect.height > 120) {
+                continue;
+              }
+              if (Math.max(rect.width, rect.height)
+                  / Math.min(rect.width, rect.height) > 1.25) {
+                continue;
+              }
+              if (rect.top < -20 || rect.top > 140) continue;
+              var viewportWidth = window.innerWidth || 0;
+              if (!viewportWidth) return;
+              if (Math.abs(rect.left + rect.width / 2
+                    - viewportWidth / 2)
+                  > viewportWidth * 0.18) continue;
+              var style = window.getComputedStyle(el);
+              var radiusRaw = style.borderTopLeftRadius || "";
+              var radius = parseFloat(radiusRaw) || 0;
+              var radiusOK = radiusRaw.indexOf("%") !== -1
+                ? radius >= 35
+                : radius >= Math.min(rect.width, rect.height)
+                    * 0.35;
+              if (!radiusOK) continue;
+              // No opaque-background requirement: a disc
+              // already recoloured by an earlier scan must
+              // still recolour a wrapper a re-render
+              // restored around it.
+              if (!hasNameLabelBelow(el, rect)) continue;
+              // A background-image disc IS the avatar:
+              // recolour behind it only. Every other disc
+              // (empty, initials, SVG placeholder glyph)
+              // takes the page-coloured pill background
+              // while its glyph/text stays -- the old
+              // ownVisual rule kept the white disc behind
+              // exactly those placeholders. No latch:
+              // re-renders inside the window get recoloured.
+              var hasImage = !!(style.backgroundImage
+                && style.backgroundImage !== "none");
+              applyHeaderFrame(
+                el, hasImage ? "color" : "full");
+              return;
+            }
+          }
+        } catch (e) {}
       }
 
       function schedule(delay) {
         if (settled) return;
-        // Never arm a scan past the 12s window: cap the
+        // Never arm a scan past the 30s window: cap the
         // delay at the window's end, where scan() latches.
         var remaining = injectedAt + scanWindowMs - Date.now();
         if (remaining <= 0) { latch(); return; }
@@ -809,7 +1264,15 @@ enum InjectedScripts {
           for (var i = 0; i < recordCap; i++) {
             var record = records[i];
             if (record.type === "attributes") {
-              if (record.target && record.target.tagName === "IMG") {
+              // A re-render restoring the white disc
+              // changes class/style inside the header;
+              // our own inline writes also land here,
+              // but scan() is rate-limited and the
+              // re-apply is idempotent, so it settles.
+              if (record.target && (record.target.tagName === "IMG"
+                  || (record.target.closest
+                      && record.target.closest(
+                           "header, nav, [role='banner']")))) {
                 dirty = true;
                 break;
               }
@@ -870,7 +1333,8 @@ enum InjectedScripts {
         for (var r = 0; r < roots.length && r < 8; r++) {
           observer.observe(roots[r], {
             childList: true, subtree: true,
-            attributes: true, attributeFilter: ["src"]
+            attributes: true,
+            attributeFilter: ["src", "class", "style"]
           });
         }
       }
@@ -885,11 +1349,11 @@ enum InjectedScripts {
         observer = makeObserver();
         observeHeaderRoots();
       } catch (e) {}
-      // SPA remount after the latch (62): the 12s window /
+      // SPA remount after the latch (62): the scan window /
       // healthy latch used to disconnect for the document's
       // life, so a header remounted by a later in-app
-      // navigation floated with no backdrop again. A route
-      // change re-arms one fresh 12s window (rate-limited,
+      // navigation floated unrepaired again. A route
+      // change re-arms one fresh 30s window (rate-limited,
       // URL-change only); streaming on one route never does.
       function rearm() {
         var url = location.pathname + location.search;
@@ -911,7 +1375,8 @@ enum InjectedScripts {
         if (rearmTimer) { clearTimeout(rearmTimer); rearmTimer = null; }
         lastRearmURL = url;
         lastRearmAt = Date.now();
-        if (!settled) return;
+        retried.clear();
+        watched.clear();
         settled = false;
         dirty = false;
         injectedAt = Date.now();
@@ -927,6 +1392,9 @@ enum InjectedScripts {
         } catch (e) {}
         schedule(900);
         setTimeout(scan, 4100);
+        setTimeout(scan, 9000);
+        setTimeout(scan, 16000);
+        setTimeout(scan, 26000);
         armLatchTimer();
       }
       window.addEventListener("popstate", function () {
@@ -940,9 +1408,15 @@ enum InjectedScripts {
           return result;
         };
       });
+      // Late mounts on slow networks (4G screenshot):
+      // fixed scans across the 30s window, no observer
+      // wake-ups in between; min-interval + editing
+      // guards inside scan() keep typing/streaming free.
       scan();
       setTimeout(scan, 4100);
-      setTimeout(scan, 6000);
+      setTimeout(scan, 9000);
+      setTimeout(scan, 16000);
+      setTimeout(scan, 26000);
       // Hard stop at the window's end even if no further
       // mutation or scan ever arrives to notice the expiry.
       // Token-guarded so a stale timer cannot latch a
@@ -1020,36 +1494,415 @@ enum InjectedScripts {
     })();
     """
 
+    /// Composer attachment image preview repair (68, ke:
+    /// selecting an image in the message box showed no
+    /// preview). The page renders the chosen file as a
+    /// blob:/data: thumbnail above the composer; in this
+    /// WKWebView that thumbnail can arrive broken
+    /// (complete with naturalWidth 0), invisible (a fade-in
+    /// that never completed) or not at all, leaving the
+    /// user unable to see what they attached. This script
+    /// only wakes on a file-input change carrying image
+    /// files: it remembers the chosen File objects, then
+    /// for a bounded 30s window checks the composer zone
+    /// for the page's own preview. A healthy page preview
+    /// is left completely alone. A broken/invisible one
+    /// is re-sourced once from the remembered File (fresh
+    /// object URL) and forced visible. If no page preview
+    /// appears at all, a small preview strip built from
+    /// the same Files is inserted above the composer so
+    /// the attachment is always visible before sending;
+    /// its close button hides only the strip, never the
+    /// page's attachment state. Sending (send-button tap
+    /// or Enter in the composer), a route change, or a
+    /// new selection clears the strip. No resident
+    /// observer: the mutation watch exists only while a
+    /// selection is unconfirmed, records are capped, and
+    /// checks are timed, not per-keystroke.
+    static let attachmentPreviewRepairScript = """
+    (function () {
+      if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
+      if (window.__mlAttachmentPreview) return;
+      window.__mlAttachmentPreview = true;
+      var pendingFiles = [];
+      var baselineImgs = new Set();
+      var repairedImgs = new WeakSet();
+      var repairedURLs = [];
+      var generation = 0;
+      var selectedAt = 0;
+      var stripEl = null;
+      var stripURLs = [];
+      var observer = null;
+      var checkTimer = null;
+      var hardTimer = null;
+      var lastCheckAt = 0;
+      function isImageFile(file) {
+        if (!file) return false;
+        if (file.type && file.type.indexOf("image/") === 0) {
+          return true;
+        }
+        return /\\.(png|jpe?g|gif|webp|heic|heif|bmp|avif)$/i
+          .test(file.name || "");
+      }
+      function composerEl() {
+        var nodes = document.querySelectorAll(
+          'textarea, [contenteditable="true"], [role="textbox"]');
+        var best = null;
+        var bestBottom = -1;
+        for (var i = 0; i < nodes.length && i < 50; i++) {
+          var rect = nodes[i].getBoundingClientRect();
+          if (rect.width < 80 || rect.height < 16) continue;
+          if (rect.bottom > bestBottom) {
+            bestBottom = rect.bottom;
+            best = nodes[i];
+          }
+        }
+        return best;
+      }
+      function composerRoot(composer) {
+        var node = composer;
+        for (var up = 0; up < 6 && node.parentElement; up++) {
+          node = node.parentElement;
+          var rect = node.getBoundingClientRect();
+          if (rect.height > 340) break;
+          if (node.tagName === "FORM") return node;
+          if (rect.width >= window.innerWidth * 0.8
+              && node.querySelector("button")) {
+            return node;
+          }
+        }
+        return composer.parentElement || composer;
+      }
+      // Only previews created by THIS selection count:
+      // images already on the page at change time (sent
+      // message media) are baselined out in the change
+      // handler (capture phase, before the page renders
+      // its preview), and candidates must sit in the
+      // composer zone, so an old healthy image can never
+      // mask a missing attachment preview and an old
+      // broken image is never re-sourced.
+      function pagePreviewImgs() {
+        var result = [];
+        var composer = composerEl();
+        if (!composer) return result;
+        var cRect = composer.getBoundingClientRect();
+        var root = composerRoot(composer);
+        var imgs = document.images || [];
+        for (var i = 0; i < imgs.length && i < 400; i++) {
+          var img = imgs[i];
+          if (baselineImgs.has(img)) continue;
+          if (stripEl && stripEl.contains(img)) continue;
+          var src = img.currentSrc || img.src || "";
+          if (src.indexOf("blob:") !== 0
+              && src.indexOf("data:image/") !== 0) continue;
+          var rect = img.getBoundingClientRect();
+          var inRoot = root.contains && root.contains(img);
+          var nearComposer = rect.bottom >= cRect.top - 280
+            && rect.top <= cRect.bottom + 40;
+          if (!inRoot && !nearComposer) continue;
+          var style = window.getComputedStyle(img);
+          var invisible = style.display === "none"
+            || style.visibility === "hidden"
+            || parseFloat(style.opacity) < 0.05;
+          var tooSmall = rect.width < 24 || rect.height < 24;
+          var broken = img.complete && img.naturalWidth === 0;
+          var healthy = img.complete && img.naturalWidth > 0
+            && !invisible && !tooSmall;
+          result.push({
+            img: img, rect: rect, healthy: healthy,
+            broken: broken || invisible || tooSmall
+          });
+        }
+        return result;
+      }
+      function removeStrip() {
+        if (stripEl && stripEl.parentElement) {
+          stripEl.parentElement.removeChild(stripEl);
+        }
+        stripEl = null;
+        for (var i = 0; i < stripURLs.length; i++) {
+          try { URL.revokeObjectURL(stripURLs[i]); } catch (e) {}
+        }
+        stripURLs = [];
+      }
+      function stopWatch() {
+        if (observer) { observer.disconnect(); observer = null; }
+        if (checkTimer) {
+          clearTimeout(checkTimer);
+          checkTimer = null;
+        }
+        if (hardTimer) {
+          clearTimeout(hardTimer);
+          hardTimer = null;
+        }
+      }
+      function clearAll() {
+        generation += 1;
+        pendingFiles = [];
+        baselineImgs = new Set();
+        removeStrip();
+        stopWatch();
+        for (var i = 0; i < repairedURLs.length; i++) {
+          try { URL.revokeObjectURL(repairedURLs[i]); } catch (e) {}
+        }
+        repairedURLs = [];
+      }
+      function showStrip() {
+        if (stripEl && stripEl.isConnected) return;
+        stripEl = null;
+        if (!pendingFiles.length) return;
+        var composer = composerEl();
+        if (!composer) return;
+        var root = composerRoot(composer);
+        var strip = document.createElement("div");
+        strip.id = "ml-attachment-preview-strip";
+        strip.style.cssText = "display:flex;gap:8px;"
+          + "align-items:center;overflow-x:auto;"
+          + "padding:8px;margin:4px 8px;border-radius:12px;"
+          + "background:rgba(127,127,127,0.14);";
+        pendingFiles.forEach(function (file) {
+          var url = URL.createObjectURL(file);
+          stripURLs.push(url);
+          var img = document.createElement("img");
+          img.src = url;
+          img.alt = file.name || "";
+          img.title = file.name || "";
+          img.style.cssText = "width:64px;height:64px;"
+            + "object-fit:cover;border-radius:10px;"
+            + "flex:0 0 auto;opacity:1;visibility:visible;";
+          img.addEventListener("click", function () {
+            window.open(url, "_blank");
+          });
+          strip.appendChild(img);
+        });
+        var close = document.createElement("button");
+        close.type = "button";
+        close.textContent = "\\u00d7";
+        close.setAttribute("aria-label", "Hide preview");
+        close.style.cssText = "flex:0 0 auto;width:28px;"
+          + "height:28px;border-radius:14px;border:none;"
+          + "background:rgba(127,127,127,0.25);"
+          + "font-size:16px;line-height:1;";
+        close.addEventListener("click", function (event) {
+          event.preventDefault();
+          event.stopPropagation();
+          clearAll();
+        });
+        strip.appendChild(close);
+        if (root.firstChild) {
+          root.insertBefore(strip, root.firstChild);
+        } else {
+          root.appendChild(strip);
+        }
+        stripEl = strip;
+      }
+      function check(gen) {
+        if (gen !== generation || !pendingFiles.length) return;
+        lastCheckAt = Date.now();
+        var previews = pagePreviewImgs();
+        var healthy = previews.filter(function (item) {
+          return item.healthy;
+        });
+        if (healthy.length >= pendingFiles.length) {
+          clearAll();
+          return;
+        }
+        var repaired = false;
+        var brokenIndex = 0;
+        previews.forEach(function (item) {
+          if (!item.broken || item.healthy) return;
+          var img = item.img;
+          var file = pendingFiles[Math.min(
+            healthy.length + brokenIndex,
+            pendingFiles.length - 1)];
+          brokenIndex += 1;
+          if (!file || repairedImgs.has(img)) return;
+          repairedImgs.add(img);
+          try {
+            var url = URL.createObjectURL(file);
+            repairedURLs.push(url);
+            img.removeAttribute("srcset");
+            img.src = url;
+          } catch (e) {}
+          img.style.setProperty("opacity", "1", "important");
+          img.style.setProperty(
+            "visibility", "visible", "important");
+          if (item.rect.width < 24 || item.rect.height < 24) {
+            img.style.setProperty("width", "64px", "important");
+            img.style.setProperty("height", "64px", "important");
+            img.style.setProperty(
+              "object-fit", "cover", "important");
+          }
+          repaired = true;
+        });
+        if (repaired) {
+          schedule(gen, 900);
+          return;
+        }
+        var elapsed = Date.now() - selectedAt;
+        // No page preview at all, or still short of the
+        // selected count after a grace window: show the
+        // strip (all selected files) and KEEP watching
+        // inside the 30s bound so a late page preview
+        // removes it instead of duplicating.
+        if ((!previews.length && elapsed > 1500)
+            || (healthy.length < pendingFiles.length
+                && elapsed > 6000)) {
+          showStrip();
+        }
+        schedule(gen, 1200);
+      }
+      function schedule(gen, delay) {
+        if (checkTimer) return;
+        checkTimer = setTimeout(function () {
+          checkTimer = null;
+          check(gen);
+        }, delay);
+      }
+      document.addEventListener("change", function (event) {
+        var target = event.target;
+        if (!target || target.tagName !== "INPUT"
+            || target.type !== "file" || !target.files) return;
+        var files = [];
+        for (var i = 0; i < target.files.length && i < 10; i++) {
+          if (isImageFile(target.files[i])) {
+            files.push(target.files[i]);
+          }
+        }
+        if (!files.length) {
+          if (target.files.length) clearAll();
+          return;
+        }
+        clearAll();
+        var gen = generation;
+        pendingFiles = files;
+        selectedAt = Date.now();
+        baselineImgs = new Set(document.images || []);
+        try {
+          observer = new MutationObserver(function () {
+            if (Date.now() - lastCheckAt < 350) return;
+            schedule(gen, 350);
+          });
+          observer.observe(document.body, {
+            childList: true, subtree: true
+          });
+        } catch (e) {}
+        hardTimer = setTimeout(function () {
+          if (gen !== generation) return;
+          pendingFiles = [];
+          baselineImgs = new Set();
+          stopWatch();
+        }, 30000);
+        schedule(gen, 600);
+        setTimeout(function () { check(gen); }, 2000);
+        setTimeout(function () { check(gen); }, 6500);
+      }, true);
+      function clearAfterSend() {
+        setTimeout(clearAll, 800);
+      }
+      document.addEventListener("click", function (event) {
+        if (!stripEl && !pendingFiles.length) return;
+        var target = event.target;
+        var button = target && target.closest
+          ? target.closest('button, [role="button"]') : null;
+        if (!button) return;
+        if (stripEl && stripEl.contains(button)) return;
+        var label = ((button.getAttribute("aria-label") || "")
+          + " " + (button.textContent || "")).trim();
+        if (/send|submit|\\u53d1\\u9001/i.test(label)
+            || /remove|delete|\\u79fb\\u9664|\\u5220\\u9664/i
+                 .test(label)) {
+          clearAfterSend();
+        }
+      }, true);
+      document.addEventListener("keydown", function (event) {
+        if (!stripEl && !pendingFiles.length) return;
+        if (event.key !== "Enter" || event.shiftKey
+            || event.isComposing) return;
+        var composer = composerEl();
+        var active = document.activeElement;
+        if (composer && (active === composer
+            || composer.contains(active))) {
+          clearAfterSend();
+        }
+      }, true);
+      var lastPath = location.pathname;
+      function clearOnRouteChange() {
+        if (location.pathname === lastPath) return;
+        lastPath = location.pathname;
+        clearAll();
+      }
+      window.addEventListener(
+        "popstate", clearOnRouteChange);
+      ["pushState", "replaceState"].forEach(function (name) {
+        var original = history[name];
+        history[name] = function () {
+          var result = original.apply(this, arguments);
+          setTimeout(clearOnRouteChange, 0);
+          return result;
+        };
+      });
+    })();
+    """
+
     /// Undelivered-message resend guard (1.5.7 (62)).
     ///
     /// Captures each manual send (enabled send-button click
     /// or Enter with an enabled send control, IME-safe,
     /// workflow sends excluded) with the exact composer text
-    /// and a baseline of the user-node identities / running
-    /// generation activity already on the page. Delivery is
-    /// confirmed only by a strong signal persisting ~1.4s
-    /// with no failure marker: composer cleared + a
-    /// baseline-new user node carrying the text (trim-equal
-    /// or prefix, no length window), or composer emptied +
-    /// generation activity that was not running at capture.
+    /// and a baseline of the user/assistant-node identities,
+    /// running generation activity and alert markers already
+    /// on the page.
+    ///
+    /// 68 false-positive fix (ke screenshot: message
+    /// delivered, assistant replying, yet the undelivered
+    /// button showed): the button now appears ONLY on
+    /// confirmed failure -- a NEW explicit failure marker
+    /// (not one already on the page at capture, not one
+    /// inside a message node) that delivery evidence does
+    /// not contradict, or the page restoring the exact
+    /// draft into an emptied composer with no delivery
+    /// evidence (manual-only). A confirmation TIMEOUT
+    /// never raises the button any more: slow networks,
+    /// queued sends behind a running generation, markdown
+    /// rendering that defeats exact-text matching, a
+    /// disabled composer during generation, a reused stop
+    /// button element and a user node pushed out of the
+    /// tail window by tool/assistant nodes all read as
+    /// "unconfirmed" for a delivered message, and the old
+    /// 15s timeout turned each into a false alarm. The
+    /// watch instead runs 45s (extended while generation
+    /// is running, capped 5min) and expires silently.
+    /// Delivery evidence is correspondingly wider:
+    /// composer cleared + a baseline-new user node carrying
+    /// the text (equal/prefix/containment, markdown-stripped
+    /// variant, last-40 window), composer emptied +
+    /// generation activity that started after capture
+    /// (including an off->on transition of a reused stop
+    /// element), or a baseline-new/growing assistant node
+    /// (the assistant replying proves acceptance and
+    /// overrides even an explicit marker). Evidence must
+    /// persist ~1.4s with no failure marker. After a
+    /// confirmed failure the watch keeps running at low
+    /// cadence: late delivery evidence clears the button
+    /// and cancels any auto-retry instead of leaving a
+    /// false alarm over a delivered message.
     /// Count growth is not used (virtualised lists unmount
     /// old identical messages; optimistic echoes grow the
-    /// count before acceptance), and an explicit failure
-    /// marker is checked before any delivered check and
-    /// overrides the optimistic echo. A first send from a
+    /// count before acceptance). A first send from a
     /// new-conversation route may rebind once to the created
-    /// conversation URL instead of dropping the watch. Once
-    /// failed, the 700ms confirm scan stops; the scan also
-    /// pauses while hidden and throttles while typing.
+    /// conversation URL instead of dropping the watch; a
+    /// query-only URL change on the same conversation keeps
+    /// the watch. The scan pauses while hidden and
+    /// throttles while typing.
     /// Anti-duplicate rules, all enforced in the script:
     /// delivered messages are re-checked at the last moment
-    /// before any retry and never resent (a timeout failure
-    /// stays manual-only; an explicit failure may resend);
-    /// auto-retry only on an explicit failure marker, at
-    /// most 2 auto / 3 total retries, 5s/15s backoff and an
-    /// 8s minimum interval, parked while the page is hidden
-    /// and run on return to visible; the retry waits for the
-    /// send button to enable after filling; a non-empty
+    /// before any retry and never resent; auto-retry only
+    /// on an explicit failure marker, at most 2 auto / 3
+    /// total retries, 5s/15s backoff and an 8s minimum
+    /// interval, parked while the page is hidden and run on
+    /// return to visible; the retry waits for the send
+    /// button to enable after filling; a non-empty
     /// different draft is never overwritten; state is
     /// memory-only per document and keyed to the
     /// conversation URL, so switching accounts (a different
@@ -1076,7 +1929,7 @@ enum InjectedScripts {
           // labels: [undelivered, resend, waitBeforeRetry, draftPresent, failedFinal]
           var MAX_RETRIES = 3;
           var AUTO_MAX = 2;
-          var CONFIRM_MS = 15000;
+          var CONFIRM_MS = 45000;
           var MIN_INTERVAL_MS = 8000;
           var pending = null;
           var suppressCaptureUntil = 0;
@@ -1112,14 +1965,21 @@ enum InjectedScripts {
             if (!text) text = (el.textContent || "").trim();
             return text.replace(/\\s+/g, " ");
           }
-          function composerEl() {
+          // allowDisabled (68 false-positive fix): during
+          // generation the page may disable/read-only the
+          // composer; the old read path then found no
+          // composer at all, composerCleared/Emptied never
+          // latched, and a delivered message could never
+          // confirm. Reads (flags/draft) allow a disabled
+          // composer; capture/fill still require enabled.
+          function composerEl(allowDisabled) {
             if (cachedComposer && cachedComposer.isConnected
-                && !cachedComposer.disabled
-                && !cachedComposer.readOnly
+                && (allowDisabled
+                    || (!cachedComposer.disabled
+                        && !cachedComposer.readOnly))
                 && isVisible(cachedComposer)) {
               return cachedComposer;
             }
-            cachedComposer = null;
             var candidates = document.querySelectorAll(
               'textarea, [contenteditable="true"], [role="textbox"]');
             // Budget: only the last 50 editables are examined;
@@ -1127,11 +1987,15 @@ enum InjectedScripts {
             var floor = Math.max(0, candidates.length - 50);
             for (var i = candidates.length - 1; i >= floor; i--) {
               var el = candidates[i];
-              if (el.disabled || el.readOnly) continue;
+              if (!allowDisabled
+                  && (el.disabled || el.readOnly)) continue;
               if (!isVisible(el)) continue;
-              cachedComposer = el;
+              if (!el.disabled && !el.readOnly) {
+                cachedComposer = el;
+              }
               return el;
             }
+            if (!allowDisabled) cachedComposer = null;
             return null;
           }
           function composerText(el) {
@@ -1183,11 +2047,15 @@ enum InjectedScripts {
             var nodes = new Set();
             var keys = new Set();
             var items = userNodes();
-            // Budget (68): baseline is only the last 20 user
+            // Budget: baseline is only the last 40 user
             // nodes; a delivered message lands at the end, and
-            // newUserNodeVisible scans the same tail window so
+            // matchingNewNodes scans the same tail window so
             // an older identical message can never confirm.
-            var start = Math.max(0, items.length - 20);
+            // 40, not 20: with the generic message fallback,
+            // assistant/tool nodes after the user message
+            // pushed it out of a 20-node tail (68 screenshot)
+            // and a delivered message never matched.
+            var start = Math.max(0, items.length - 40);
             for (var i = start; i < items.length; i++) {
               nodes.add(items[i]);
               var key = nodeKey(items[i]);
@@ -1203,23 +2071,52 @@ enum InjectedScripts {
             if (key) return !pending.baselineKeys.has(key);
             return !pending.baselineNodes.has(el);
           }
+          // Markdown-stripped variant: the rendered node
+          // drops **bold**/code fences/link syntax/list
+          // markers the composer text still carries, so an
+          // exact/prefix match alone read delivered
+          // formatted messages as undelivered.
+          function bareText(text) {
+            return norm((text || "")
+              .replace(/\\[([^\\]]*)\\]\\([^)]*\\)/g, "$1")
+              .replace(/[*_`~#>]/g, " ")
+              .replace(/(^|\\s)[-+•]\\s+/g, "$1"));
+          }
           function textMatches(nodeText) {
             if (!nodeText) return false;
             if (nodeText === pending.norm) return true;
-            // Node carries extra chrome after the message (time,
-            // edited marker): prefix match with NO length window --
-            // the old +300 window rejected long chrome and read a
-            // delivered message as undelivered.
-            if (nodeText.indexOf(pending.norm) === 0) return true;
+            // Node carries extra chrome around the message
+            // (author label before it, time/edited marker
+            // after it): containment with NO length window.
+            // Baseline exclusion already rules out an older
+            // identical message, so containment on a
+            // baseline-new user node is delivery.
+            if (nodeText.indexOf(pending.norm) !== -1) {
+              return true;
+            }
+            var nodeBare = bareText(nodeText);
+            if (pending.normBare
+                && nodeBare.indexOf(pending.normBare) !== -1) {
+              return true;
+            }
+            // Long message, node chrome interleaved: the
+            // first 60 chars surviving rendering is enough.
+            var core = pending.normBare
+              ? pending.normBare.slice(0, 60) : "";
+            if (core.length >= 20
+                && nodeBare.indexOf(core) !== -1) return true;
             // Truncated rendering of a long message.
             var bare = nodeText.replace(/(…|\\.\\.\\.)$/, "").trim();
             return bare.length >= 40
-              && pending.norm.indexOf(bare) === 0;
+              && (pending.norm.indexOf(bare) === 0
+                  || (pending.normBare
+                      && pending.normBare.indexOf(
+                           bareText(bare)) === 0));
           }
           function matchingNewNodes() {
             var found = [];
             var items = userNodes();
-            var start = Math.max(0, items.length - 20);
+            var start = Math.max(0, items.length - 40);
             for (var i = start; i < items.length; i++) {
               var el = items[i];
               if (inComposerArea(el)) continue;
@@ -1250,7 +2147,16 @@ enum InjectedScripts {
             });
           }
           function deliveredAfterFailure() {
-            if (!pending || !pending.explicitFailure) return false;
+            if (!pending) return false;
+            // Assistant replying/generating for this send
+            // proves the server accepted it, whatever the
+            // failure marker said (stale/other-send toast).
+            if (pending.composerCleared
+                && assistantEvidence()) return true;
+            if (activityNew() && newUserNodeVisible()) {
+              return true;
+            }
+            if (!pending.explicitFailure) return false;
             var nodes = matchingNewNodes();
             for (var i = 0; i < nodes.length; i++) {
               var key = nodeKey(nodes[i]);
@@ -1284,7 +2190,7 @@ enum InjectedScripts {
                  j >= labelledFloor; j--) {
               var hint = (labelled[j].getAttribute("aria-label")
                 || labelled[j].getAttribute("title") || "").trim();
-              if (/^(stop|stop generating|停止|停止生成)$/i
+              if (/^(stop|stop generating|stop response|停止|停止生成|停止回复)/i
                     .test(hint)) found.push(labelled[j]);
             }
             if (!found.length) {
@@ -1295,8 +2201,8 @@ enum InjectedScripts {
                    k >= buttonFloor; k--) {
                 var text = (buttons[k].textContent || "")
                   .replace(/\\s+/g, " ").trim();
-                if (text.length <= 20
-                    && /^(stop|stop generating|停止|停止生成)$/i
+                if (text.length <= 24
+                    && /^(stop|stop generating|stop response|停止|停止生成|停止回复)/i
                          .test(text)) found.push(buttons[k]);
               }
             }
@@ -1308,16 +2214,110 @@ enum InjectedScripts {
             for (var i = 0; i < els.length; i++) set.add(els[i]);
             return set;
           }
-          // Only activity that was NOT already running at capture
-          // counts: a previous reply still generating (stop button
-          // already visible) says nothing about this send.
+          function activityPresent() {
+            var els = activityElements();
+            for (var i = 0; i < els.length; i++) {
+              if (isVisible(els[i])) return true;
+            }
+            return false;
+          }
+          // Only activity that started after capture counts:
+          // a previous reply still generating says nothing
+          // about this send. But the stop element is often
+          // the SAME DOM node reused across generations, so
+          // element identity alone missed the new
+          // generation entirely (68 false positive): an
+          // off->on transition after capture also counts.
           function activityNew() {
+            if (!pending) return false;
+            if (!activityPresent()) {
+              if (pending.baselineActivityPresent) {
+                pending.activityWentOff = true;
+              }
+              return false;
+            }
+            if (!pending.baselineActivityPresent) return true;
+            if (pending.activityWentOff) return true;
             var els = activityElements();
             for (var i = 0; i < els.length; i++) {
               if (!pending.baselineActivity.has(els[i])
                   && isVisible(els[i])) return true;
             }
             return false;
+          }
+          // Assistant nodes: a baseline-new assistant node
+          // with text, or the baseline-last assistant node
+          // growing, means the assistant is replying to
+          // this send -- acceptance proof no optimistic
+          // echo or stale toast can fake. Scoped selectors
+          // only; pages without author marking simply
+          // never produce this evidence.
+          function assistantNodes() {
+            return document.querySelectorAll(
+              '[data-role="assistant"], '
+              + '[data-author="assistant"], '
+              + '[data-message-author-role="assistant"], '
+              + '[data-testid*="assistant-message" i], '
+              + '[data-testid*="message-assistant" i]');
+          }
+          function snapshotAssistant() {
+            var nodes = new Set();
+            var keys = new Set();
+            var items = assistantNodes();
+            var start = Math.max(0, items.length - 40);
+            for (var i = start; i < items.length; i++) {
+              nodes.add(items[i]);
+              var key = nodeKey(items[i]);
+              if (key) keys.add(key);
+            }
+            var last = items.length
+              ? items[items.length - 1] : null;
+            return {
+              nodes: nodes, keys: keys, last: last,
+              lastKey: last ? nodeKey(last) : "",
+              lastTextLen: last
+                ? norm(last.textContent || "").length : 0
+            };
+          }
+          function assistantEvidence() {
+            if (!pending || !pending.baselineAssistant) {
+              return false;
+            }
+            var base = pending.baselineAssistant;
+            var items = assistantNodes();
+            var start = Math.max(0, items.length - 40);
+            for (var i = start; i < items.length; i++) {
+              var el = items[i];
+              var key = nodeKey(el);
+              var isBase = key ? base.keys.has(key)
+                : base.nodes.has(el);
+              if (!isBase) {
+                if (norm(el.textContent || "").length > 0) {
+                  return true;
+                }
+                continue;
+              }
+              if ((key && key === base.lastKey)
+                  || el === base.last) {
+                if (norm(el.textContent || "").length
+                    > base.lastTextLen + 20) return true;
+              }
+            }
+            return false;
+          }
+          // Alerts already on the page at capture (a stale
+          // toast from an earlier send) are baselined by
+          // element identity and can never fail this send;
+          // only a NEW alert element counts.
+          function snapshotAlerts() {
+            var set = new Set();
+            var nodes = document.querySelectorAll(
+              '[role="alert"]');
+            var start = Math.max(0, nodes.length - 20);
+            for (var i = start; i < nodes.length; i++) {
+              set.add(nodes[i]);
+            }
+            return set;
           }
           function failureVisible() {
             // Budget (68): [role=alert] only, last 20. The old
@@ -1327,6 +2327,21 @@ enum InjectedScripts {
               '[role="alert"]');
             var start = Math.max(0, nodes.length - 20);
             for (var i = start; i < nodes.length; i++) {
+              if (pending && pending.baselineAlerts
+                  && pending.baselineAlerts.has(nodes[i])) {
+                continue;
+              }
+              // An alert inside a message node is message
+              // content quoting a failure, not a send
+              // failure marker for this attempt.
+              if (nodes[i].closest
+                  && nodes[i].closest(
+                    '[data-role="user"], '
+                    + '[data-role="assistant"], '
+                    + '[data-message-author-role], '
+                    + '[data-message-item="true"]')) {
+                continue;
+              }
               var text = norm(nodes[i].textContent || "");
               if (!text || text.length > 300) continue;
               if (!/(未确认送达|未送达|发送失败|未能发送|消息发送失败|not delivered|failed to send|message failed|couldn'?t send|could not send|send failed)/i
@@ -1344,7 +2359,15 @@ enum InjectedScripts {
           // must not read as delivered.
           function isDelivered() {
             if (!pending) return false;
-            if (pending.explicitFailure) return false;
+            // An explicit marker overrides the optimistic
+            // echo, but not proof of acceptance: the
+            // assistant replying, or generation running
+            // with the user node present.
+            if (pending.explicitFailure) {
+              return deliveredAfterFailure();
+            }
+            if (pending.composerCleared
+                && assistantEvidence()) return true;
             if (pending.composerCleared && newUserNodeVisible()) {
               return true;
             }
@@ -1370,6 +2393,15 @@ enum InjectedScripts {
             if (!pending) return false;
             var url = currentURL();
             if (url === pending.url) return true;
+            // Query-only change on the same conversation
+            // (SPA params) keeps the watch; a different
+            // pathname is a different thread and drops it.
+            if (url.split("?")[0]
+                === pending.url.split("?")[0]
+                && !isProvisionalURL(url)) {
+              pending.url = url;
+              return true;
+            }
             if (pending.provisional && !pending.rebound
                 && Date.now() - pending.capturedAt < 30000
                 && !isProvisionalURL(url)) {
@@ -1473,29 +2505,34 @@ enum InjectedScripts {
           }
           function markFailed(explicit) {
             if (!pending || pending.state === "failed") return;
+            // Last-moment contradiction check: proof of
+            // acceptance beats any failure marker.
+            updateComposerFlags();
+            if (deliveredAfterFailure()) {
+              clearPending();
+              return;
+            }
             pending.state = "failed";
+            pending.failedAt = Date.now();
             if (explicit) {
               pending.explicitFailure = true;
               snapshotFailureEcho();
             }
-            // Stop the 700ms full-DOM confirm scan once failed: the
-            // button (and any scheduled auto-retry) is the state now,
-            // and retry() re-checks delivery at the last moment. The
-            // scan used to run forever behind the button, janking
-            // typing in the next draft.
-            if (pending.timer) {
-              clearInterval(pending.timer);
-              pending.timer = null;
-            }
+            // Keep the watch running at low cadence (the
+            // tick throttles itself in failed state): late
+            // delivery evidence clears the button and
+            // cancels auto-retry. Stopping the scan here
+            // is what left the 68 false alarm sitting over
+            // a delivered, answered message.
+            if (!pending.timer) startConfirmWatch();
             showButton(null);
-            // Auto-retry only on an explicit failure marker. A pure
-            // confirmation timeout may be a slow network with the
-            // original still in flight, so that path is manual-only
-            // (the button above) -- resending then could duplicate.
+            // Auto-retry only on an explicit failure marker.
+            // A restored-draft failure is manual-only: the
+            // text is already back in front of the user.
             if (explicit) scheduleAutoRetry();
           }
           function updateComposerFlags(preReadDraft) {
-            var composer = composerEl();
+            var composer = composerEl(true);
             if (!composer) return;
             // preReadDraft (66): the confirm tick already read
             // the composer once; innerText forces layout, so no
@@ -1503,6 +2540,9 @@ enum InjectedScripts {
             var draft = preReadDraft != null
               ? preReadDraft : norm(composerText(composer));
             if (!draft) {
+              if (!pending.composerEmptied) {
+                pending.emptiedAt = Date.now();
+              }
               pending.composerEmptied = true;
               pending.composerCleared = true;
             } else if (draft !== pending.norm) {
@@ -1558,9 +2598,17 @@ enum InjectedScripts {
                     || active.tagName === "TEXTAREA"
                     || active.tagName === "INPUT")
                   && tick % 4 !== 0) return;
+              // Failed state / late watch: scan at most
+              // every ~2.8s. The failed watch exists only
+              // to catch late delivery evidence and clear
+              // a false alarm; it must not jank typing.
+              if ((pending.state === "failed"
+                    || Date.now() - pending.capturedAt > 15000)
+                  && tick % 4 !== 0) return;
               // One composer read per scan tick, reused for the
               // flags and the exact-text check below (66).
-              var tickComposer = composerEl();
+              // Disabled-tolerant: generation may disable it.
+              var tickComposer = composerEl(true);
               var tickDraft = tickComposer
                 ? norm(composerText(tickComposer)) : null;
               updateComposerFlags(tickDraft);
@@ -1572,8 +2620,23 @@ enum InjectedScripts {
               // armed until it has cleared once.
               var failed = failureVisible();
               if (!failed) pending.failureArmed = true;
-              if (pending.state === "waiting" && failed
-                  && pending.failureArmed) {
+              if (pending.state === "failed") {
+                // Late delivery after a confirmed failure:
+                // clear the button, cancel auto-retry
+                // (clearPending clears both timers).
+                if (deliveredAfterFailure()) {
+                  clearPending();
+                }
+                return;
+              }
+              if (failed && pending.failureArmed) {
+                // Proof of acceptance contradicts the
+                // marker (stale/other-send toast): the
+                // message landed, drop the guard.
+                if (deliveredAfterFailure()) {
+                  clearPending();
+                  return;
+                }
                 markFailed(true);
                 return;
               }
@@ -1608,13 +2671,46 @@ enum InjectedScripts {
                   return;
                 }
               }
-              if (pending.state === "waiting"
-                  && Date.now() > deadline) {
-                if (pending.candidateSince) {
-                  clearPending();
-                } else {
+              // Restored draft = confirmed silent failure:
+              // the composer was seen emptied, then the
+              // exact text came back and stayed, with no
+              // user node, generation or assistant reply.
+              // Manual-only button (markFailed(false)).
+              if (pending.composerEmptied
+                  && tickDraft === pending.norm
+                  && Date.now() - pending.capturedAt > 6000
+                  && !newUserNodeVisible()
+                  && !activityNew()
+                  && !assistantEvidence()) {
+                if (!pending.restoredSince) {
+                  pending.restoredSince = Date.now();
+                } else if (Date.now() - pending.restoredSince
+                           >= 2100) {
                   markFailed(false);
+                  return;
                 }
+              } else {
+                pending.restoredSince = 0;
+              }
+              // Queued behind a running generation: keep
+              // the watch alive while activity runs (cap
+              // 5min from capture) so a later real failure
+              // marker is still caught.
+              if (activityPresent()
+                  && deadline - Date.now() < 10000
+                  && Date.now() - pending.capturedAt
+                     < 300000) {
+                deadline = Date.now() + 10000;
+              }
+              if (Date.now() > deadline) {
+                // Timeout is NOT failure (68 false-positive
+                // fix): slow network, queued send, markdown
+                // rendering, disabled composer and reused
+                // stop elements all leave a delivered
+                // message merely unconfirmed. Expire
+                // silently; only a confirmed failure above
+                // may raise the resend button.
+                clearPending();
               }
             }, 700);
           }
@@ -1752,6 +2848,9 @@ enum InjectedScripts {
               return;
             }
             var draft = norm(composerText(composer));
+            // (composerEl() above is the enabled/fillable
+            // composer; a disabled one cannot be resent
+            // into, so the button simply stays.)
             if (draft && draft !== pending.norm) {
               // Never overwrite or piggyback on a new draft.
               showButton(3);
@@ -1804,6 +2903,10 @@ enum InjectedScripts {
               record.candidateSince = 0;
               record.composerCleared = false;
               record.composerEmptied = false;
+              record.emptiedAt = 0;
+              record.restoredSince = 0;
+              record.failedAt = 0;
+              record.activityWentOff = false;
               record.rebound = false;
               record.provisional = isProvisionalURL(record.url);
               // Fresh baseline for this attempt: the failed attempt's
@@ -1813,6 +2916,10 @@ enum InjectedScripts {
               record.baselineNodes = baseline.nodes;
               record.baselineKeys = baseline.keys;
               record.baselineActivity = snapshotActivity();
+              record.baselineActivityPresent =
+                activityPresent();
+              record.baselineAssistant = snapshotAssistant();
+              record.baselineAlerts = snapshotAlerts();
               record.failureArmed = !failureVisible();
               hideButton();
               // Our own click must not be captured as a fresh send.
@@ -1839,9 +2946,17 @@ enum InjectedScripts {
             pending = {
               text: text,
               norm: normText,
+              normBare: bareText(normText),
               baselineNodes: baseline.nodes,
               baselineKeys: baseline.keys,
               baselineActivity: snapshotActivity(),
+              baselineActivityPresent: activityPresent(),
+              baselineAssistant: snapshotAssistant(),
+              baselineAlerts: snapshotAlerts(),
+              activityWentOff: false,
+              emptiedAt: 0,
+              restoredSince: 0,
+              failedAt: 0,
               url: currentURL(),
               provisional: isProvisionalURL(currentURL()),
               rebound: false,

@@ -91,16 +91,17 @@ struct DesktopUserAgentToggle: View {
     @AppStorage("ml.desktopUA") private var desktopUAEnabled = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Toggle(
-                FeatureWebL10n.text("feature_desktop_ua", language: language),
-                isOn: $desktopUAEnabled
+        Toggle(isOn: $desktopUAEnabled) {
+            SettingsRowLabel(
+                title: FeatureWebL10n.text(
+                    "feature_desktop_ua", language: language
+                ),
+                subtitle: FeatureWebL10n.text(
+                    "feature_desktop_ua_note", language: language
+                ),
+                systemImage: "desktopcomputer",
+                color: .gray
             )
-            Text(FeatureWebL10n.text(
-                "feature_desktop_ua_note", language: language
-            ))
-            .font(.footnote)
-            .foregroundColor(.secondary)
         }
         .onChange(of: desktopUAEnabled) { _, newValue in
             onChange?(newValue)

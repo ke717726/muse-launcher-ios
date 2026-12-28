@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -176,6 +177,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     private var loadError: String?
     /// App language for download alerts; kept in sync by the store.
     var languageMode: LanguageMode = .system
+    /// Single-flight gate for native image previews:
+    /// repeated taps must not stack fetches/viewers.
+    private var imagePreviewInFlight = false
 
     // MARK: - Download state
 
@@ -770,6 +774,21 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 host: navigationAction.sourceFrame
                     .request.url?.host ?? url.host
             )
+        } else if ["data", "blob"].contains(scheme),
+           Self.isMainFrameAction(navigationAction),
+           navigationAction.navigationType == .linkActivated {
+            // Tapping an attached/selected image preview:
+            // the page opens its blob:/data: image in the
+            // main frame. Loading it here would replace the
+            // chat, and the old plain cancel made the tap
+            // do nothing at all (68, ke: selected image
+            // cannot be previewed). Present the image in a
+            // native viewer instead; the chat stays put.
+            // Only a real link tap reaches here -- script
+            // navigations to blob:/data: stay cancelled
+            // below, and a[download] was handled above.
+            decisionHandler(.cancel)
+            presentImagePreview(url: url, in: webView)
         } else if scheme == "javascript"
             || (["data", "blob"].contains(scheme)
                 && Self.isMainFrameAction(navigationAction))
@@ -1536,6 +1555,18 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             )
             return nil
         }
+        if ["blob", "data"].contains(scheme),
+           navigationAction.navigationType == .linkActivated
+               || URLPolicy.isMuseHost(sourceHost) {
+            // Image-preview popup (target=_blank / window.open
+            // on the composer attachment thumbnail): same
+            // native viewer as the main-frame tap path,
+            // instead of silently dropping the window and
+            // leaving the tap dead. Script popups from
+            // non-Muse pages still never reach a viewer.
+            presentImagePreview(url: url, in: webView)
+            return nil
+        }
         if scheme == "https", popupAllowed {
             // Muse, sign-in and user-tapped external popups
             // stay inside this account's web view (the return
@@ -2168,7 +2199,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// just dismiss. Same presenter/retry rules as the alert.
     private func presentDownloadComplete(for url: URL, attempt: Int = 0) {
         DispatchQueue.main.async { [self] in
-            guard let presenter = downloadPresenter() else {
+            guard let presenter = downloadPresenter(),
+                  !(presenter is ImagePreviewViewController)
+            else {
                 if attempt < Self.maxDownloadPresentationAttempts {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         [self] in
@@ -2437,6 +2470,246 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         return top
     }
 
+    // MARK: - Native image preview (blob:/data:)
+
+    /// Presents a page blob:/data: image (composer
+    /// attachment preview tap) in a native viewer. The
+    /// bytes never leave the device: data: is decoded
+    /// locally, blob: is read back through the page that
+    /// owns it (same-origin only, size-capped), exactly
+    /// like the blob download hook. Non-image payloads
+    /// and oversized images are refused with a visible
+    /// alert instead of the old silent dead tap.
+    private func presentImagePreview(
+        url: URL, in webView: WKWebView
+    ) {
+        guard !loadBlocked, !imagePreviewInFlight else { return }
+        imagePreviewInFlight = true
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "data" {
+            // Decode off the navigation-callback path: a
+            // multi-MB data: image must not stall the UI.
+            Task { @MainActor [weak self, weak webView] in
+                guard let self else { return }
+                let image = await Task.detached(
+                    priority: .userInitiated
+                ) {
+                    Self.decodeDataImageURL(url)
+                }.value
+                self.imagePreviewInFlight = false
+                guard let image, !self.loadBlocked,
+                      let webView, !webView.isHidden,
+                      webView.window != nil else {
+                    if image == nil {
+                        self.presentPreviewFailure()
+                    }
+                    return
+                }
+                self.presentImageViewer(image: image, attempt: 0)
+            }
+            return
+        }
+        guard scheme == "blob" else {
+            imagePreviewInFlight = false
+            return
+        }
+        // Same-origin blob only: blob:https://host/...
+        // must match the page that minted it.
+        guard let pageURL = webView.url,
+              let pageHost = pageURL.host,
+              url.absoluteString.hasPrefix(
+                  "blob:https://\(pageHost)/"
+              ) || url.absoluteString.hasPrefix(
+                  "blob:https://\(pageHost):"
+              ) else {
+            imagePreviewInFlight = false
+            presentPreviewFailure()
+            return
+        }
+        let startHost = pageHost
+        let literal = Self.jsStringLiteral(url.absoluteString)
+        let script = """
+        const response = await fetch(\(literal));
+        if (!response.ok) return "";
+        const blob = await response.blob();
+        if (blob.size > \(32 * 1024 * 1024)) return "";
+        if (blob.type && blob.type.indexOf("image/") !== 0) {
+          return "";
+        }
+        const buffer = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let out = "";
+        for (let i = 0; i < bytes.length; i += 32766) {
+          out += btoa(String.fromCharCode.apply(
+            null, bytes.subarray(i, i + 32766)));
+        }
+        return out;
+        """
+        Task { @MainActor [weak self, weak webView] in
+            guard let self, let webView, !self.loadBlocked else {
+                self?.imagePreviewInFlight = false
+                return
+            }
+            let result = try? await webView.callAsyncJavaScript(
+                script, timeout: 30
+            )
+            self.imagePreviewInFlight = false
+            // Re-verify after the await: account switch,
+            // load-block or navigation during the read must
+            // not present the previous account's image.
+            guard !self.loadBlocked, !webView.isHidden,
+                  webView.window != nil,
+                  webView.url?.host == startHost else {
+                return
+            }
+            guard let base64 = result as? String,
+                  !base64.isEmpty,
+                  base64.count <= 45 * 1024 * 1024 else {
+                self.presentPreviewFailure()
+                return
+            }
+            let image = await Task.detached(
+                priority: .userInitiated
+            ) { () -> UIImage? in
+                guard let data = Data(base64Encoded: base64),
+                      data.count <= 32 * 1024 * 1024 else {
+                    return nil
+                }
+                return Self.previewImage(from: data)
+            }.value
+            guard let image, !self.loadBlocked,
+                  !webView.isHidden, webView.window != nil,
+                  webView.url?.host == startHost else {
+                if image == nil {
+                    self.presentPreviewFailure()
+                }
+                return
+            }
+            self.presentImageViewer(image: image, attempt: 0)
+        }
+    }
+
+    private func presentImageViewer(image: UIImage, attempt: Int) {
+        DispatchQueue.main.async { [self] in
+            guard let presenter = downloadPresenter() else {
+                // Picker/sheet may still be dismissing.
+                if attempt < 20 {
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.5
+                    ) { [self] in
+                        presentImageViewer(
+                            image: image, attempt: attempt + 1
+                        )
+                    }
+                }
+                return
+            }
+            let viewer = ImagePreviewViewController(image: image)
+            viewer.modalPresentationStyle = .fullScreen
+            presenter.present(viewer, animated: true)
+        }
+    }
+
+    private func presentPreviewFailure() {
+        presentDownloadAlert(
+            title: localized(
+                zh: "无法预览", en: "Cannot preview"
+            ),
+            message: localized(
+                zh: "这张图片无法预览。",
+                en: "This image cannot be previewed."
+            )
+        )
+    }
+
+    /// Decodes preview bytes with a pixel bound: a 32 MB
+    /// compressed image can expand to a bitmap far larger
+    /// than the byte cap, so presentation always goes
+    /// through an ImageIO thumbnail (max 2560px side).
+    nonisolated private static func previewImage(
+        from data: Data
+    ) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(
+                  data as CFData, nil
+              ),
+              CGImageSourceGetCount(source) > 0 else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2560
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
+                  source, 0, options as CFDictionary
+              ) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    nonisolated private static func decodeDataImageURL(
+        _ url: URL
+    ) -> UIImage? {
+        let text = url.absoluteString
+        guard text.count <= 48 * 1024 * 1024,
+              let comma = text.firstIndex(of: ",") else {
+            return nil
+        }
+        let header = text[..<comma].lowercased()
+        guard header.hasPrefix("data:image/") else { return nil }
+        let payload = String(text[text.index(after: comma)...])
+        let data: Data?
+        if header.contains(";base64") {
+            data = Data(base64Encoded: payload)
+        } else {
+            // Percent-decode to raw bytes (UTF-8 round-trip
+            // would corrupt %FF-style binary payloads).
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(payload.count)
+            var index = payload.startIndex
+            var valid = true
+            while index < payload.endIndex {
+                let char = payload[index]
+                if char == "%" {
+                    let hexStart = payload.index(after: index)
+                    guard let hexEnd = payload.index(
+                              hexStart, offsetBy: 2,
+                              limitedBy: payload.endIndex
+                          ),
+                          let byte = UInt8(
+                              payload[hexStart..<hexEnd],
+                              radix: 16
+                          ) else {
+                        valid = false
+                        break
+                    }
+                    bytes.append(byte)
+                    index = hexEnd
+                } else {
+                    bytes.append(contentsOf: String(char).utf8)
+                    index = payload.index(after: index)
+                }
+            }
+            data = valid ? Data(bytes) : nil
+        }
+        guard let data, data.count <= 32 * 1024 * 1024 else {
+            return nil
+        }
+        return previewImage(from: data)
+    }
+
+    private static func jsStringLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(
+                  withJSONObject: [value]
+              ),
+              let text = String(data: data, encoding: .utf8),
+              text.count >= 2 else {
+            return "\"\""
+        }
+        return String(text.dropFirst().dropLast())
+    }
+
     private func topViewController(
         from sourceWebView: WKWebView? = nil
     ) -> UIViewController? {
@@ -2690,5 +2963,109 @@ enum DownloadFileStore {
             bytes += characterBytes
         }
         return result
+    }
+}
+
+
+/// Full-screen native image viewer for blob:/data:
+/// attachment previews: pinch zoom, double-tap zoom,
+/// close button. Presented only from a user tap on a
+/// page image preview (see presentImagePreview).
+final class ImagePreviewViewController: UIViewController,
+    UIScrollViewDelegate {
+    private let image: UIImage
+    private let scrollView = UIScrollView()
+    private let imageView = UIImageView()
+
+    init(image: UIImage) {
+        self.image = image
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        scrollView.delegate = self
+        scrollView.minimumZoomScale = 1
+        scrollView.maximumZoomScale = 4
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollView)
+        NSLayoutConstraint.activate([
+            scrollView.leadingAnchor.constraint(
+                equalTo: view.leadingAnchor
+            ),
+            scrollView.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor
+            ),
+            scrollView.topAnchor.constraint(
+                equalTo: view.topAnchor
+            ),
+            scrollView.bottomAnchor.constraint(
+                equalTo: view.bottomAnchor
+            )
+        ])
+        imageView.image = image
+        imageView.contentMode = .scaleAspectFit
+        imageView.isUserInteractionEnabled = true
+        scrollView.addSubview(imageView)
+        let doubleTap = UITapGestureRecognizer(
+            target: self, action: #selector(handleDoubleTap)
+        )
+        doubleTap.numberOfTapsRequired = 2
+        view.addGestureRecognizer(doubleTap)
+        let close = UIButton(type: .system)
+        close.setImage(
+            UIImage(systemName: "xmark.circle.fill"), for: .normal
+        )
+        close.tintColor = .white
+        close.translatesAutoresizingMaskIntoConstraints = false
+        close.addTarget(
+            self, action: #selector(closeViewer), for: .touchUpInside
+        )
+        view.addSubview(close)
+        NSLayoutConstraint.activate([
+            close.topAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.topAnchor,
+                constant: 12
+            ),
+            close.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor,
+                constant: -16
+            ),
+            close.widthAnchor.constraint(equalToConstant: 36),
+            close.heightAnchor.constraint(equalToConstant: 36)
+        ])
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let bounds = scrollView.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if scrollView.zoomScale == 1 {
+            imageView.frame = bounds
+            scrollView.contentSize = bounds.size
+        }
+    }
+
+    func viewForZooming(
+        in scrollView: UIScrollView
+    ) -> UIView? {
+        imageView
+    }
+
+    @objc private func handleDoubleTap() {
+        let target: CGFloat = scrollView.zoomScale > 1 ? 1 : 2.5
+        scrollView.setZoomScale(target, animated: true)
+    }
+
+    @objc private func closeViewer() {
+        dismiss(animated: true)
     }
 }

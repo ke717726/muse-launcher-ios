@@ -69,6 +69,12 @@ enum L10n {
         "reload": Entry(zh: "刷新", en: "Reload"),
         "open_in_safari": Entry(zh: "在 Safari 打开", en: "Open in Safari"),
         "settings": Entry(zh: "设置", en: "Settings"),
+        "settings_group_browse_security": Entry(zh: "浏览与安全", en: "Browsing & Security"),
+        "settings_group_general": Entry(zh: "通用", en: "General"),
+        "settings_group_features": Entry(zh: "功能", en: "Features"),
+        "settings_group_data": Entry(zh: "数据", en: "Data"),
+        "settings_group_updates_about": Entry(zh: "更新与关于", en: "Updates & About"),
+        "settings_appearance_system": Entry(zh: "深浅随系统", en: "Follows system appearance"),
         "account_list": Entry(zh: "账号列表", en: "Accounts"),
         "return_to_claude": Entry(zh: "返回 Muse", en: "Back to Muse"),
         "external_site": Entry(zh: "外部网站", en: "External site"),
@@ -238,7 +244,6 @@ enum L10n {
             zh: "导出文件（.musecred）包含账号资料与 muse.ai 登录 Cookie。请妥善保管文件和密码。也可把 JSON 数组、Netscape cookies.txt 或原始 Cookie 头导入当前账号（自动识别格式）。",
             en: "The export file (.musecred) contains account profiles and muse.ai sign-in cookies. Keep the file and password safe. You can also import a JSON array, Netscape cookies.txt or a raw Cookie header into the current account (format auto-detected)."
         ),
-        "updates": Entry(zh: "更新", en: "Updates"),
         "check_updates": Entry(zh: "检查更新", en: "Check for updates"),
         "up_to_date": Entry(zh: "已是最新版本", en: "You are up to date"),
         "update_available": Entry(zh: "有新版本", en: "Update available"),
@@ -249,7 +254,6 @@ enum L10n {
         "resend_failed_final": Entry(zh: "多次重发仍未送达", en: "Still undelivered after retries"),
         "open_download_page": Entry(zh: "打开下载页", en: "Open download page"),
         "update_check_failed": Entry(zh: "检查失败，请稍后再试", en: "Check failed, please try again later"),
-        "about": Entry(zh: "关于", en: "About"),
         "version": Entry(zh: "版本", en: "Version"),
         // Credential flows
         "export_password_title": Entry(zh: "设置导出密码", en: "Set export password"),
@@ -289,7 +293,6 @@ enum L10n {
         "password_too_long": Entry(zh: "密码过长，最多 1024 个字符", en: "Password is too long (max 1024 characters)"),
         // Task board
         "task_board": Entry(zh: "任务面板", en: "Task board"),
-        "task_board_enabled": Entry(zh: "启用任务面板", en: "Enable task board"),
         "task_board_note": Entry(
             zh: "仅在应用前台时读取已激活账号页面的运行状态；iOS 后台会冻结网页脚本，无法后台监测。状态靠页面标记判断，可能显示未知。",
             en: "Reads running state from activated account pages only while the app is in the foreground; iOS freezes web-page scripts in the background. State is inferred from page markers and may show as unknown."
@@ -375,7 +378,6 @@ enum L10n {
         "save_failed": Entry(zh: "保存失败，修改未生效", en: "Save failed; changes were not applied"),
         // Shared spaces
         "shared_spaces": Entry(zh: "共享空间", en: "Shared Spaces"),
-        "space_enabled": Entry(zh: "启用共享空间", en: "Enable shared spaces"),
         "space_enabled_note": Entry(
             zh: "跨账号本地文件接力区。每个空间绑定固定账号，只有绑定账号能查看和投喂其中文件。",
             en: "A local file relay between accounts. Each space is bound to fixed accounts; only they can view and feed its files."

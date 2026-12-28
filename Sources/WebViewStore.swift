@@ -1745,6 +1745,11 @@ final class WebViewStore: ObservableObject {
         injectionTime: .atDocumentEnd,
         forMainFrameOnly: true
     )
+    private static let attachmentPreviewUserScript = WKUserScript(
+        source: InjectedScripts.attachmentPreviewRepairScript,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
     /// Labels come from the central L10n table (zh + en);
     /// the script picks by page language when it shows.
     private static let undeliveredResendUserScript: WKUserScript = {
@@ -1789,6 +1794,11 @@ final class WebViewStore: ObservableObject {
         // reinstalled here for the same removeAllUserScripts
         // reason as above.
         controller.addUserScript(Self.generalPageFixUserScript)
+        // Composer attachment preview repair (68): wakes
+        // only on an image file-input change, bounded watch.
+        controller.addUserScript(
+            Self.attachmentPreviewUserScript
+        )
         controller.addUserScript(
             Self.undeliveredResendUserScript
         )
