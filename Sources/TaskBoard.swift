@@ -218,7 +218,7 @@ final class TaskBoardStore: ObservableObject {
         if object == nil,
            allowDuringKeyboard
                || !KeyboardActivityCenter.shared.isBusyForPageWork {
-            _ = await Self.evaluateStringWithTimeout(
+            _ = try? await webView.evaluateJavaScript(
                 InjectedScripts.taskProbeStartScript, in: webView
             )
             object = await readSnapshot()
