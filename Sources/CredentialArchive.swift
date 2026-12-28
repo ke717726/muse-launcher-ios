@@ -1,6 +1,7 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
+import Security
 
 /// `.musecred` encrypted credential archive, byte-compatible with the
 /// Windows app (format spec: FEATURES.md section 2).
@@ -318,7 +319,7 @@ enum CredentialArchive {
               let object = root as? [String: Any],
               Set(object.keys) == ["Version", "CreatedUtc", "Accounts"],
               let version = object["Version"] as? NSNumber,
-              version.intValue == 1,
+              isStrictInteger(version), version.intValue == 1,
               object["CreatedUtc"] is String,
               let accounts = object["Accounts"] as? [[String: Any]],
               accounts.count <= 200 else {
@@ -402,6 +403,7 @@ enum CredentialArchive {
                     guard cookie["ExpiresUnixSeconds"] is NSNull else { try fail() }
                 } else {
                     guard let expires = cookie["ExpiresUnixSeconds"] as? NSNumber,
+                          isStrictNumber(expires),
                           expires.doubleValue.isFinite,
                           expires.doubleValue >= -62135596800,
                           expires.doubleValue < 253402300800 else {
@@ -413,6 +415,20 @@ enum CredentialArchive {
                 guard identities.insert(identity).inserted else { try fail() }
             }
         }
+    }
+
+    /// NSNumber strictness (68 audit P3): JSON booleans
+    /// bridge to NSNumber (true == 1), so a plain cast let
+    /// `"Version": true` pass as version 1. Booleans are
+    /// never valid numbers in this format.
+    private static func isStrictNumber(_ number: NSNumber) -> Bool {
+        CFGetTypeID(number) != CFBooleanGetTypeID()
+    }
+
+    private static func isStrictInteger(_ number: NSNumber) -> Bool {
+        isStrictNumber(number)
+            && number.doubleValue == number.doubleValue.rounded()
+            && abs(number.doubleValue) < 9_007_199_254_740_992
     }
 
     private static func isClean(_ string: String) -> Bool {

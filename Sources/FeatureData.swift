@@ -1,5 +1,5 @@
 // FeatureData.swift — cookie multi-format import (merged into
-// encrypted credentials in 1.5.7 (65)), drafts, bookmarks.
+// encrypted credentials in 1.5.7 (64)), drafts, bookmarks.
 
 import Foundation
 import SwiftUI
@@ -1260,13 +1260,28 @@ final class DraftBoxStore: ObservableObject {
         return stored
     }
 
-    func delete(id: UUID) {
+    /// Returns false (memory rolled back to the pre-delete
+    /// snapshot) when the write fails or the payload is
+    /// load-blocked, so the list never shows a deletion the
+    /// disk did not take (68 audit P1-4).
+    @discardableResult
+    func delete(id: UUID) -> Bool {
         reload()
+        guard !loadBlocked else {
+            saveError = "save_failed"
+            return false
+        }
+        let previous = drafts
         drafts.removeAll { $0.id == id }
-        persist()
+        guard persist() else {
+            drafts = previous
+            return false
+        }
+        return true
     }
 
-    func delete(at offsets: IndexSet) {
+    @discardableResult
+    func delete(at offsets: IndexSet) -> Bool {
         // Offsets index the list the user saw; capture IDs
         // first, then reload-merge and delete by ID so a
         // concurrent save is neither overwritten nor
@@ -1275,8 +1290,17 @@ final class DraftBoxStore: ObservableObject {
             drafts.indices.contains($0) ? drafts[$0].id : nil
         })
         reload()
+        guard !loadBlocked else {
+            saveError = "save_failed"
+            return false
+        }
+        let previous = drafts
         drafts.removeAll { ids.contains($0.id) }
-        persist()
+        guard persist() else {
+            drafts = previous
+            return false
+        }
+        return true
     }
 
     @discardableResult
@@ -1816,7 +1840,7 @@ final class BookmarkStore: ObservableObject {
         if let existing = bookmark(url: url, accountID: accountID) {
             var updated = existing
             if !cleanTitle.isEmpty { updated.title = cleanTitle }
-            replace(updated)
+            guard replace(updated) else { return nil }
             return updated
         }
         let created = Bookmark(
@@ -1841,43 +1865,79 @@ final class BookmarkStore: ObservableObject {
     func toggle(title: String, url: URL, accountID: UUID?) -> Bool {
         reload()
         if let existing = bookmark(url: url, accountID: accountID) {
-            remove(id: existing.id)
-            return false
+            // A failed remove leaves it bookmarked; report
+            // the state the disk actually holds.
+            return !remove(id: existing.id)
         }
         return add(title: title, url: url, accountID: accountID) != nil
     }
 
-    func rename(id: UUID, title: String) {
+    /// Mutation contract (68 audit P1-4): every path below
+    /// snapshots `previous`, refuses outright while
+    /// load-blocked, and rolls memory back when persist()
+    /// fails, returning false so callers do not dismiss
+    /// editors or report a state the disk did not take.
+    @discardableResult
+    func rename(id: UUID, title: String) -> Bool {
         reload()
+        guard !loadBlocked else {
+            saveError = "save_failed"
+            return false
+        }
         guard var target = bookmarks.first(where: { $0.id == id })
-        else { return }
+        else { return false }
         target.title = String(
             title.trimmingCharacters(in: .whitespacesAndNewlines)
                 .prefix(Self.maxTitleCharacters)
         )
-        replace(target)
+        return replace(target)
     }
 
-    func markOpened(id: UUID) {
+    @discardableResult
+    func markOpened(id: UUID) -> Bool {
         reload()
+        guard !loadBlocked else {
+            saveError = "save_failed"
+            return false
+        }
         guard var target = bookmarks.first(where: { $0.id == id })
-        else { return }
+        else { return false }
         target.lastOpenedAt = Date()
-        replace(target)
+        return replace(target)
     }
 
-    func remove(id: UUID) {
+    @discardableResult
+    func remove(id: UUID) -> Bool {
         reload()
+        guard !loadBlocked else {
+            saveError = "save_failed"
+            return false
+        }
+        let previous = bookmarks
         bookmarks.removeAll { $0.id == id }
-        persist()
+        guard persist() else {
+            bookmarks = previous
+            return false
+        }
+        return true
     }
 
-    private func replace(_ bookmark: Bookmark) {
+    @discardableResult
+    private func replace(_ bookmark: Bookmark) -> Bool {
+        guard !loadBlocked else {
+            saveError = "save_failed"
+            return false
+        }
         guard let index = bookmarks.firstIndex(
             where: { $0.id == bookmark.id }
-        ) else { return }
+        ) else { return false }
+        let previous = bookmarks
         bookmarks[index] = bookmark
-        persist()
+        guard persist() else {
+            bookmarks = previous
+            return false
+        }
+        return true
     }
 
     @discardableResult
@@ -1907,10 +1967,20 @@ final class BookmarkStore: ObservableObject {
     /// Account-deletion hook: drop that account's own bookmarks
     /// (global ones stay).
     @MainActor
-    static func removeAll(accountID: UUID) {
+    @discardableResult
+    static func removeAll(accountID: UUID) -> Bool {
         let store = BookmarkStore()
+        guard !store.loadBlocked else {
+            store.saveError = "save_failed"
+            return false
+        }
+        let previous = store.bookmarks
         store.bookmarks.removeAll { $0.accountID == accountID }
-        store.persist()
+        guard store.persist() else {
+            store.bookmarks = previous
+            return false
+        }
+        return true
     }
 }
 
@@ -1955,9 +2025,19 @@ struct BookmarkListView: View {
                                     url: currentURL,
                                     accountID: accountID
                                 ) {
-                                    store.remove(id: existing.id)
+                                    if !store.remove(
+                                        id: existing.id
+                                    ) {
+                                        status = L10n.text(
+                                            "save_failed",
+                                            language: language
+                                        )
+                                    } else {
+                                        status = nil
+                                    }
+                                } else {
+                                    status = nil
                                 }
-                                status = nil
                             } else {
                                 let added = store.add(
                                     title: currentTitle,
@@ -2085,9 +2165,21 @@ struct BookmarkListView: View {
                 )
                 Button(L10n.text("save", language: language)) {
                     if let renaming {
-                        store.rename(id: renaming.id, title: renameText)
+                        // Keep the editor open on failure: the
+                        // rollback restored the old title, and
+                        // closing would look like it saved.
+                        if store.rename(
+                            id: renaming.id, title: renameText
+                        ) {
+                            self.renaming = nil
+                        } else {
+                            status = L10n.text(
+                                "save_failed", language: language
+                            )
+                        }
+                    } else {
+                        renaming = nil
                     }
-                    renaming = nil
                 }
                 Button(
                     L10n.text("cancel", language: language),

@@ -52,6 +52,10 @@ final class KeyboardActivityCenter: ObservableObject {
     // single-invalidation.
     private(set) var transitionDuration: TimeInterval = 0
     private(set) var transitionCurveRawValue: Int = 0
+    /// True when the keyboard belongs to a presented sheet
+    /// (68 audit P2): the account bar behind the sheet must
+    /// not collapse for a sheet-internal keyboard.
+    private(set) var keyboardInSheet = false
     private(set) var lastChangeAt = Date.distantPast
     /// H1: willHide flips isVisible at the START of the hide
     /// animation; page work must stay deferred until it ends.
@@ -284,6 +288,11 @@ final class KeyboardActivityCenter: ObservableObject {
         // previous one's.
         transitionDuration = max(0, duration)
         transitionCurveRawValue = curveRawValue
+        if visible {
+            keyboardInSheet = Self.firstResponderInSheet()
+        } else {
+            keyboardInSheet = false
+        }
         isVisible = visible
         lastChangeAt = Date()
     }
@@ -308,8 +317,11 @@ final class KeyboardActivityCenter: ObservableObject {
         case .linear:
             return .linear(duration: transitionDuration)
         default:
+            // System keyboard curve approximation (68 audit
+            // P2): (0.38, 0.7, 0.125, 1) tracks the real
+            // keyboard motion closer than ease-in-out.
             return .timingCurve(
-                0.42, 0, 0.58, 1, duration: transitionDuration
+                0.38, 0.7, 0.125, 1, duration: transitionDuration
             )
         }
     }
@@ -353,6 +365,41 @@ final class KeyboardActivityCenter: ObservableObject {
             }
         }
         return false
+    }
+
+    /// Whether the current first responder lives inside a
+    /// presented view controller (sheet) rather than the
+    /// root page.
+    private static func firstResponderInSheet() -> Bool {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene
+            else { continue }
+            for window in windowScene.windows {
+                guard let root = window.rootViewController,
+                      let responder = firstResponder(in: window)
+                else { continue }
+                var presented = root.presentedViewController
+                while let current = presented {
+                    if responder.isDescendant(of: current.view) {
+                        return true
+                    }
+                    presented = current.presentedViewController
+                }
+            }
+        }
+        return false
+    }
+
+    private static func firstResponder(
+        in view: UIView
+    ) -> UIView? {
+        if view.isFirstResponder { return view }
+        for subview in view.subviews {
+            if let found = firstResponder(in: subview) {
+                return found
+            }
+        }
+        return nil
     }
 
     private static func containsTextInputFirstResponder(
@@ -459,7 +506,10 @@ struct KeyboardCollapsibleBar<Content: View>: View {
     }
 
     var body: some View {
+        // Sheet-internal keyboard never collapses the bar
+        // behind the sheet (68 audit P2).
         let keyboardVisible = keyboardCenter.isVisible
+            && !keyboardCenter.keyboardInSheet
         // Collapse the slot itself (76 -> 0) in step with the
         // keyboard animation, and restore it the same way on
         // hide. Keeping the height constant left a 76pt blank

@@ -2,7 +2,6 @@ import PhotosUI
 import UIKit
 import QuickLook
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Import-progress overlay (66): the only view observing
 /// the progress reporter, so copy-progress ticks redraw
@@ -1138,7 +1137,22 @@ struct SharedSpaceDetailView: View {
                 actingAccountID: actingAccountID,
                 liveAccountIDs: liveAccountIDs
             ) {
-                shareBox = ShareBox(url: url)
+                // Post-export re-verification (68 audit P2):
+                // the binding/live set may have changed during
+                // the detached build; a now-locked space's
+                // archive must not reach the share sheet.
+                let stillAllowed = !isLocked
+                    && (actingAccountID.map { actingID in
+                        store.accounts.contains(where: {
+                            $0.id == actingID
+                        })
+                    } ?? true)
+                if stillAllowed {
+                    shareBox = ShareBox(url: url)
+                } else {
+                    try? FileManager.default.removeItem(at: url)
+                    notice = store.t("space_not_bound")
+                }
             } else {
                 notice = store.t("save_failed")
             }

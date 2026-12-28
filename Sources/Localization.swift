@@ -206,7 +206,6 @@ enum L10n {
             en: "The automatic avatar comes from the Muse avatar beside replies in this account; a photo you pick is never overwritten."
         ),
         "color": Entry(zh: "颜色", en: "Color"),
-        "tags": Entry(zh: "标签", en: "Tags"),
         "tags_placeholder": Entry(zh: "逗号分隔，每条最多 8 字", en: "Comma separated, max 8 characters each"),
         "cancel": Entry(zh: "取消", en: "Cancel"),
         "save": Entry(zh: "保存", en: "Save"),
@@ -651,11 +650,6 @@ enum L10n {
         "fd_bookmark_remove": Entry(zh: "取消收藏", en: "Remove Bookmark"),
         "fd_common_copy": Entry(zh: "复制", en: "Copy"),
         // FeatureSystem
-        "feature_appearance": Entry(zh: "外观", en: "Appearance"),
-        "feature_density": Entry(zh: "排版密度", en: "Typography Density"),
-        "feature_density_compact": Entry(zh: "紧凑", en: "Compact"),
-        "feature_density_regular": Entry(zh: "标准", en: "Regular"),
-        "feature_density_comfortable": Entry(zh: "宽松", en: "Comfortable"),
         "feature_domain_lock": Entry(zh: "域名锁", en: "Domain Lock"),
         "feature_domain_lock_note": Entry(zh: "开启后网页只能在 muse.ai 及其子域名内跳转，外部链接与第三方登录页会被拦截。", en: "When on, pages can only navigate within muse.ai and its subdomains; external links and third-party sign-in pages are blocked."),
         "feature_tracker_blocking": Entry(zh: "追踪拦截", en: "Tracker Blocking"),

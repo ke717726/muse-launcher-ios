@@ -336,6 +336,15 @@ struct WorkflowDetailView: View {
 
     private var editable: Bool {
         guard let run else { return false }
+        // Match updateNodes: a run the engine loop is driving
+        // is not editable in any status, paused/needsAttention
+        // included -- the in-flight step is parked inside the
+        // loop and would write back into edited nodes on
+        // resume. Paused/needsAttention runs with no loop
+        // (restored after relaunch) stay editable below.
+        guard !workflowStore.isEngineDriving(runID: runID) else {
+            return false
+        }
         switch run.status {
         case .draft, .planReview, .paused, .needsAttention, .failed, .cancelled:
             return true

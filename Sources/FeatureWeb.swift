@@ -358,6 +358,12 @@ enum ReadingPosition {
           y: Math.round(y),
           innerY: Math.round(innerY),
           innerSel: inner ? selectorFor(inner) : '',
+          // Doc and inner scrollers keep separate ratios:
+          // applyRestore must never scale one scroller by
+          // the other's ratio. `ratio` stays for entries
+          // written by older builds (and downgrade reads).
+          docRatio: y / docRange,
+          innerRatio: inner ? innerY / innerRange : 0,
           ratio: useInner ? innerY / innerRange : y / docRange,
           atBottom: useInner
             ? (innerRange - innerY) < 80
@@ -387,20 +393,25 @@ enum ReadingPosition {
       // Scroll events fire per frame while the user is
       // scrolling/typing -- snapshotting there was layout work
       // on the input path. A route change before the timer
-      // fires flushes first (pushState/replaceState wrappers
-      // below flush BEFORE the URL changes; flushPending
-      // itself refuses to snapshot under a key that is no
-      // longer current, so a popstate can never write the new
-      // page's position under the old key).
+      // fires flushes first: pushState/replaceState wrappers
+      // below flush BEFORE the URL changes, while popstate
+      // arrives after it -- checkRoute therefore passes
+      // fromRouteChange so the pending position is written
+      // under the OLD pendingKey (still === currentKey at
+      // that point) instead of being dropped for no longer
+      // matching keyFor(). Other callers still refuse to
+      // snapshot under a key that is no longer current.
       var pendingKey = null;
       var lastScrollAt = 0;
-      function flushPending() {
+      function flushPending(fromRouteChange) {
         if (saveTimer !== null) {
           clearTimeout(saveTimer);
           saveTimer = null;
         }
-        if (pendingKey !== null && pendingKey === keyFor()
-            && isMuse()) {
+        if (pendingKey !== null && isMuse()
+            && (pendingKey === keyFor()
+                || (fromRouteChange
+                    && pendingKey === currentKey))) {
           writeSaved(pendingKey, snapshot());
         }
         pendingKey = null;
@@ -446,9 +457,11 @@ enum ReadingPosition {
           catch (e) { el = null; }
           if (el && el.scrollHeight > el.clientHeight + 200) {
             var range = el.scrollHeight - el.clientHeight;
+            var innerRatio = typeof data.innerRatio === 'number'
+              ? data.innerRatio : data.ratio;
             el.scrollTop = data.innerY <= range
               ? data.innerY
-              : Math.round(data.ratio * range);
+              : Math.round(innerRatio * range);
             lastScroller = el;
           }
         }
@@ -456,9 +469,11 @@ enum ReadingPosition {
           var doc = document.scrollingElement || document.documentElement;
           var docRange = doc
             ? Math.max(0, doc.scrollHeight - doc.clientHeight) : 0;
+          var docRatio = typeof data.docRatio === 'number'
+            ? data.docRatio : data.ratio;
           window.scrollTo(0, data.y <= docRange
             ? data.y
-            : Math.round(data.ratio * docRange));
+            : Math.round(docRatio * docRange));
         }
       }
       function scheduleRestore() {
@@ -483,7 +498,9 @@ enum ReadingPosition {
       function checkRoute() {
         var key = keyFor();
         if (key !== currentKey) {
-          flushPending();
+          // popstate: URL is already the new route, so flush
+          // under the old pendingKey before currentKey moves.
+          flushPending(true);
           currentKey = key;
           lastScroller = null;
           selectorCache = new WeakMap();
@@ -492,6 +509,17 @@ enum ReadingPosition {
       }
       function prune() {
         try {
+          // Once per account per day (68 audit P2): the
+          // marker lives in the same per-account
+          // localStorage, so each account prunes at most
+          // once daily instead of on every document.
+          var markerKey = PREFIX + '__prunedAt';
+          var lastPrune = Number(
+            localStorage.getItem(markerKey) || 0);
+          if (Date.now() - lastPrune < 24 * 3600 * 1000) {
+            return;
+          }
+          localStorage.setItem(markerKey, String(Date.now()));
           var now = Date.now();
           var stale = [];
           var live = [];
@@ -499,7 +527,8 @@ enum ReadingPosition {
           for (var i = 0; i < localStorage.length && scanned < 5000; i += 1) {
             scanned += 1;
             var k = localStorage.key(i);
-            if (!k || k.indexOf(PREFIX) !== 0) { continue; }
+            if (!k || k.indexOf(PREFIX) !== 0
+                || k === markerKey) { continue; }
             try {
               var data = JSON.parse(localStorage.getItem(k));
               if (!data || typeof data.ts !== 'number' ||
@@ -569,10 +598,14 @@ enum ReadingPosition {
           try { localStorage.removeItem(currentKey); } catch (e) {}
         }
       };
-      // Deferred + capped (see prune): scanning all of
-      // localStorage at documentEnd competed with first paint
-      // on every navigation.
-      setTimeout(prune, 3000);
+      // Idle + once-per-account (see prune): scanning all
+      // of localStorage at documentEnd competed with first
+      // paint on every navigation.
+      if (window.requestIdleCallback) {
+        requestIdleCallback(prune, { timeout: 10000 });
+      } else {
+        setTimeout(prune, 8000);
+      }
       scheduleRestore();
     })();
     """

@@ -3,4 +3,4 @@
 "NSMicrophoneUsageDescription" = "用于在 Muse 网页中进行语音输入或语音通话。";
 "NSPhotoLibraryUsageDescription" = "用于选择账号头像图片，以及把图片或视频导入共享空间。";
 "NSPhotoLibraryAddUsageDescription" = "用于把图片或视频保存到相册。";
-"NSFaceIDUsageDescription" = "用于在导出凭证或明文 Cookie 前验证是你本人操作。";
+"NSFaceIDUsageDescription" = "用于在导出加密凭证前验证是你本人操作。";

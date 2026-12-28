@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WebKit
 
 /// Owns the auxiliary stores without publishing anything itself.
 /// ContentView used to @StateObject all three directly, so every
@@ -15,6 +16,29 @@ final class ContentAuxStores: ObservableObject {
     let taskBoard = TaskBoardStore()
     let sharedSpaceStore = SharedSpaceStore()
     let workflowStore = WorkflowStore()
+}
+
+/// Owns the in-flight identity/avatar/quota probe chain so an
+/// account switch can cancel it (68 audit P2-5): the chain used
+/// to be an unstructured Task nobody could reach, so a hidden
+/// page kept running DOM scans after the user moved on. A
+/// reference box because onPageFinished is a stored closure
+/// that cannot write ContentView @State. Main-actor touched
+/// only (page-finish, select, onChange all run there); the
+/// generation fences a superseded chain even where an await
+/// inside WebViewStore does not observe cancellation.
+final class PageProbeTaskBox {
+    var task: Task<Void, Never>?
+    var accountID: UUID?
+    var generation = 0
+
+    func cancel(ifNot accountID: UUID?) {
+        guard self.accountID != accountID else { return }
+        task?.cancel()
+        task = nil
+        self.accountID = nil
+        generation += 1
+    }
 }
 
 struct ContentView: View {
@@ -77,6 +101,7 @@ struct ContentView: View {
     @State private var pendingColdSelectID: UUID?
     @State private var feedNotice: FeedNotice?
     @State private var prewarmTask: Task<Void, Never>?
+    @State private var pageProbeBox = PageProbeTaskBox()
     @State private var prewarmScheduledID: UUID?
     @State private var lastEnsuredAccountID: UUID?
     /// Keyboard state is deliberately NOT observed here.
@@ -229,6 +254,7 @@ struct ContentView: View {
                 await refreshLoginStatesAfterFirstLoad()
             }
             .onChange(of: accountStore.selectedAccountID) { _, newID in
+                pageProbeBox.cancel(ifNot: newID)
                 if let skeletonID = coldSkeletonAccountID,
                    newID != skeletonID {
                     dismissColdSkeleton()
@@ -422,6 +448,7 @@ struct ContentView: View {
             workflowStore.setForeground(scenePhase == .active)
             let store = accountStore
             let webStore = webViewStore
+            let probeBox = pageProbeBox
             webViewStore.onPageFinished = { [weak store, weak webStore] accountID in
                 store?.refreshLoginState(id: accountID)
                 // Detect the registered email/phone for display,
@@ -431,7 +458,14 @@ struct ContentView: View {
                 // the same time, competing with each other (and
                 // the keyboard) on page finish. Rate limiting
                 // lives in WebViewStore.
-                Task { @MainActor in
+                // Supersede any probe chain still running for
+                // a previous page/account; a switch cancels
+                // this one via pageProbeBox (P2-5).
+                probeBox.task?.cancel()
+                probeBox.generation += 1
+                let probeGeneration = probeBox.generation
+                probeBox.accountID = accountID
+                probeBox.task = Task { @MainActor in
                     guard let store, let webStore else { return }
                     // 1.5.7 (60): let the page hydrate and its
                     // images land before the DOM scans below
@@ -451,9 +485,21 @@ struct ContentView: View {
                     await Self.probeAndApplyIdentity(
                         accountID: accountID, store: store, webStore: webStore
                     )
+                    // Re-check after every await: the user may
+                    // have switched (cancelling this task)
+                    // while the identity scan was in flight;
+                    // the avatar/quota scans must not then run
+                    // on the now-hidden page.
+                    guard !Task.isCancelled,
+                          probeBox.generation == probeGeneration,
+                          store.selectedAccountID == accountID
+                    else { return }
                     await Self.probeAndApplyAvatar(
                         accountID: accountID, store: store, webStore: webStore
                     )
+                    guard !Task.isCancelled,
+                          probeBox.generation == probeGeneration
+                    else { return }
                     // A3 quota probe, last and throttled: it
                     // is a DOM scan, so it runs only for the
                     // selected account, only when the cached
@@ -463,7 +509,9 @@ struct ContentView: View {
                     // Group-chat picking reads this cache;
                     // accounts never opened keep unknown
                     // quota and fall back to round-robin.
-                    guard store.selectedAccountID == accountID,
+                    guard !Task.isCancelled,
+                          probeBox.generation == probeGeneration,
+                          store.selectedAccountID == accountID,
                           !KeyboardActivityCenter.shared
                               .isBusyForPageWork,
                           let account = store.accounts.first(
@@ -482,6 +530,7 @@ struct ContentView: View {
                         nanoseconds: 1_500_000_000
                     )
                     guard !Task.isCancelled,
+                          probeBox.generation == probeGeneration,
                           store.selectedAccountID == accountID,
                           !KeyboardActivityCenter.shared
                               .isBusyForPageWork,
@@ -779,7 +828,11 @@ struct ContentView: View {
     /// fewer buttons (task board / spaces off) spread evenly
     /// instead of bunching at the leading edge.
     private var toolbar: some View {
+        // Group-wrapped segments (68 audit P3): keeps the
+        // HStack's child tuple small so type-checking this
+        // body keeps headroom instead of nearing the limit.
         HStack(spacing: 0) {
+          Group {
             Button(action: goBack) {
                 toolbarIcon("chevron.left")
             }
@@ -804,7 +857,8 @@ struct ContentView: View {
 
             Divider()
                 .frame(height: 24)
-
+          }
+          Group {
             if accountStore.taskBoardEnabled {
                 Button {
                     sheetState.showingTaskBoard = true
@@ -847,6 +901,8 @@ struct ContentView: View {
             .toolbarIconButton()
             .accessibilityLabel(accountStore.t("account_list"))
 
+          }
+          Group {
             // Tools menu: find/bookmarks/drafts plus (60) manual
             // continue and open-in-Safari, moved off the row so
             // the row fits whole. Sheets build only when opened.
@@ -935,6 +991,7 @@ struct ContentView: View {
             }
             .toolbarIconButton()
             .accessibilityLabel(accountStore.t("settings"))
+          }
         }
         .font(.body)
         // 1.5.7 (62): 15.5pt (was 12) so the first/last 36pt
@@ -1466,7 +1523,7 @@ struct ContentView: View {
         // Page already finished before first frame (restored
         // state): nothing to cover.
         let state = webViewStore.selectedNavigationState
-        if state.currentURL != nil, !state.isLoading,
+        if state.currentURL != nil, state.hasCommitted,
            state.loadError == nil {
             return
         }
@@ -1484,11 +1541,12 @@ struct ContentView: View {
     }
 
     /// Re-evaluate the skeleton on navigation-state flips.
-    /// Ready = first finish (URL committed, not loading);
-    /// a short settle then lets the dynamic page's first
-    /// layout land before the fade, instead of revealing
-    /// mid-hydration shift. Loading again (redirect chain)
-    /// cancels a pending dismissal.
+    /// Ready = first commit (68 audit P1-7): didCommit +
+    /// a short settle, NOT didFinish -- subresources keep
+    /// isLoading up long after the page first paints, and
+    /// waiting for finish hid a usable page behind the
+    /// skeleton. The settle lets first layout land before
+    /// the fade instead of revealing mid-hydration shift.
     private func updateColdSkeleton() {
         guard let skeletonID = coldSkeletonAccountID,
               selectedAccount?.id == skeletonID else { return }
@@ -1500,7 +1558,7 @@ struct ContentView: View {
             dismissColdSkeleton()
             return
         }
-        guard state.currentURL != nil, !state.isLoading else {
+        guard state.currentURL != nil, state.hasCommitted else {
             return
         }
         // Settle is a SEPARATE task from the 3.5s hard
@@ -1513,7 +1571,8 @@ struct ContentView: View {
             guard !Task.isCancelled,
                   coldSkeletonAccountID == skeletonID,
                   selectedAccount?.id == skeletonID,
-                  !webViewStore.selectedNavigationState.isLoading
+                  webViewStore.selectedNavigationState
+                      .hasCommitted
             else { return }
             dismissColdSkeleton()
         }
@@ -1571,7 +1630,9 @@ struct ContentView: View {
         let store = accountStore
         let webStore = webViewStore
         prewarmTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            // Prewarm gate (68 audit P2): at least 5s after
+            // selection before any second WebContent starts.
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
             // 1.5.7 (55) prewarm review: never start the
             // second WebContent process while the selected
             // (cold-start) page is still loading -- on a slow
@@ -1602,9 +1663,47 @@ struct ContentView: View {
                 }
                 return
             }
+            // Remaining prewarm gates (68 audit P2): no
+            // interaction (no sheet, keyboard idle and quiet
+            // for 5s), thermal nominal/fair only, and not on
+            // a constrained (Low Data Mode) path.
+            let thermal = ProcessInfo.processInfo.thermalState
             guard !Task.isCancelled,
                   store.selectedAccountID == selectedID,
                   scenePhase == .active,
+                  !sheetState.anySheetShowing,
+                  !KeyboardActivityCenter.shared.isBusyForPageWork,
+                  Date().timeIntervalSince(
+                      KeyboardActivityCenter.shared.lastChangeAt
+                  ) >= 5,
+                  thermal == .nominal || thermal == .fair,
+                  !(await ColdStartPreconnect.isConstrainedPath())
+            else {
+                if prewarmScheduledID == selectedID {
+                    prewarmScheduledID = nil
+                }
+                return
+            }
+            // Non-streaming gate: a reply generating on the
+            // selected page owns the CPU/network. Lightweight
+            // status only (68 audit P2-1): the full workflow
+            // snapshot scanned up to 2000 message candidates
+            // and read ~160k chars of message/code text just
+            // to answer this, on the page the user is using.
+            let replyStatus = await selectedPageReplyStatus(
+                accountID: selectedID
+            )
+            if replyStatus == "running"
+                || replyStatus == "waitingApproval" {
+                if prewarmScheduledID == selectedID {
+                    prewarmScheduledID = nil
+                }
+                return
+            }
+            guard !Task.isCancelled,
+                  store.selectedAccountID == selectedID,
+                  scenePhase == .active,
+                  !sheetState.anySheetShowing,
                   !KeyboardActivityCenter.shared.isBusyForPageWork,
                   let candidate = webStore.prewarmCandidates(
                       accounts: store.accounts
@@ -1690,16 +1789,80 @@ struct ContentView: View {
     private func probeIdentity(accountID: UUID) {
         let store = accountStore
         let webStore = webViewStore
+        let probeBox = pageProbeBox
         // Serial, not parallel: identity and avatar probes both
         // run heavy DOM scans in the same page (see onPageFinished).
-        Task { @MainActor in
+        // Registered in the same box as the page-finish chain
+        // so a switch cancels/supersedes it (P2-5).
+        probeBox.task?.cancel()
+        probeBox.generation += 1
+        let probeGeneration = probeBox.generation
+        probeBox.accountID = accountID
+        probeBox.task = Task { @MainActor in
             await Self.probeAndApplyIdentity(
                 accountID: accountID, store: store, webStore: webStore
             )
+            guard !Task.isCancelled,
+                  probeBox.generation == probeGeneration,
+                  store.selectedAccountID == accountID
+            else { return }
             await Self.probeAndApplyAvatar(
                 accountID: accountID, store: store, webStore: webStore
             )
         }
+    }
+
+    /// Status-only page script for the prewarm gate: asks the
+    /// already-installed task probe for its status and returns
+    /// just that string -- no message text, no code scan, no
+    /// composer walk crosses the bridge. Null when the probe
+    /// is not installed yet.
+    private static let workflowStatusScript = """
+    (function () {
+      try {
+        if (typeof window.__mlTaskProbeSnapshot === "function") {
+          var probe = JSON.parse(window.__mlTaskProbeSnapshot());
+          return probe && probe.status
+            ? String(probe.status) : "unknown";
+        }
+      } catch (e) {}
+      return null;
+    })();
+    """
+
+    /// Reply status ("running" / "waitingApproval" / "idle" /
+    /// "unknown") of the selected page, or nil when it cannot
+    /// be read (no live page, non-Muse host, JS failure) --
+    /// the same proceed-anyway signal the old full-snapshot
+    /// gate had for nil/invalid snapshots. Installs the task
+    /// probe once if missing, exactly as workflowSnapshot
+    /// did, but never runs the snapshot script itself.
+    private func selectedPageReplyStatus(
+        accountID: UUID
+    ) async -> String? {
+        guard let webView = webViewStore.existingWebView(
+                  for: accountID
+              ),
+              URLPolicy.isMuseHost(webView.url?.host)
+        else { return nil }
+        func readStatus() async -> String? {
+            (try? await webView.evaluateJavaScript(
+                Self.workflowStatusScript, timeout: 5
+            )) as? String
+        }
+        if let status = await readStatus() { return status }
+        guard !Task.isCancelled,
+              !KeyboardActivityCenter.shared.isBusyForPageWork,
+              webViewStore.existingWebView(for: accountID)
+                  === webView
+        else { return nil }
+        _ = try? await webView.evaluateJavaScript(
+            InjectedScripts.taskProbeStartScript, timeout: 5
+        )
+        guard webViewStore.existingWebView(for: accountID)
+                  === webView
+        else { return nil }
+        return await readStatus()
     }
 
     /// Automatic Muse avatar refresh, sharing the identity
@@ -1717,7 +1880,8 @@ struct ContentView: View {
         let hasCachedImage = account.avatarImageFileName.map {
             store.avatarImageFileExists(fileName: $0)
         } ?? false
-        guard let fetched = await webStore.probeAssistantAvatar(
+        guard store.selectedAccountID == accountID,
+              let fetched = await webStore.probeAssistantAvatar(
             account: account,
             knownURLHash: account.autoAvatarURLHash,
             hasCachedImage: hasCachedImage,
@@ -1728,6 +1892,11 @@ struct ContentView: View {
         ) else {
             return
         }
+        // Switched away (probe cancelled) mid-fetch: do not
+        // apply from the hidden page; re-probed on return.
+        guard !Task.isCancelled,
+              store.selectedAccountID == accountID
+        else { return }
         store.applyAutoAvatar(
             id: accountID,
             imageData: fetched.imageData,
@@ -1740,12 +1909,16 @@ struct ContentView: View {
     private static func probeAndApplyIdentity(
         accountID: UUID, store: AccountStore, webStore: WebViewStore
     ) async {
-        guard let account = store.accounts.first(where: { $0.id == accountID })
+        guard store.selectedAccountID == accountID,
+              let account = store.accounts.first(where: { $0.id == accountID })
         else { return }
         let outcome = await webStore.probeIdentity(
             accountID: accountID,
             alreadyKnown: account.identity != nil
         )
+        guard !Task.isCancelled,
+              store.selectedAccountID == accountID
+        else { return }
         if case .detected(let identity) = outcome {
             store.applyDetectedIdentity(id: accountID, identity: identity)
         }
@@ -1760,6 +1933,7 @@ struct ContentView: View {
         guard accountStore.accounts.contains(
             where: { $0.id == account.id }
         ) else { return }
+        pageProbeBox.cancel(ifNot: account.id)
         activatedAccountIDs.insert(account.id)
         // Web-view store first (see workflow onSelectAccount),
         // then the account store, then create/load.
@@ -1896,7 +2070,16 @@ struct ContentView: View {
         }
         let entries = sharedSpaceStore.entries(for: spaceID)
             .filter { entryIDs.contains($0.id) }
-        guard !entries.isEmpty else { return }
+        // Full-set check (68 audit P2): feeding a silent
+        // subset of the picked entries is a failure.
+        guard !entries.isEmpty,
+              entries.count == Set(entryIDs).count else {
+            feedNotice = FeedNotice(
+                title: accountStore.t("shared_spaces"),
+                message: accountStore.t("space_feed_unavailable")
+            )
+            return
+        }
         let prompt = accountStore.t("space_handoff_prompt")
             + "\n"
             + entries.map(\.fileName).joined(separator: "\n")
@@ -1923,8 +2106,9 @@ struct ContentView: View {
                       where: { $0.id == target.id }
                   ),
                   feedBindingValid(spaceID: spaceID, targetID: target.id),
-                  !sharedSpaceStore.entries(for: spaceID)
-                      .filter({ entryIDs.contains($0.id) }).isEmpty
+                  sharedSpaceStore.entries(for: spaceID)
+                      .filter({ entryIDs.contains($0.id) }).count
+                      == Set(entryIDs).count
             else {
                 feedNotice = FeedNotice(
                     title: accountStore.t("shared_spaces"),
@@ -2264,6 +2448,13 @@ final class ToolbarSheetState: ObservableObject {
     @Published var showingWorkflows = false
     @Published var showingBookmarks = false
     @Published var showingDrafts = false
+
+    var anySheetShowing: Bool {
+        showingAccountList || showingSettings
+            || showingTaskBoard || showingManualContinue
+            || showingSharedSpaces || showingWorkflows
+            || showingBookmarks || showingDrafts
+    }
 }
 
 private struct ToolbarSheetHost: View {

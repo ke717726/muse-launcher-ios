@@ -291,6 +291,26 @@ struct WorkGroupDetailView: View {
         return result
     }
 
+    /// Normalized conversation identity (host + path);
+    /// root/new-chat paths carry none yet.
+    private static func conversationKey(
+        _ urlString: String?
+    ) -> String? {
+        guard let urlString, let url = URL(string: urlString),
+              URLPolicy.isMuseHost(url.host) else {
+            return nil
+        }
+        var path = url.path
+        while path.count > 1, path.hasSuffix("/") {
+            path.removeLast()
+        }
+        if path.isEmpty || path == "/" || path == "/chat"
+            || path == "/new" {
+            return nil
+        }
+        return "\(url.host?.lowercased() ?? "")\(path)"
+    }
+
     /// A7 executor: activate the member page, fill + send via
     /// the existing workflow send mechanism (draft-safe,
     /// send-verified), then poll the workflow snapshot until
@@ -364,12 +384,21 @@ struct WorkGroupDetailView: View {
         // Bind the reply to a message count (56 P1-8): a
         // text change alone can be the previous reply still
         // streaming/editing. No valid baseline = do not send.
+        // Also bind the conversation identity (68 audit
+        // P1-4): a count from a DIFFERENT chat the user
+        // switched to mid-wait must never count as this
+        // step's reply. Root/new-chat baselines bind to the
+        // first conversation the send creates.
         var baselineCount: Int?
+        var boundConversationKey: String?
         for _ in 0..<3 {
             if let baseline = await webViewStore.workflowSnapshot(
                 accountID: account.id
             ), baseline.isValid {
                 baselineCount = baseline.assistantCount
+                boundConversationKey = Self.conversationKey(
+                    baseline.urlString
+                )
                 break
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -377,9 +406,22 @@ struct WorkGroupDetailView: View {
         guard let baselineCount else {
             return fail("group_dispatch_executor_not_ready")
         }
+        // workflowSend's fill/send scripts only send a composer
+        // holding the workflow marker (draft protection + reply
+        // snapshot anchoring); the resolved group prompt is user text
+        // with no marker, so prepend it here like every
+        // WorkflowPrompts envelope does. Without this the fill
+        // succeeded, every send click returned "notfound", and
+        // the leftover unmarked text then read as a user draft
+        // blocking the next dispatch on this page.
+        let groupTitle = L10n.resolvedLanguage(
+            store.languageMode
+        ) == .zh ? "群发" : "Group dispatch"
+        let dispatchText = "\(WorkflowPrompts.marker) "
+            + "\(groupTitle)\n\(context.resolvedPrompt)"
         let outcome = await webViewStore.workflowSend(
             accountID: account.id,
-            text: context.resolvedPrompt,
+            text: dispatchText,
             sendGate: { !Task.isCancelled }
         )
         switch outcome {
@@ -409,7 +451,21 @@ struct WorkGroupDetailView: View {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard let snapshot = await webViewStore
                 .workflowSnapshot(accountID: account.id),
-                  snapshot.isValid,
+                  snapshot.isValid else {
+                idleStablePolls = 0
+                continue
+            }
+            // Conversation binding (68 P1-4): unbound
+            // (root/new) binds once to the created chat;
+            // afterwards a different conversation's snapshot
+            // is not counted at all.
+            if boundConversationKey == nil {
+                boundConversationKey = Self.conversationKey(
+                    snapshot.urlString
+                )
+            }
+            guard Self.conversationKey(snapshot.urlString)
+                    == boundConversationKey,
                   snapshot.assistantCount > baselineCount,
                   !snapshot.assistantText.isEmpty else {
                 idleStablePolls = 0

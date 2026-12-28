@@ -543,7 +543,9 @@ enum AccountQuotaProbe {
             guard URLPolicy.isMuseHost(webView.url?.host) else {
                 return nil as String?
             }
-            let result = await evaluateWithTimeout(script, in: webView)
+            let result = (try? await webView.evaluateJavaScript(
+                script, timeout: 5
+            )) as? String
             guard URLPolicy.isMuseHost(webView.url?.host) else {
                 return nil as String?
             }
@@ -554,24 +556,5 @@ enum AccountQuotaProbe {
         return quotaStore.apply(parsed, for: account.id)
     }
 
-    @MainActor
-    private static func evaluateWithTimeout(
-        _ script: String, in webView: WKWebView
-    ) async -> String? {
-        await withCheckedContinuation { continuation in
-            let race = EvaluationRace(continuation)
-            webView.evaluateJavaScript(script) { result, _ in
-                let value = result as? String
-                MainActor.assumeIsolated { race.resume(value) }
-            }
-            let timeout = DispatchWorkItem {
-                MainActor.assumeIsolated { race.resume(nil) }
-            }
-            race.timeoutWorkItem = timeout
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 5, execute: timeout
-            )
-        }
-    }
 }
 

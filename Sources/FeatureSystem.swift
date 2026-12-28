@@ -1,4 +1,4 @@
-// FeatureSystem.swift — cold-start snapshot, rule lists, density, request governor, App Intents, share inbox.
+// FeatureSystem.swift — cold-start snapshot, rule lists, request governor, App Intents, share inbox.
 
 import AppIntents
 import CryptoKit
@@ -6,7 +6,6 @@ import Foundation
 import ImageIO
 import Network
 import SwiftUI
-import UniformTypeIdentifiers
 import UIKit
 import WebKit
 
@@ -240,6 +239,34 @@ extension AccountListSnapshot {
 /// exactly what the mode exists to avoid.
 @MainActor
 enum ColdStartPreconnect {
+    /// One-shot constrained-path (Low Data Mode) check for
+    /// optional work such as account prewarm (68 audit P2).
+    /// Unknown/timeout counts as constrained: optional work
+    /// fails closed.
+    static func isConstrainedPath() async -> Bool {
+        await withCheckedContinuation { continuation in
+            let monitor = NWPathMonitor()
+            var resumed = false
+            func finish(_ value: Bool) {
+                guard !resumed else { return }
+                resumed = true
+                monitor.cancel()
+                continuation.resume(returning: value)
+            }
+            monitor.pathUpdateHandler = { path in
+                DispatchQueue.main.async {
+                    finish(path.isConstrained)
+                }
+            }
+            monitor.start(queue: DispatchQueue.global(
+                qos: .utility
+            ))
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 1
+            ) { finish(true) }
+        }
+    }
+
     private static var didRun = false
     private static var inFlight: [NWConnection] = []
 
@@ -1071,149 +1098,17 @@ enum ContentRuleListError: Error {
     case compileFailed
 }
 
-// MARK: - Typography density (theme follows the system)
-
-/// Typography / layout density preference. Persisted and
-/// pickable in Settings; no view consumes metrics from it.
-/// Light/dark appearance always follows the system colour
-/// scheme -- there is no in-app appearance choice.
-enum TypographyDensity: String, Codable, CaseIterable, Equatable {
-    case compact
-    case regular
-    case comfortable
-
-    var localizationKey: String {
-        switch self {
-        case .compact: return "feature_density_compact"
-        case .regular: return "feature_density_regular"
-        case .comfortable: return "feature_density_comfortable"
-        }
-    }
-}
-
-/// Density-only settings. Persisted as JSON in UserDefaults.
-/// Decoding is tolerant: unknown keys (including legacy appearance
-/// keys written by older builds) are ignored, so upgrading
-/// never bricks the stored density.
-struct AppearanceSettings: Codable, Equatable {
-    static let currentVersion = 1
-    var version: Int
-    var density: TypographyDensity
-
-    init(density: TypographyDensity = .regular) {
-        version = Self.currentVersion
-        self.density = density
-    }
-
-    mutating func sanitize() {
-        version = Self.currentVersion
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case version, density
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        version = Self.currentVersion
-        density = (try? container.decodeIfPresent(
-            String.self, forKey: .density
-        ))?.flatMap { $0 }
-            .flatMap(TypographyDensity.init(rawValue:)) ?? .regular
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(version, forKey: .version)
-        try container.encode(density.rawValue, forKey: .density)
-    }
-
-    static let maxImportBytes = 64 * 1024
-
-    func exportJSON() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(self)
-    }
-
-    static func importJSON(_ data: Data) throws -> AppearanceSettings {
-        guard data.count <= maxImportBytes else {
-            throw AppearanceImportError.tooLarge
-        }
-        guard let object = try? JSONSerialization.jsonObject(with: data),
-              object is [String: Any] else {
-            throw AppearanceImportError.notAnObject
-        }
-        var settings = try JSONDecoder().decode(
-            AppearanceSettings.self, from: data
-        )
-        settings.sanitize()
-        return settings
-    }
-}
-
-enum AppearanceImportError: Error {
-    case tooLarge
-    case notAnObject
-}
-
-/// Observable holder + UserDefaults persistence for density.
-/// Main-actor isolated; every change is written through.
-@MainActor
-final class AppearanceSettingsStore: ObservableObject {
-    static let defaultsKey = "feature.appearance.v1"
-    static let shared = AppearanceSettingsStore()
-
-    @Published private(set) var settings: AppearanceSettings
-
-    init(defaults: UserDefaults = .standard) {
-        if let data = defaults.data(forKey: Self.defaultsKey),
-           let decoded = try? AppearanceSettings.importJSON(data) {
-            settings = decoded
-        } else {
-            settings = AppearanceSettings()
-        }
-        self.defaults = defaults
-    }
-
-    private let defaults: UserDefaults
-    private var persistWorkItem: DispatchWorkItem?
-
-    func setDensity(_ density: TypographyDensity) {
-        var next = settings
-        next.density = density
-        next.sanitize()
-        guard next != settings else { return }
-        settings = next
-        persist()
-    }
-
-    private func persist() {
-        persistWorkItem?.cancel()
-        let snapshot = settings
-        let defaults = self.defaults
-        let work = DispatchWorkItem {
-            if let data = try? snapshot.exportJSON() {
-                defaults.set(data, forKey: Self.defaultsKey)
-            }
-        }
-        persistWorkItem = work
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + 0.4, execute: work
-        )
-    }
-}
-
 // MARK: - B3/C4 Settings section
 
-/// Drop-in Form section for SettingsView: density picker and
-/// the B3 domain-lock + C4 tracker-blocking toggles.
-/// `onRulesChanged` fires after a rule toggle flips so the caller
-/// can re-apply rule lists to live web views and reload.
-/// Appearance (light/dark) follows the system; no theme or
-/// colour control exists here.
+/// Drop-in Form section for SettingsView: the B3 domain-lock
+/// + C4 tracker-blocking toggles. `onRulesChanged` fires after
+/// a rule toggle flips so the caller can re-apply rule lists
+/// to live web views and reload. Appearance (light/dark)
+/// follows the system; the former typography-density picker
+/// (persisted but consumed by no view) was removed in the 68
+/// audit cleanup -- its old UserDefaults key is simply never
+/// read again.
 struct FeatureSettingsSection: View {
-    @ObservedObject var appearanceStore: AppearanceSettingsStore
     var language: LanguageMode
     var onRulesChanged: () -> Void = {}
 
@@ -1226,16 +1121,6 @@ struct FeatureSettingsSection: View {
     }
 
     var body: some View {
-        Group {
-        Section(t("feature_appearance")) {
-            Picker(t("feature_density"), selection: densityBinding) {
-                ForEach(TypographyDensity.allCases, id: \.self) { density in
-                    Text(t(density.localizationKey)).tag(density)
-                }
-            }
-            .pickerStyle(.segmented)
-        }
-
         Section {
             Toggle(t("feature_domain_lock"), isOn: domainLockBinding)
             Text(t("feature_domain_lock_note"))
@@ -1249,14 +1134,6 @@ struct FeatureSettingsSection: View {
                 .font(.footnote)
                 .foregroundColor(.secondary)
         }
-        }
-    }
-
-    private var densityBinding: Binding<TypographyDensity> {
-        Binding(
-            get: { appearanceStore.settings.density },
-            set: { appearanceStore.setDensity($0) }
-        )
     }
 
     private var domainLockBinding: Binding<Bool> {

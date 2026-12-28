@@ -153,6 +153,29 @@ enum GroupMentionParser {
 
             for candidate in candidates {
                 if let end = matchEnd(of: candidate.name, in: rest) {
+                    // Same-name disambiguation (68 audit P3):
+                    // a name shared by two members targets
+                    // NEITHER -- silently picking the first
+                    // sent the prompt to the wrong account.
+                    // It is reported unresolved and kept in
+                    // the body; chips insert a unique alias.
+                    let owners = Set(candidates.filter {
+                        $0.name.lowercased()
+                            == candidate.name.lowercased()
+                    }.map { $0.memberID })
+                    if owners.count > 1 {
+                        if !result.unresolvedMentions
+                            .contains(candidate.name) {
+                            result.unresolvedMentions
+                                .append(candidate.name)
+                        }
+                        body.append("@")
+                        body.append(candidate.name)
+                        previous = candidate.name.last
+                        index = end
+                        matched = true
+                        break
+                    }
                     addTarget(candidate.memberID)
                     body.append(" ")
                     previous = " "
@@ -222,9 +245,26 @@ enum GroupMentionParser {
 
     /// Collapse runs of spaces/tabs per line, drop leading/trailing
     /// blank lines, keep at most one blank line between paragraphs.
+    /// Code lines are never folded (68 audit P3): fenced
+    /// blocks and indented lines keep their exact spacing --
+    /// collapsing them corrupted pasted code/indentation.
     private static func tidy(_ raw: String) -> String {
         var lines: [String] = []
+        var inFence = false
         for line in raw.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(
+                in: .whitespaces
+            )
+            if trimmed.hasPrefix("```") {
+                inFence.toggle()
+                lines.append(line)
+                continue
+            }
+            if inFence || line.hasPrefix("  ")
+                || line.hasPrefix("\t") {
+                lines.append(line)
+                continue
+            }
             let collapsed = line
                 .components(separatedBy: .whitespaces)
                 .filter { !$0.isEmpty }
@@ -1268,10 +1308,22 @@ struct GroupMentionComposerView: View {
                         insert: "@all"
                     )
                     ForEach(members) { account in
+                        // Same-name chips insert the unique
+                        // alias (shareable/default name) so
+                        // the parser can disambiguate (68 P3).
+                        let duplicate = members.filter {
+                            $0.displayName.lowercased()
+                                == account.displayName.lowercased()
+                        }.count > 1
+                        let token = duplicate
+                            ? account.shareableName
+                            : account.displayName
                         mentionChip(
-                            label: "@\(account.displayName)",
+                            label: duplicate
+                                ? "@\(account.displayName) (\(token))"
+                                : "@\(account.displayName)",
                             snapshot: quotaSnapshots[account.id],
-                            insert: "@\(account.displayName)"
+                            insert: "@\(token)"
                         )
                     }
                 }

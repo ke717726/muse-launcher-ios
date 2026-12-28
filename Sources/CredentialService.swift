@@ -95,7 +95,19 @@ enum CredentialService {
         var totalAvatarBytes = 0
         var totalCookies = 0
 
-        for account in accounts {
+        for snapshotAccount in accounts {
+            // Identity re-check (68 audit P2): the account
+            // list is a snapshot; an account deleted (or
+            // replaced) since the export sheet opened must
+            // not be exported from stale data. Export the
+            // store's current record for the same id.
+            guard let account = store.accounts.first(where: {
+                $0.id == snapshotAccount.id
+            }), !CookieService.isAccountDeleted(account.id)
+            else {
+                throw CredentialArchive.ArchiveError
+                    .authenticationFailed
+            }
             // Timeout (nil) is not an empty store: it is
             // reported as missing login below, never as a
             // captured-but-empty credential set.
@@ -103,6 +115,7 @@ enum CredentialService {
                 .allCookiesIfReadable(for: account.id)
             let cookies = readableCookies ?? []
             var archiveCookies = cookies.compactMap(archiveCookie(from:))
+            let preFilterCount = archiveCookies.count
             // Importer caps: <=1000 cookies per account, <=20000
             // total, each value <=16384 chars. Keep the session
             // cookie first so capping can never drop the login
@@ -119,6 +132,13 @@ enum CredentialService {
                             || "!#$%&'*+-.^_`|~".contains($0))
                     }
             }
+            // Truncation is an error, never silent (68 P2):
+            // a cookie dropped by the importer-cap filter
+            // would produce an archive missing data the user
+            // believes was exported.
+            guard archiveCookies.count == preFilterCount else {
+                throw CredentialArchive.ArchiveError.tooLarge
+            }
             archiveCookies.sort {
                 ($0.name == CookieService.sessionCookieName ? 0 : 1)
                     < ($1.name == CookieService.sessionCookieName ? 0 : 1)
@@ -133,8 +153,8 @@ enum CredentialService {
                 ).inserted
             }
             let cookieBudget = min(1000, 20000 - totalCookies)
-            if archiveCookies.count > cookieBudget {
-                archiveCookies = Array(archiveCookies.prefix(max(0, cookieBudget)))
+            guard archiveCookies.count <= cookieBudget else {
+                throw CredentialArchive.ArchiveError.tooLarge
             }
             totalCookies += archiveCookies.count
             let captured = readableCookies != nil
@@ -149,24 +169,35 @@ enum CredentialService {
                 missingLoginNames.append(account.displayName)
             }
 
+            // Identity re-check after the cookie await, and
+            // truncation-as-error for tags/avatar (68 P2).
+            guard store.accounts.contains(where: {
+                $0.id == account.id
+            }), account.tags.count <= 100,
+                  account.tags.allSatisfy({ $0.count <= 256 })
+            else {
+                throw CredentialArchive.ArchiveError.tooLarge
+            }
             var avatarImage: String?
             var avatarExtension = ""
-            if let fileName = account.avatarImageFileName,
-               let payload = await store.avatarExportPayload(
-                   fileName: fileName
-               ),
-               totalAvatarBytes + payload.byteCount <= 24 * 1024 * 1024 {
+            if let fileName = account.avatarImageFileName {
+                guard let payload = await store
+                    .avatarExportPayload(fileName: fileName),
+                      totalAvatarBytes + payload.byteCount
+                        <= 24 * 1024 * 1024
+                else {
+                    throw CredentialArchive.ArchiveError.tooLarge
+                }
+                let ext = (fileName as NSString)
+                    .pathExtension.lowercased()
+                guard ["png", "jpg", "jpeg", "bmp", "gif"]
+                    .contains(ext)
+                else {
+                    throw CredentialArchive.ArchiveError.tooLarge
+                }
                 totalAvatarBytes += payload.byteCount
                 avatarImage = payload.base64
-                let ext = (fileName as NSString).pathExtension.lowercased()
-                // Importer only accepts these extensions; anything
-                // else would make the whole archive unimportable.
-                if ["png", "jpg", "jpeg", "bmp", "gif"].contains(ext) {
-                    avatarExtension = "." + ext
-                } else {
-                    avatarImage = nil
-                    totalAvatarBytes -= payload.byteCount
-                }
+                avatarExtension = "." + ext
             }
 
             archiveAccounts.append(CredentialArchive.ArchiveAccount(
@@ -175,9 +206,7 @@ enum CredentialService {
                 // the email local part / phone truncated.
                 name: account.credentialExportName,
                 avatar: String(account.avatarText.prefix(2)),
-                tags: Array(account.tags.prefix(100)).map {
-                    String($0.prefix(256))
-                },
+                tags: account.tags,
                 avatarImage: avatarImage,
                 avatarExtension: avatarExtension,
                 cookiesCaptured: captured,
@@ -332,7 +361,12 @@ enum CredentialService {
         for accountID: UUID
     ) async -> Bool {
         await enqueuePending(accountID: accountID) {
-            await Task.detached(priority: .userInitiated) {
+            // Tombstone check before any pending write (68
+            // audit P2): a deleted account's session copy
+            // must never be (re)written to the Keychain.
+            guard !CookieService.isAccountDeleted(accountID)
+            else { return false }
+            return await Task.detached(priority: .userInitiated) {
                 () -> Bool in
                 guard let sessionCookies,
                       !sessionCookies.isEmpty else {
@@ -430,6 +464,12 @@ enum CredentialService {
         // session would silently vanish on relaunch while the
         // import reported success.
         let sessionCookies = usable.filter(\.isSession)
+        // Tombstone re-check immediately before the pending
+        // write (68 P2): deletion during the cookie awaits
+        // above must not let this save resurrect the copy.
+        guard !CookieService.isAccountDeleted(accountID) else {
+            return false
+        }
         // Keychain writes can stall; keep them off the main
         // actor (the cookie-store work above must stay on it).
         let pendingSaved = await Task.detached(

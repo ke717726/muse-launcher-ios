@@ -320,6 +320,12 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// concurrency cap): external pages are throttled,
     /// muse.ai is not.
     private var lastBlockedDownloadAlertAt = Date.distantPast
+    /// Download alert/complete presentations queued or
+    /// retrying (68 audit P3): capped so a page firing
+    /// fabricated failures cannot queue minutes of dialogs
+    /// behind the 60s presentation retry.
+    private var pendingDownloadPresentations = 0
+    private static let maxPendingDownloadPresentations = 5
     /// Serial queue for blob chunk base64-decode + file write.
     /// A 32 MB transfer is ~86 chunks; decoding and writing them
     /// on the main thread hitched typing/scrolling for the whole
@@ -419,8 +425,23 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         completion: @escaping (Bool) -> Void
     ) {
         DispatchQueue.main.async { [self] in
-            guard let presenter = downloadPresenter() else {
-                completion(false)
+            // Exactly-once box (68 audit P2): a presentation
+            // UIKit silently drops (presenter mid-transition /
+            // not in a window / already presenting) must still
+            // resolve the decision handler with false instead
+            // of hanging the navigation forever.
+            var completed = false
+            func complete(_ value: Bool) {
+                guard !completed else { return }
+                completed = true
+                completion(value)
+            }
+            guard let presenter = downloadPresenter(),
+                  presenter.presentedViewController == nil,
+                  presenter.view.window != nil,
+                  !presenter.isBeingPresented,
+                  !presenter.isBeingDismissed else {
+                complete(false)
                 return
             }
             let alert = UIAlertController(
@@ -435,12 +456,51 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             )
             alert.addAction(UIAlertAction(
                 title: t("cancel"), style: .cancel
-            ) { _ in completion(false) })
+            ) { _ in complete(false) })
             alert.addAction(UIAlertAction(
                 title: localized(zh: "下载", en: "Download"),
                 style: .default
-            ) { _ in completion(true) })
-            presenter.present(alert, animated: true)
+            ) { _ in complete(true) })
+            presenter.present(alert, animated: true) {
+                if alert.presentingViewController == nil {
+                    complete(false)
+                }
+            }
+            // Hard fallback: if the alert never actually
+            // presented within the animation window, refuse.
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 1.5
+            ) {
+                if alert.presentingViewController == nil {
+                    complete(false)
+                }
+            }
+        }
+    }
+
+    /// Unified non-Muse download gate (68 audit P2): every
+    /// server-download path -- navigation action, navigation
+    /// response, http-upgrade startDownload, popup
+    /// startDownload -- goes through the same confirm (when
+    /// no user gesture / subframe) + rolling rate limit.
+    /// Muse host and gestured main-frame downloads pass
+    /// straight to the rate limit, as before.
+    private func gateNonMuseDownload(
+        host: String?,
+        webView: WKWebView,
+        needsConfirm: Bool,
+        completion: @escaping (Bool) -> Void
+    ) {
+        if needsConfirm, !URLPolicy.isMuseHost(host) {
+            confirmNonMuseDownload(
+                host: host, webView: webView
+            ) { [self] confirmed in
+                completion(
+                    confirmed && admitNonMuseDownload(host: host)
+                )
+            }
+        } else {
+            completion(admitNonMuseDownload(host: host))
         }
     }
 
@@ -531,6 +591,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         webView.reload()
     }
 
+    /// Set on didCommit, cleared on provisional start; fed
+    /// into BrowserNavigationState.hasCommitted.
+    private var hasCommittedNavigation = false
+
     private func publishState(from webView: WKWebView) {
         // KVO callbacks are not guaranteed to arrive on the main thread;
         // reading WKWebView properties off-main is unsafe. Hop first.
@@ -547,6 +611,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             isLoading: webView.isLoading,
             progress: webView.estimatedProgress,
             currentURL: webView.url,
+            hasCommitted: hasCommittedNavigation,
             loadError: loadError
         )
         // KVO throttle: bucket progress, dedupe, max ~10/s while
@@ -562,6 +627,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
            last.isLoading, last.currentURL == state.currentURL,
            last.canGoBack == state.canGoBack,
            last.canGoForward == state.canGoForward,
+           last.hasCommitted == state.hasCommitted,
            last.loadError == state.loadError {
             pendingPublish?.cancel()
             let work = DispatchWorkItem { [weak self, weak webView] in
@@ -681,23 +747,15 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 .request.url?.host ?? url.host
             if rejectIfServerDownloadsFull(host: sourceHost) {
                 decisionHandler(.cancel)
-            } else if !URLPolicy.isMuseHost(sourceHost),
-                      !Self.isUserGestureAction(navigationAction) {
-                // Non-Muse, no gesture: confirm first.
-                confirmNonMuseDownload(
-                    host: sourceHost, webView: webView
-                ) { [self] confirmed in
-                    if confirmed,
-                       admitNonMuseDownload(host: sourceHost) {
-                        decisionHandler(.download)
-                    } else {
-                        decisionHandler(.cancel)
-                    }
-                }
-            } else if admitNonMuseDownload(host: sourceHost) {
-                decisionHandler(.download)
             } else {
-                decisionHandler(.cancel)
+                gateNonMuseDownload(
+                    host: sourceHost, webView: webView,
+                    needsConfirm: !Self.isUserGestureAction(
+                        navigationAction
+                    )
+                ) { allowed in
+                    decisionHandler(allowed ? .download : .cancel)
+                }
             }
         } else if navigationAction.shouldPerformDownload {
             // Subframe auto-download (no user gesture, not the
@@ -793,16 +851,28 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 )
                 return
             }
+            let sourceHost = navigationAction.sourceFrame
+                .request.url?.host ?? url.host
             guard !rejectIfServerDownloadsFull(
-                host: navigationAction.sourceFrame
-                    .request.url?.host ?? url.host
+                host: sourceHost
             ) else {
                 return
             }
-            downloadSelfRetain = self
-            webView.startDownload(using: request) {
-                [weak self] download in
-                self?.adopt(download)
+            // Same confirm + rate limit as the https paths
+            // (68 P2): the http upgrade used to start the
+            // download with neither.
+            gateNonMuseDownload(
+                host: sourceHost, webView: webView,
+                needsConfirm: !Self.isUserGestureAction(
+                    navigationAction
+                )
+            ) { [self] allowed in
+                guard allowed, !loadBlocked else { return }
+                downloadSelfRetain = self
+                webView.startDownload(using: request) {
+                    [weak self] download in
+                    self?.adopt(download)
+                }
             }
         } else if navigationAction.targetFrame?.isMainFrame ?? true {
             webView.load(request)
@@ -870,24 +940,16 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             let pageHost = webView.url?.host ?? response.url?.host
             if rejectIfServerDownloadsFull(host: pageHost) {
                 decisionHandler(.cancel)
-            } else if !URLPolicy.isMuseHost(pageHost),
-                      !navigationResponse.isForMainFrame {
-                // Hidden-iframe drive-by from a non-Muse page:
-                // confirm + rate-limit instead of auto-saving.
-                confirmNonMuseDownload(
-                    host: pageHost, webView: webView
-                ) { [self] confirmed in
-                    if confirmed,
-                       admitNonMuseDownload(host: pageHost) {
-                        decisionHandler(.download)
-                    } else {
-                        decisionHandler(.cancel)
-                    }
-                }
-            } else if admitNonMuseDownload(host: pageHost) {
-                decisionHandler(.download)
             } else {
-                decisionHandler(.cancel)
+                // Hidden-iframe drive-by from a non-Muse page
+                // confirms; main-frame attachment is gestured
+                // navigation. Both rate-limited (68 P2).
+                gateNonMuseDownload(
+                    host: pageHost, webView: webView,
+                    needsConfirm: !navigationResponse.isForMainFrame
+                ) { allowed in
+                    decisionHandler(allowed ? .download : .cancel)
+                }
             }
         } else {
             decisionHandler(.allow)
@@ -1264,10 +1326,12 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         loadError = nil
+        hasCommittedNavigation = false
         publishState(from: webView)
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        hasCommittedNavigation = true
         publishState(from: webView)
     }
 
@@ -1404,10 +1468,16 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // legitimately open windows). Anything else is
         // dropped and the current page stays put.
         let sourceHost = navigationAction.sourceFrame.request.url?.host
+        // Auth/muse source narrowed (68 audit P2): a script
+        // popup from a sign-in page may only land on a muse /
+        // auth host -- it used to hijack the page to ANY
+        // https host. A real link tap may still go anywhere.
         let popupAllowed =
             navigationAction.navigationType == .linkActivated
-            || URLPolicy.isMuseHost(sourceHost)
-            || URLPolicy.isAuthHost(sourceHost)
+            || ((URLPolicy.isMuseHost(sourceHost)
+                 || URLPolicy.isAuthHost(sourceHost))
+                && (URLPolicy.isMuseHost(url.host)
+                    || URLPolicy.isAuthHost(url.host)))
         if scheme == "http" {
             // Same https upgrade as the action policy: a
             // cleartext popup/download must neither load under
@@ -1441,10 +1511,19 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             ) else {
                 return nil
             }
-            downloadSelfRetain = self
-            webView.startDownload(using: navigationAction.request) {
-                [weak self] download in
-                self?.adopt(download)
+            gateNonMuseDownload(
+                host: sourceHost ?? url.host, webView: webView,
+                needsConfirm: !Self.isUserGestureAction(
+                    navigationAction
+                )
+            ) { [self] allowed in
+                guard allowed, !loadBlocked else { return }
+                downloadSelfRetain = self
+                webView.startDownload(
+                    using: navigationAction.request
+                ) { [weak self] download in
+                    self?.adopt(download)
+                }
             }
             return nil
         }
@@ -2241,6 +2320,20 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// alert was up), say so instead of silently dropping
     /// the tap.
     private func resumeFailedDownload(resumeData: Data) {
+        // Load-blocked / deleted-account fence (68 audit P2):
+        // resuming must not become a download path around the
+        // cookie-cleanup block or resurrect a deleted
+        // account's page.
+        guard !loadBlocked,
+              !MainActor.assumeIsolated({
+                  CookieService.isAccountDeleted(accountID)
+              }) else {
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: t("download_blocked")
+            )
+            return
+        }
         guard let webView else {
             presentDownloadAlert(
                 title: t("download_failed"),
@@ -2269,6 +2362,12 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         resumeData: Data? = nil
     ) {
         DispatchQueue.main.async { [self] in
+            if attempt == 0 {
+                guard pendingDownloadPresentations
+                        < Self.maxPendingDownloadPresentations
+                else { return }
+                pendingDownloadPresentations += 1
+            }
             guard let presenter = downloadPresenter() else {
                 if attempt < Self.maxDownloadPresentationAttempts {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -2281,9 +2380,16 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                             resumeData: resumeData
                         )
                     }
+                } else {
+                    pendingDownloadPresentations = max(
+                        0, pendingDownloadPresentations - 1
+                    )
                 }
                 return
             }
+            pendingDownloadPresentations = max(
+                0, pendingDownloadPresentations - 1
+            )
             let alert = UIAlertController(
                 title: title,
                 message: message,

@@ -118,7 +118,7 @@ struct CredentialActionsView: View {
                 )
             }
             .disabled(isWorking)
-            // Merged in 1.5.7 (65): the former standalone
+            // Merged in 1.5.7 (64): the former standalone
             // Cookie Tools section is gone; multi-format
             // cookie import (JSON array / Netscape
             // cookies.txt / raw Cookie header, auto-detected
@@ -639,7 +639,7 @@ struct CredentialActionsView: View {
         Task {
             defer { isWorking = false }
             do {
-                let created = store.importAccounts(imported)
+                let created = await store.importAccounts(imported)
                 guard !created.isEmpty else {
                     isWorking = false
                     showResult(

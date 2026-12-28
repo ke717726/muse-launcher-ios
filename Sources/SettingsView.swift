@@ -12,7 +12,6 @@ struct SettingsView: View {
     /// Plain reference (actions only): observing WebViewStore
     /// would re-render the Form on navigation publishes.
     var webViewStore: WebViewStore?
-    var appearanceStore: AppearanceSettingsStore = .shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
@@ -30,10 +29,9 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                // Density + B3/C4 rule toggles. Light/dark
-                // follows the system colour scheme.
+                // B3/C4 rule toggles. Light/dark follows the
+                // system colour scheme.
                 FeatureSettingsSection(
-                    appearanceStore: appearanceStore,
                     language: store.languageMode,
                     onRulesChanged: {
                         webViewStore?
@@ -154,7 +152,7 @@ struct SettingsView: View {
                     HStack {
                         Text(store.t("version"))
                         Spacer()
-                        Text(UpdateChecker.currentVersion)
+                        Text(UpdateChecker.displayVersion)
                             .foregroundColor(.secondary)
                     }
                 }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Static validation for MuseLauncher 1.5.7 (67). No iOS SDK required for
+# Static validation for MuseLauncher 1.5.7 (68). No iOS SDK required for
 # the structured checks; the default mode additionally parses every Swift
 # source with swiftc when available.
 #
@@ -55,7 +55,7 @@ from pathlib import Path
 
 MODE, DEFAULT_ROOT = sys.argv[1], Path(sys.argv[2])
 ARGS = sys.argv[3:]
-VERSION, BUILD, BUNDLE = "1.5.7", "67", "com.misskey24.muselauncher"
+VERSION, BUILD, BUNDLE = "1.5.7", "68", "com.misskey24.muselauncher"
 USAGE_KEYS = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
               "NSPhotoLibraryUsageDescription",
               "NSPhotoLibraryAddUsageDescription",
@@ -588,6 +588,20 @@ def structured(root):
     readme = (root / "README.md").read_text(encoding="utf-8")
     for needle in (f"{VERSION} ({BUILD})", BUNDLE, "Xcode 26.4", "2.49.1"):
         check(needle in readme, f"README.md lacks {needle}")
+    # Version needles in every build surface (68 audit P3):
+    # a build-number bump that misses one file must fail
+    # here, not ship a mismatched workflow/codemagic tree.
+    for rel in (".github/workflows/build.yml",
+                ".github/workflows/unpack-source.yml",
+                "codemagic.yaml"):
+        body = (root / rel).read_text(encoding="utf-8")
+        check(f"{VERSION} ({BUILD})" in body,
+              f"{rel} lacks version needle {VERSION} ({BUILD})")
+    check(f'[ "$BUILD" != "{BUILD}" ]' in unpack_yml,
+          "unpack-source.yml build pin out of sync")
+    check(f'--title "MuseLauncher {VERSION} ({BUILD})"'
+          in build_yml,
+          "build.yml release title version out of sync")
     print(f"Structured checks passed: {VERSION} ({BUILD}), {BUNDLE}, "
           f"56-file manifest, privacy pairing, bilingual strings, L10n, icon.")
 

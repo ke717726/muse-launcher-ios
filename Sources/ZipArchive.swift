@@ -81,6 +81,31 @@ enum ZipArchive {
 
     // MARK: Writing (stored)
 
+    /// Write-side entry path validation (68 audit P3): the
+    /// writer must never emit a path its own importer would
+    /// refuse -- absolute, traversal, backslash, drive
+    /// prefix, empty/dot components, or control characters.
+    static func isValidEntryPath(_ path: String) -> Bool {
+        guard !path.isEmpty, path.count <= 512,
+              !path.hasPrefix("/"), !path.hasSuffix("/"),
+              !path.contains("\\"),
+              !path.unicodeScalars.contains(where: {
+                  CharacterSet.controlCharacters.contains($0)
+              })
+        else { return false }
+        let parts = path.split(
+            separator: "/", omittingEmptySubsequences: false
+        )
+        guard parts.allSatisfy({
+            !$0.isEmpty && $0 != "." && $0 != ".."
+        }) else { return false }
+        if let first = parts.first, first.count == 2,
+           first.last == ":" {
+            return false
+        }
+        return true
+    }
+
     static func makeStoredZip(entries: [(path: String, data: Data)]) -> Data? {
         guard entries.count <= 1000 else { return nil }
         // Duplicate paths (case-insensitively, matching common unzip
@@ -89,7 +114,8 @@ enum ZipArchive {
         var seenPaths: Set<String> = []
         var totalDataSize: Int64 = 0
         for entry in entries {
-            guard seenPaths.insert(entry.path.lowercased()).inserted else {
+            guard isValidEntryPath(entry.path),
+                  seenPaths.insert(entry.path.lowercased()).inserted else {
                 return nil
             }
             totalDataSize += Int64(entry.data.count)

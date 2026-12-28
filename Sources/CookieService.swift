@@ -265,16 +265,19 @@ enum CookieService {
 
     /// Store identifier a cookie reader/writer must use: always
     /// account.id, the same store the account's web view uses.
-    /// Migration is attempted first; if it fails, navigation is
-    /// blocked by WebViewStore with a retry prompt, and cookie
-    /// access stays on account.id rather than forking the
-    /// session by reading/writing the legacy store while the
-    /// page uses account.id.
+    /// Fail-closed (68 audit P1-2): when a legacy migration is
+    /// still pending and fails, returns nil -- reading the
+    /// (possibly empty) account.id store would report logged
+    /// out / export empty, and writing there would fork the
+    /// session away from the legacy store that still holds it.
+    /// Callers treat nil as unreadable/refused, exactly like a
+    /// timeout or a deleted account.
     @MainActor
     private static func resolvedIdentifier(
         for accountID: UUID
-    ) async -> UUID {
-        _ = await migrateLegacyStoreIfNeeded(for: accountID)
+    ) async -> UUID? {
+        guard await migrateLegacyStoreIfNeeded(for: accountID)
+        else { return nil }
         return accountID
     }
 
@@ -575,8 +578,9 @@ enum CookieService {
         guard !deletedAccountIDs.contains(accountID) else {
             return nil
         }
-        let identifier = await resolvedIdentifier(for: accountID)
-        guard !deletedAccountIDs.contains(accountID) else {
+        guard let identifier = await resolvedIdentifier(
+            for: accountID
+        ), !deletedAccountIDs.contains(accountID) else {
             return nil
         }
         return await allCookiesIfReadable(inStore: identifier)
@@ -600,8 +604,9 @@ enum CookieService {
         guard !deletedAccountIDs.contains(accountID) else {
             return false
         }
-        let identifier = await resolvedIdentifier(for: accountID)
-        guard !deletedAccountIDs.contains(accountID) else {
+        guard let identifier = await resolvedIdentifier(
+            for: accountID
+        ), !deletedAccountIDs.contains(accountID) else {
             return false
         }
         let store = WKWebsiteDataStore(

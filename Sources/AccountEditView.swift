@@ -12,6 +12,13 @@ struct AccountEditView: View {
     @State private var draft: AccountDraft
     @State private var photoItem: PhotosPickerItem?
     @State private var pickedImage: UIImage?
+    /// Latest photo selection wins: each pick cancels the
+    /// previous load/encode task and bumps the generation, so
+    /// a slow earlier pick can never overwrite a newer one
+    /// (the detached encode ignores cancellation, hence the
+    /// generation re-check before writing back).
+    @State private var photoSelectionTask: Task<Void, Never>?
+    @State private var photoSelectionGeneration = 0
     @State private var isRedetectingIdentity = false
     @State private var identityProbeMessage: String?
     @State private var isRunningDiagnostic = false
@@ -201,12 +208,21 @@ struct AccountEditView: View {
                 }
             }
             .onChange(of: photoItem) { _, newItem in
+                // Cancel + supersede any in-flight pick first,
+                // including when the item is cleared by the
+                // remove/restore buttons (photoItem = nil).
+                photoSelectionTask?.cancel()
+                photoSelectionTask = nil
+                photoSelectionGeneration += 1
+                let generation = photoSelectionGeneration
                 guard let newItem else { return }
-                Task {
+                photoSelectionTask = Task {
                     // Decode + downscale + JPEG-encode off the main
                     // actor: a full-resolution photo here froze the
                     // sheet (and keyboard) for the whole encode.
-                    guard let data = try? await newItem.loadTransferable(type: Data.self)
+                    guard let data = try? await newItem.loadTransferable(type: Data.self),
+                          !Task.isCancelled,
+                          generation == photoSelectionGeneration
                     else { return }
                     let encoded = await Task.detached(priority: .userInitiated) {
                         guard let image = UIImage(data: data) else {
@@ -214,13 +230,15 @@ struct AccountEditView: View {
                         }
                         return Self.encodeAvatar(image)
                     }.value
-                    if let encoded {
-                        pickedImage = UIImage(data: encoded)
-                        draft.newAvatarImageData = encoded
-                        draft.newAvatarImageExtension = "jpg"
-                        draft.removeAvatarImage = false
-                        draft.restoreAutoAvatar = false
-                    }
+                    guard !Task.isCancelled,
+                          generation == photoSelectionGeneration,
+                          let encoded
+                    else { return }
+                    pickedImage = UIImage(data: encoded)
+                    draft.newAvatarImageData = encoded
+                    draft.newAvatarImageExtension = "jpg"
+                    draft.removeAvatarImage = false
+                    draft.restoreAutoAvatar = false
                 }
             }
             .sheet(isPresented: $showingDiagnostic) {

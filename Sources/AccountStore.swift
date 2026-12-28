@@ -31,13 +31,21 @@ import WebKit
 final class AccountStore: ObservableObject {
     @Published private(set) var accounts: [Account] = [] {
         didSet {
+            // O(1) id lookup for effectiveInvalidReason
+            // (68 audit P2-2): rebuilt here, the single
+            // funnel every accounts assignment passes
+            // through (commit publish, load apply, direct
+            // element mutation). Init re-seeds it because
+            // didSet does not fire during init.
+            cachedAccountIDSet = Set(accounts.map(\.id))
             // Legacy-migration cross-account guard (57 P1-3)
             // needs the live id set current at all times.
             CookieService.registerKnownAccountIDs(
-                Set(accounts.map(\.id))
+                cachedAccountIDSet
             )
         }
     }
+    private var cachedAccountIDSet: Set<UUID> = []
     @Published private(set) var selectedAccountID: UUID?
     @Published private(set) var languageMode: LanguageMode = .system
     /// 0 = off, 1 = current account only. Higher levels need background
@@ -51,7 +59,23 @@ final class AccountStore: ObservableObject {
     /// landed) cannot overwrite a newer result with a stale
     /// loggedOut and flash the A8 prompt.
     private var loginStateProbeTokens: [UUID: UUID] = [:]
-    @Published private(set) var workGroups: [WorkGroup] = []
+    @Published private(set) var workGroups: [WorkGroup] = [] {
+        didSet {
+            // Same P2-2 cache contract as accounts: group
+            // lookup + member set, rebuilt on every
+            // assignment, re-seeded after load in init.
+            cachedGroupByID = Dictionary(
+                workGroups.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            cachedGroupMemberIDs = Dictionary(
+                workGroups.map { ($0.id, Set($0.memberIDs)) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
+    }
+    private var cachedGroupByID: [UUID: WorkGroup] = [:]
+    private var cachedGroupMemberIDs: [UUID: Set<UUID>] = []
     @Published private(set) var mergedThreads: [MergedThreadRecord] = []
     @Published private(set) var taskBoardEnabled: Bool = false
     @Published var recoveryNotice: String?
@@ -92,7 +116,9 @@ final class AccountStore: ObservableObject {
     /// Resolved once: this was a computed property, so every
     /// mainFileURL/avatar lookup paid a search-path query plus a
     /// createDirectory syscall -- including from view bodies.
-    private static var cachedSupportDirectory: URL?
+    // nonisolated(unsafe): written once on first MainActor
+    // access, read-only afterwards (68 audit P3 annotation).
+    nonisolated(unsafe) private static var cachedSupportDirectory: URL?
     private var supportDirectory: URL {
         if let cached = Self.cachedSupportDirectory { return cached }
         // Never subscript the search-path array: fall back to the
@@ -150,7 +176,7 @@ final class AccountStore: ObservableObject {
     /// commit re-syncs it, so the two can never disagree about a
     /// committed state (e.g. after deleting the selected account).
     private static let currentIDDefaultsKey = "currentAccountID.v2"
-    private static var cachedAvatarsDirectory: URL?
+    nonisolated(unsafe) private static var cachedAvatarsDirectory: URL?
     private var avatarsDirectory: URL {
         if let cached = Self.cachedAvatarsDirectory { return cached }
         let dir = supportDirectory.appendingPathComponent("Avatars", isDirectory: true)
@@ -185,10 +211,20 @@ final class AccountStore: ObservableObject {
     private var pendingLegacyCleanup = false
 
     init() {
-        // Deliberately synchronous (evaluated, not an oversight):
-        // the file is size-capped (16 MB, typically far smaller)
-        // and only the main file is parsed on the happy path --
-        // backup generations and list_prev are read lazily, only
+        // Deliberately synchronous for accounts + workGroups
+        // (evaluated, not an oversight; 68 audit P2-4): both
+        // are first-frame state (account bar/list grouping)
+        // and every commit gate (loadFailure refusal,
+        // backup-freeze marker, lightweight selection, first
+        // persist) assumes the real state is present. The
+        // one large non-critical payload, mergedThreads
+        // (<=1000 records / 8MB, nothing on the first frame
+        // reads it), is already deferred: raw rides along as
+        // the commit raw-fallback and decodes off-main (see
+        // scheduleDeferredMergedThreadsDecode). The file is
+        // size-capped (16 MB, typically far smaller) and only
+        // the main file is parsed on the happy path -- backup
+        // generations and list_prev are read lazily, only
         // when the main list is incomplete or damaged (see load).
         // Moving this off the main actor would need a placeholder
         // state that every commit path (loadFailure refusal,
@@ -198,9 +234,19 @@ final class AccountStore: ObservableObject {
         // with the empty placeholder. That data-safety risk
         // outweighs shaving a bounded one-off parse at launch.
         load()
-        // didSet does not fire for assignments during init.
+        // didSet does not fire for assignments during init:
+        // seed the P2-2 caches from the loaded state.
+        cachedAccountIDSet = Set(accounts.map(\.id))
+        cachedGroupByID = Dictionary(
+            workGroups.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        cachedGroupMemberIDs = Dictionary(
+            workGroups.map { ($0.id, Set($0.memberIDs)) },
+            uniquingKeysWith: { first, _ in first }
+        )
         CookieService.registerKnownAccountIDs(
-            Set(accounts.map(\.id))
+            cachedAccountIDSet
         )
         scheduleDeferredMergedThreadsDecode()
         // Compat cleanup (proxy feature removed in 1.5.7 (48)):
@@ -1441,7 +1487,14 @@ final class AccountStore: ObservableObject {
     /// rediscoverable/re-settable): killing the app inside
     /// the window loses the last change; a failed write sets
     /// saveError and the next commit retries current memory.
+    /// Bumped per scheduleAutoCommit so an async candidate
+    /// commit (import) only cancels the coalesced commit
+    /// that existed at its capture, never one scheduled
+    /// during its IO window carrying newer memory.
+    private var autoCommitGeneration = 0
+
     private func scheduleAutoCommit(delayNanoseconds: UInt64) {
+        autoCommitGeneration += 1
         pendingAutoCommit?.cancel()
         pendingAutoCommit = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: delayNanoseconds)
@@ -1610,8 +1663,34 @@ final class AccountStore: ObservableObject {
     /// screen must not pop a save-error alert over it.
     /// Returns false (and publishes an error) without changing
     /// the in-memory state when writing fails.
-    @discardableResult
-    private func commit(
+    /// Validated, captured commit ready for IO. Split from
+    /// commit() (68 audit P2-4) so the import path can await
+    /// the same IO off the main actor instead of blocking it
+    /// in ioQueue.sync, with identical validation, publish-
+    /// on-success and fail-without-change semantics.
+    private struct PreparedCommit {
+        var input: SerializeInput
+        var generation: Int
+        var frozen: Bool
+        var candidateAccounts: [Account]
+        var selectedID: UUID?
+        var candidateNextSeq: Int64
+        var candidateGroups: [WorkGroup]?
+        var candidateThreads: [MergedThreadRecord]?
+        var candidateTaskBoard: Bool?
+        var clearBackupFreeze: Bool
+        var allowLoadFailureOverwrite: Bool
+        var mainURL: URL
+        var backupURLs: [URL]
+        var cachedBefore: (size: Int, modified: Date, snapshot: DiskMainSnapshot)?
+        var rotatedBefore: Data?
+        var listPrevBefore: String?
+        var threadScanGenerationAtCapture: Int
+        var autoCommitGenerationAtCapture: Int
+        var avatarCleanupCountAtCapture: Int
+    }
+
+    private func prepareCommit(
         accounts candidateAccounts: [Account],
         selectedID: UUID?,
         nextSeq candidateNextSeq: Int64,
@@ -1620,15 +1699,15 @@ final class AccountStore: ObservableObject {
         taskBoard candidateTaskBoard: Bool? = nil,
         clearBackupFreeze: Bool = false,
         allowLoadFailureOverwrite: Bool = false
-    ) -> Bool {
+    ) -> PreparedCommit? {
         if loadFailure != nil, !allowLoadFailureOverwrite {
-            return false
+            return nil
         }
         // Strict write validation. The count cap mirrors the load cap:
         // writing more would silently truncate on the next launch.
         guard candidateAccounts.count <= AccountLimits.maxStoredAccounts else {
             saveError = accountLimitMessage()
-            return false
+            return nil
         }
         // Group/thread candidates obey the same caps decode
         // truncates at; writing past them loses the tail on
@@ -1641,14 +1720,14 @@ final class AccountStore: ObservableObject {
             guard candidateGroups.count <= AccountLimits.maxWorkGroups,
                   pendingWorkGroupsRaw == nil else {
                 saveError = t("save_failed")
-                return false
+                return nil
             }
         }
         if let candidateThreads {
             guard candidateThreads.count <= AccountLimits.maxMergedThreads,
                   pendingMergedThreadsRaw == nil else {
                 saveError = t("save_failed")
-                return false
+                return nil
             }
         }
         var seen = Set<UUID>()
@@ -1656,7 +1735,7 @@ final class AccountStore: ObservableObject {
             guard seen.insert(account.id).inserted,
                   !account.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 saveError = t("save_failed")
-                return false
+                return nil
             }
         }
         // The previous good list becomes list_prev in this same write,
@@ -1667,9 +1746,7 @@ final class AccountStore: ObservableObject {
         let frozen = backupRotationFrozen && !clearBackupFreeze
         // Capture value inputs, then run snapshot-read +
         // serialize + rotation + atomic write on the serial IO
-        // queue (off the main actor). commit still waits for
-        // the outcome, so publish-on-success / fail-without-
-        // change semantics and commit ordering are unchanged.
+        // queue (off the main actor).
         let input = SerializeInput(
             accounts: candidateAccounts,
             selectedID: selectedID,
@@ -1691,35 +1768,61 @@ final class AccountStore: ObservableObject {
             backupFreeze: frozen
         )
         commitGeneration += 1
-        let outcome: CommitOutcome = Self.ioQueue.sync {
-            Self.performCommitIO(
-                input: input,
-                mainURL: mainFileURL,
-                backupURLs: backupFileURLs,
-                cachedBefore: cachedDiskMain,
-                rotatedBefore: lastRotatedMainData,
-                listPrevBefore: pendingListPrev,
-                frozen: frozen,
-                clearBackupFreeze: clearBackupFreeze,
-                allowLoadFailureOverwrite:
-                    allowLoadFailureOverwrite
-            )
+        return PreparedCommit(
+            input: input,
+            generation: commitGeneration,
+            frozen: frozen,
+            candidateAccounts: candidateAccounts,
+            selectedID: selectedID,
+            candidateNextSeq: candidateNextSeq,
+            candidateGroups: candidateGroups,
+            candidateThreads: candidateThreads,
+            candidateTaskBoard: candidateTaskBoard,
+            clearBackupFreeze: clearBackupFreeze,
+            allowLoadFailureOverwrite: allowLoadFailureOverwrite,
+            mainURL: mainFileURL,
+            backupURLs: backupFileURLs,
+            cachedBefore: cachedDiskMain,
+            rotatedBefore: lastRotatedMainData,
+            listPrevBefore: pendingListPrev,
+            threadScanGenerationAtCapture: threadScanCommitGeneration,
+            autoCommitGenerationAtCapture: autoCommitGeneration,
+            avatarCleanupCountAtCapture: pendingAvatarCleanups.count
+        )
+    }
+
+    /// Publish a finished commit IO outcome. `fenced` is the
+    /// async (import) path: memory may have moved during the
+    /// IO window, so cache/listPrev/freeze publish only while
+    /// this commit is still the latest generation, and the
+    /// debounced flushes/cleanups are only drained up to
+    /// their capture-time fences (same contract as
+    /// flushAutoCommit). The sync path has no window and
+    /// keeps the original unfenced behaviour exactly.
+    @discardableResult
+    private func applyCommitOutcome(
+        _ outcome: CommitOutcome,
+        _ prepared: PreparedCommit,
+        fenced: Bool
+    ) -> Bool {
+        let isLatest = prepared.generation == commitGeneration
+        if !fenced || isLatest {
+            if let updatedListPrev = outcome.updatedListPrev {
+                pendingListPrev = updatedListPrev
+            }
+            cachedDiskMain = outcome.cache
+            lastRotatedMainData = outcome.lastRotated
         }
-        if let updatedListPrev = outcome.updatedListPrev {
-            pendingListPrev = updatedListPrev
-        }
-        cachedDiskMain = outcome.cache
-        lastRotatedMainData = outcome.lastRotated
         guard outcome.success else {
             saveError = t("save_failed")
             return false
         }
         let droppedListCorrupt = outcome.droppedListCorrupt
         let droppedListPrev = outcome.droppedListPrev
-        if candidateGroups != nil {
+        if prepared.candidateGroups != nil {
             pendingWorkGroupsRaw = nil
         }
-        if candidateThreads != nil {
+        if prepared.candidateThreads != nil {
             pendingMergedThreadsRaw = nil
             deferredMergedThreadsRaw = nil
         }
@@ -1727,56 +1830,195 @@ final class AccountStore: ObservableObject {
         // to fire objectWillChange half a dozen times with equal
         // values, re-rendering every observer (ContentView, the
         // open sheet, every avatar) per assignment.
-        if accounts != candidateAccounts { accounts = candidateAccounts }
-        if selectedAccountID != selectedID { selectedAccountID = selectedID }
-        nextSeq = candidateNextSeq
-        if let candidateGroups, workGroups != candidateGroups {
+        if accounts != prepared.candidateAccounts {
+            accounts = prepared.candidateAccounts
+        }
+        if selectedAccountID != prepared.selectedID {
+            selectedAccountID = prepared.selectedID
+        }
+        nextSeq = prepared.candidateNextSeq
+        if let candidateGroups = prepared.candidateGroups,
+           workGroups != candidateGroups {
             workGroups = candidateGroups
         }
-        if let candidateThreads, mergedThreads != candidateThreads {
+        if let candidateThreads = prepared.candidateThreads,
+           mergedThreads != candidateThreads {
             mergedThreads = candidateThreads
         }
-        if let candidateTaskBoard, taskBoardEnabled != candidateTaskBoard {
+        if let candidateTaskBoard = prepared.candidateTaskBoard,
+           taskBoardEnabled != candidateTaskBoard {
             taskBoardEnabled = candidateTaskBoard
         }
-        if backupRotationFrozen != frozen { backupRotationFrozen = frozen }
+        if (!fenced || isLatest),
+           backupRotationFrozen != prepared.frozen {
+            backupRotationFrozen = prepared.frozen
+        }
         // Disk-snapshot cache was updated from the IO outcome
         // above (stat taken on the IO queue after the write).
-        if droppedListCorrupt {
-            pendingListCorrupt = nil
-        }
-        if droppedListPrev {
-            pendingListPrev = nil
+        if !fenced || isLatest {
+            if droppedListCorrupt {
+                pendingListCorrupt = nil
+            }
+            if droppedListPrev {
+                pendingListPrev = nil
+            }
         }
         // The full write just landed with this selection as
         // `currentId`; mirror it so the lightweight startup override
         // cannot resurrect a pre-commit selection.
-        persistLightweightCurrentID(selectedID)
+        persistLightweightCurrentID(prepared.selectedID)
         // Migrated state is now proven on disk; the legacy keys
         // may finally be removed (never before this point).
         if pendingLegacyCleanup {
             removeLegacyMigrationKeys()
         }
-        // This write already serialized the current mergedThreads
-        // (or a candidateThreads derived from / superseding it),
-        // so a debounced scan flush would only rewrite identical
-        // bytes. Cancel it; on commit failure the pending flush
-        // stays scheduled and retries with the in-memory records.
-        pendingThreadScanCommit?.cancel()
-        pendingThreadScanCommit = nil
+        // This write already serialized the mergedThreads at
+        // capture (or a candidateThreads derived from /
+        // superseding it), so a debounced scan flush that
+        // already existed then would only rewrite identical
+        // bytes. Cancel it; on commit failure the pending
+        // flush stays scheduled and retries. Fenced: a flush
+        // scheduled during the IO window carries records
+        // this write never saw and must survive.
+        if !fenced
+            || threadScanCommitGeneration
+                == prepared.threadScanGenerationAtCapture {
+            pendingThreadScanCommit?.cancel()
+            pendingThreadScanCommit = nil
+        }
         // Same for a coalesced automatic commit (settings /
         // identity / avatar): this write already serialized
-        // the current memory those paths published.
-        pendingAutoCommit?.cancel()
-        pendingAutoCommit = nil
-        drainAvatarCleanups()
+        // the memory those paths had published at capture.
+        if !fenced
+            || autoCommitGeneration
+                == prepared.autoCommitGenerationAtCapture {
+            pendingAutoCommit?.cancel()
+            pendingAutoCommit = nil
+        }
+        if fenced {
+            drainAvatarCleanups(
+                limit: prepared.avatarCleanupCountAtCapture
+            )
+        } else {
+            drainAvatarCleanups()
+        }
         // B1/C5 snapshot follows every successful commit
         // (coalesced, off-main; settings/thread-scan commits
         // collapse into the same pending write).
         scheduleColdStartSnapshot(
-            accounts: candidateAccounts, selectedID: selectedID
+            accounts: prepared.candidateAccounts,
+            selectedID: prepared.selectedID
         )
         return true
+    }
+
+    @discardableResult
+    private func commit(
+        accounts candidateAccounts: [Account],
+        selectedID: UUID?,
+        nextSeq candidateNextSeq: Int64,
+        groups candidateGroups: [WorkGroup]? = nil,
+        threads candidateThreads: [MergedThreadRecord]? = nil,
+        taskBoard candidateTaskBoard: Bool? = nil,
+        clearBackupFreeze: Bool = false,
+        allowLoadFailureOverwrite: Bool = false
+    ) -> Bool {
+        guard let prepared = prepareCommit(
+            accounts: candidateAccounts,
+            selectedID: selectedID,
+            nextSeq: candidateNextSeq,
+            groups: candidateGroups,
+            threads: candidateThreads,
+            taskBoard: candidateTaskBoard,
+            clearBackupFreeze: clearBackupFreeze,
+            allowLoadFailureOverwrite: allowLoadFailureOverwrite
+        ) else { return false }
+        // commit still waits for the outcome, so publish-on-
+        // success / fail-without-change semantics and commit
+        // ordering are unchanged for synchronous callers.
+        let outcome: CommitOutcome = Self.ioQueue.sync {
+            Self.performCommitIO(
+                input: prepared.input,
+                mainURL: prepared.mainURL,
+                backupURLs: prepared.backupURLs,
+                cachedBefore: prepared.cachedBefore,
+                rotatedBefore: prepared.rotatedBefore,
+                listPrevBefore: prepared.listPrevBefore,
+                frozen: prepared.frozen,
+                clearBackupFreeze: prepared.clearBackupFreeze,
+                allowLoadFailureOverwrite:
+                    prepared.allowLoadFailureOverwrite
+            )
+        }
+        return applyCommitOutcome(outcome, prepared, fenced: false)
+    }
+
+    enum AsyncCommitResult {
+        case success
+        case failed
+        /// Memory (accounts/selection/nextSeq) changed while
+        /// the IO ran: nothing was published, the caller
+        /// rebases its candidate onto current memory and
+        /// retries, so an interleaved edit is never
+        /// overwritten or resurrected by the stale candidate.
+        case diverged
+    }
+
+    /// Candidate commit that suspends instead of blocking the
+    /// main actor in ioQueue.sync (import path, P2-4). The
+    /// candidate must be derived from the `base*` snapshot;
+    /// any divergence from it at apply time returns
+    /// `.diverged` without publishing. IO ordering is the
+    /// serial queue's, exactly as the sync path.
+    private func commitAsyncCandidate(
+        accounts candidateAccounts: [Account],
+        selectedID: UUID?,
+        nextSeq candidateNextSeq: Int64,
+        baseAccounts: [Account],
+        baseSelectedID: UUID?,
+        baseNextSeq: Int64
+    ) async -> AsyncCommitResult {
+        guard let prepared = prepareCommit(
+            accounts: candidateAccounts,
+            selectedID: selectedID,
+            nextSeq: candidateNextSeq
+        ) else { return .failed }
+        let outcome: CommitOutcome =
+            await withCheckedContinuation { continuation in
+                Self.ioQueue.async {
+                    continuation.resume(returning: Self.performCommitIO(
+                        input: prepared.input,
+                        mainURL: prepared.mainURL,
+                        backupURLs: prepared.backupURLs,
+                        cachedBefore: prepared.cachedBefore,
+                        rotatedBefore: prepared.rotatedBefore,
+                        listPrevBefore: prepared.listPrevBefore,
+                        frozen: prepared.frozen,
+                        clearBackupFreeze: prepared.clearBackupFreeze,
+                        allowLoadFailureOverwrite:
+                            prepared.allowLoadFailureOverwrite
+                    ))
+                }
+            }
+        guard accounts == baseAccounts,
+              selectedAccountID == baseSelectedID,
+              nextSeq == baseNextSeq else {
+            // Diverged: publish nothing from the stale
+            // candidate. The disk caches still describe this
+            // write while it is the latest generation (a
+            // memory-only change has not written yet); a
+            // superseding commit owns them otherwise.
+            if prepared.generation == commitGeneration {
+                if let updatedListPrev = outcome.updatedListPrev {
+                    pendingListPrev = updatedListPrev
+                }
+                cachedDiskMain = outcome.cache
+                lastRotatedMainData = outcome.lastRotated
+            }
+            return .diverged
+        }
+        return applyCommitOutcome(outcome, prepared, fenced: true)
+            ? .success : .failed
     }
 
     private var coldSnapshotWorkItem: DispatchWorkItem?
@@ -2205,7 +2447,16 @@ final class AccountStore: ObservableObject {
             // rotated store identifier has data in both stores;
             // remove both, then the legacy mapping and cache
             // record.
-            let legacyID = CookieService.legacyIdentifier(for: id)
+            let rawLegacyID = CookieService.legacyIdentifier(for: id)
+            // A legacy mapping pointing at another LIVE
+            // account's id is corrupt: that store is the other
+            // account's session. Refuse to delete it; only the
+            // bogus mapping is cleared (68 audit P1-1).
+            let legacyID = rawLegacyID.flatMap { legacy in
+                legacy != id && accounts.contains(where: {
+                    $0.id == legacy
+                }) ? nil : legacy
+            }
             CookieService.clearLegacyIdentifier(for: id)
             UserDefaults.standard.removeObject(
                 forKey: "ml.networkCacheClearedFingerprint.\(id.uuidString)"
@@ -2261,7 +2512,19 @@ final class AccountStore: ObservableObject {
 
     /// Appends imported accounts with fresh IDs; never overwrites existing
     /// accounts and keeps the current selection (unless the list was empty).
-    func importAccounts(_ imported: [CredentialService.ImportedAccount]) -> [Account] {
+    /// Async (68 audit P2-4): avatar files are written in one
+    /// detached batch and the commit suspends on the IO queue,
+    /// so importing up to 200 accounts with avatars no longer
+    /// blocks the main actor on file writes + fsync. Failure
+    /// semantics unchanged: all-or-nothing -- a failed commit
+    /// deletes every avatar file written and imports nothing.
+    /// Memory may move during the awaits (the UI stays live);
+    /// the candidate is built from current memory after the
+    /// avatar batch, and a divergence during the commit IO
+    /// rebases + retries instead of overwriting the edit.
+    func importAccounts(
+        _ imported: [CredentialService.ImportedAccount]
+    ) async -> [Account] {
         // Pre-check the account cap before writing any avatar:
         // without it an over-cap import did all
         // that work, failed at commit with a generic save error,
@@ -2273,10 +2536,13 @@ final class AccountStore: ObservableObject {
             saveError = accountLimitMessage(importing: effectiveImportCount)
             return []
         }
-        var candidate = accounts
         var created: [Account] = []
-        var seq = nextSeq
-        var writtenFiles: [String] = []
+        // (index into created, data, extension) per avatar.
+        var avatarJobs: [(index: Int, accountID: UUID, data: Data, ext: String)] = []
+        // Default-generated names embed the seq; seqs are only
+        // allocated at commit time (below), so remember which
+        // names must be regenerated with the real seq.
+        var defaultNamedIndexes: Set<Int> = []
 
         for item in imported.prefix(200) {
             // Archive names/tags may be far larger than the local
@@ -2287,49 +2553,134 @@ final class AccountStore: ObservableObject {
             let trimmedArchiveName = item.archive.name
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let importedName = trimmedArchiveName.isEmpty
-                ? defaultAccountName(index: Int(seq))
+                ? defaultAccountName(index: Int(nextSeq) + created.count)
                 : String(trimmedArchiveName.prefix(16))
-            var account = Account(
-                seq: seq,
+            if trimmedArchiveName.isEmpty {
+                defaultNamedIndexes.insert(created.count)
+            }
+            let account = Account(
+                seq: nextSeq,
                 name: importedName,
                 // A default-looking archive name stays automatic so the
                 // detected identity can take over the display; anything
                 // else counts as user-chosen on the source device.
                 nameIsCustom: !Account.isDefaultName(importedName),
                 avatarText: String(item.archive.avatar.prefix(2)),
-                colorHex: AccountPalette.colors[candidate.count % AccountPalette.colors.count],
+                colorHex: AccountPalette.colors[(accounts.count + created.count) % AccountPalette.colors.count],
                 tags: Array(item.archive.tags.prefix(20).map {
                     String($0.prefix(32))
                 })
             )
-            seq = min(seq + 1, Self.maxSeq)
             if let imageData = item.avatarImageData, imageData.count <= 5 * 1024 * 1024 {
                 let ext = item.archive.avatarExtension
                     .trimmingCharacters(in: CharacterSet(charactersIn: "."))
                     .lowercased()
-                if let fileName = saveAvatarImage(
-                    data: imageData,
+                avatarJobs.append((
+                    index: created.count,
                     accountID: account.id,
-                    extension: ext.isEmpty ? "jpg" : ext
-                ) {
-                    account.avatarImageFileName = fileName
-                    // Imported images are user-chosen on the source
-                    // device; automatic fetching must not replace
-                    // them (restore-auto in the edit sheet opts back).
-                    account.avatarImageSource = .custom
-                    writtenFiles.append(fileName)
-                }
+                    data: imageData,
+                    ext: ext.isEmpty ? "jpg" : ext
+                ))
             }
-            candidate.append(account)
             created.append(account)
         }
 
-        let selection = selectedAccountID ?? created.first?.id
-        guard commit(accounts: candidate, selectedID: selection, nextSeq: seq) else {
-            writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
-            return []
+        // Avatar write batch off the main actor: up to 200
+        // content-addressed files (SHA256 + atomic write each)
+        // used to run synchronously in the import tap turn.
+        var writtenFiles: [String] = []
+        if !avatarJobs.isEmpty {
+            let directory = avatarsDirectory
+            let jobs = avatarJobs
+            let results = await Task.detached(
+                priority: .userInitiated
+            ) {
+                jobs.map { job in
+                    (index: job.index, fileName: Self.saveAvatarImageFile(
+                        data: job.data,
+                        accountID: job.accountID,
+                        extension: job.ext,
+                        directory: directory
+                    ))
+                }
+            }.value
+            for result in results {
+                guard let fileName = result.fileName else { continue }
+                missingAvatarFiles.remove(fileName)
+                created[result.index].avatarImageFileName = fileName
+                // Imported images are user-chosen on the source
+                // device; automatic fetching must not replace
+                // them (restore-auto in the edit sheet opts back).
+                created[result.index].avatarImageSource = .custom
+                writtenFiles.append(fileName)
+            }
         }
-        return created
+
+        // Commit with rebase: build the candidate from the
+        // memory that is current now (accounts may have been
+        // added/deleted during the avatar batch), allocate
+        // seqs from the current nextSeq, and retry on the
+        // rare divergence during the commit IO window.
+        var attempts = 0
+        while true {
+            attempts += 1
+            guard accounts.count + created.count
+                    <= AccountLimits.maxStoredAccounts else {
+                saveError = accountLimitMessage(
+                    importing: created.count
+                )
+                writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
+                return []
+            }
+            var seq = nextSeq
+            for index in created.indices {
+                created[index].seq = seq
+                if defaultNamedIndexes.contains(index) {
+                    created[index].name = defaultAccountName(
+                        index: Int(seq)
+                    )
+                    created[index].nameIsCustom = false
+                }
+                seq = min(seq + 1, Self.maxSeq)
+            }
+            let baseAccounts = accounts
+            let baseSelectedID = selectedAccountID
+            let baseNextSeq = nextSeq
+            let selection = selectedAccountID ?? created.first?.id
+            let result = await commitAsyncCandidate(
+                accounts: baseAccounts + created,
+                selectedID: selection,
+                nextSeq: seq,
+                baseAccounts: baseAccounts,
+                baseSelectedID: baseSelectedID,
+                baseNextSeq: baseNextSeq
+            )
+            switch result {
+            case .success:
+                return created
+            case .failed:
+                writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
+                return []
+            case .diverged:
+                if attempts < 3 { continue }
+                // Repeatedly diverged: the last IO may have
+                // landed the import on disk while memory
+                // moved on. Re-commit current memory (without
+                // the import) so disk and the reported
+                // failure agree, then clean up avatars.
+                _ = await commitAsyncCandidate(
+                    accounts: accounts,
+                    selectedID: selectedAccountID,
+                    nextSeq: nextSeq,
+                    baseAccounts: accounts,
+                    baseSelectedID: selectedAccountID,
+                    baseNextSeq: nextSeq
+                )
+                saveError = t("save_failed")
+                writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
+                return []
+            }
+        }
     }
 
     // MARK: - Work groups
@@ -2471,11 +2822,16 @@ final class AccountStore: ObservableObject {
         if let stored = record.invalidReason {
             return stored
         }
-        guard accounts.contains(where: { $0.id == record.accountID }) else {
+        // O(1) cache lookups (P2-2): this runs per record
+        // per WorkGroupDetailView body evaluation; the old
+        // linear scans were O(records x accounts + records
+        // x groups x members) on the main actor.
+        guard cachedAccountIDSet.contains(record.accountID) else {
             return .accountDeleted
         }
-        guard let group = workGroups.first(where: { $0.id == record.groupID }),
-              group.memberIDs.contains(record.accountID) else {
+        guard cachedGroupByID[record.groupID] != nil,
+              cachedGroupMemberIDs[record.groupID]?
+                  .contains(record.accountID) == true else {
             return .memberRemoved
         }
         if loginStates[record.accountID] == .loggedOut {

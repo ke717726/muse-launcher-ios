@@ -837,7 +837,10 @@ enum InjectedScripts {
             }
             if (dirty) break;
           }
-          if (dirty) schedule(4000);
+          if (dirty) {
+            narrowObserverIfHeaderAppeared();
+            schedule(4000);
+          }
         });
       }
       // Narrowed observation (57 P1-15): src-attribute
@@ -846,18 +849,37 @@ enum InjectedScripts {
       // watched only inside header/nav/banner roots;
       // childList on the document still catches a header
       // that mounts late.
+      var observingDocumentFallback = false;
       function observeHeaderRoots() {
-        observer.observe(document.documentElement, {
-          childList: true, subtree: true
-        });
+        // Narrowed to header roots (68 audit P2): the whole
+        // document subtree woke this observer on every
+        // streamed message mutation. Only while NO header
+        // root exists yet do we watch the document, and the
+        // first header sighting (scan/rearm) re-observes
+        // roots only.
         var roots = document.querySelectorAll(
           "header, nav, [role='banner']");
+        if (!roots.length) {
+          observingDocumentFallback = true;
+          observer.observe(document.documentElement, {
+            childList: true, subtree: true
+          });
+          return;
+        }
+        observingDocumentFallback = false;
         for (var r = 0; r < roots.length && r < 8; r++) {
           observer.observe(roots[r], {
             childList: true, subtree: true,
             attributes: true, attributeFilter: ["src"]
           });
         }
+      }
+      function narrowObserverIfHeaderAppeared() {
+        if (!observingDocumentFallback || !observer) return;
+        if (!document.querySelector(
+              "header, nav, [role='banner']")) return;
+        observer.disconnect();
+        observeHeaderRoots();
       }
       try {
         observer = makeObserver();
@@ -934,68 +956,68 @@ enum InjectedScripts {
     /// (61)): scoped CSS, settings-like routes only, removed
     /// on SPA navigation away. See the script body.
     static let generalPageFixScript = """
-(function () {
-  if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
-  if (window.__mlGeneralPageFix) return;
-  window.__mlGeneralPageFix = true;
-  function apply() {
-    var path = location.pathname || "";
-    var onSettings = /\\/(settings|account|profile)(\\/|$)/
-      .test(path);
-    var existing = document.getElementById(
-      "ml-general-page-fix");
-    if (!onSettings) {
-      if (existing) existing.remove();
-      return;
-    }
-    if (existing || !document.head) return;
-    var style = document.createElement("style");
-    style.id = "ml-general-page-fix";
-    // 1.5.7 (61): the settings/general page lays rows out
-    // for a wider viewport; at 393pt the label column kept
-    // its desktop min-width, so text truncated and painted
-    // over the control beside it. Let flex children shrink,
-    // wrap long labels instead of truncating them, and cap
-    // controls at the row width. Scoped to settings-like
-    // routes and narrow viewports only.
-    // 62: narrowed from main/main-* universals -- only the
-    // layout containers and text elements that actually
-    // truncate on this page are touched, so unrelated
-    // widgets (menus, toggles, avatars) keep their sizing.
-    style.textContent =
-      "@media (max-width: 560px) {"
-      + "body { overflow-x: hidden !important; }"
-      + "main, main div, main section, main form,"
-      + " main li, main label { min-width: 0 !important;"
-      + " box-sizing: border-box; }"
-      + "main p, main label, main li, main h1, main h2,"
-      + " main h3 { overflow-wrap: anywhere;"
-      + " white-space: normal; }"
-      + "main select, main input, main textarea,"
-      + " main button { max-width: 100% !important; }"
-      + "main p[class*='truncate' i],"
-      + " main span[class*='truncate' i],"
-      + " main label[class*='truncate' i],"
-      + " main li[class*='truncate' i] {"
-      + " white-space: normal !important;"
-      + " text-overflow: clip !important;"
-      + " overflow: visible !important; }"
-      + "}";
-    document.head.appendChild(style);
-  }
-  apply();
-  // SPA navigation into/out of settings re-evaluates the
-  // scope; no polling timer.
-  window.addEventListener("popstate", apply);
-  ["pushState", "replaceState"].forEach(function (name) {
-    var original = history[name];
-    history[name] = function () {
-      var result = original.apply(this, arguments);
-      setTimeout(apply, 0);
-      return result;
-    };
-  });
-})();
+    (function () {
+      if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
+      if (window.__mlGeneralPageFix) return;
+      window.__mlGeneralPageFix = true;
+      function apply() {
+        var path = location.pathname || "";
+        var onSettings = /\\/(settings|account|profile)(\\/|$)/
+          .test(path);
+        var existing = document.getElementById(
+          "ml-general-page-fix");
+        if (!onSettings) {
+          if (existing) existing.remove();
+          return;
+        }
+        if (existing || !document.head) return;
+        var style = document.createElement("style");
+        style.id = "ml-general-page-fix";
+        // 1.5.7 (61): the settings/general page lays rows out
+        // for a wider viewport; at 393pt the label column kept
+        // its desktop min-width, so text truncated and painted
+        // over the control beside it. Let flex children shrink,
+        // wrap long labels instead of truncating them, and cap
+        // controls at the row width. Scoped to settings-like
+        // routes and narrow viewports only.
+        // 62: narrowed from main/main-* universals -- only the
+        // layout containers and text elements that actually
+        // truncate on this page are touched, so unrelated
+        // widgets (menus, toggles, avatars) keep their sizing.
+        style.textContent =
+          "@media (max-width: 560px) {"
+          + "body { overflow-x: hidden !important; }"
+          + "main, main div, main section, main form,"
+          + " main li, main label { min-width: 0 !important;"
+          + " box-sizing: border-box; }"
+          + "main p, main label, main li, main h1, main h2,"
+          + " main h3 { overflow-wrap: anywhere;"
+          + " white-space: normal; }"
+          + "main select, main input, main textarea,"
+          + " main button { max-width: 100% !important; }"
+          + "main p[class*='truncate' i],"
+          + " main span[class*='truncate' i],"
+          + " main label[class*='truncate' i],"
+          + " main li[class*='truncate' i] {"
+          + " white-space: normal !important;"
+          + " text-overflow: clip !important;"
+          + " overflow: visible !important; }"
+          + "}";
+        document.head.appendChild(style);
+      }
+      apply();
+      // SPA navigation into/out of settings re-evaluates the
+      // scope; no polling timer.
+      window.addEventListener("popstate", apply);
+      ["pushState", "replaceState"].forEach(function (name) {
+        var original = history[name];
+        history[name] = function () {
+          var result = original.apply(this, arguments);
+          setTimeout(apply, 0);
+          return result;
+        };
+      });
+    })();
     """
 
     /// Undelivered-message resend guard (1.5.7 (62)).
@@ -1045,771 +1067,868 @@ enum InjectedScripts {
         let zhLiteral = literal(zhLabels)
         let enLiteral = literal(enLabels)
         return """
-(function () {
-  if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
-  if (window.__mlResendGuard) return;
-  window.__mlResendGuard = true;
-  var ZH = \(zhLiteral);
-  var EN = \(enLiteral);
-  // labels: [undelivered, resend, waitBeforeRetry, draftPresent, failedFinal]
-  var MAX_RETRIES = 3;
-  var AUTO_MAX = 2;
-  var CONFIRM_MS = 15000;
-  var MIN_INTERVAL_MS = 8000;
-  var pending = null;
-  var suppressCaptureUntil = 0;
+        (function () {
+          if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
+          if (window.__mlResendGuard) return;
+          window.__mlResendGuard = true;
+          var ZH = \(zhLiteral);
+          var EN = \(enLiteral);
+          // labels: [undelivered, resend, waitBeforeRetry, draftPresent, failedFinal]
+          var MAX_RETRIES = 3;
+          var AUTO_MAX = 2;
+          var CONFIRM_MS = 15000;
+          var MIN_INTERVAL_MS = 8000;
+          var pending = null;
+          var suppressCaptureUntil = 0;
+          // Capture budget (68): cached composer/send elements
+          // so a send capture never rescans the whole DOM.
+          var cachedComposer = null;
+          var cachedSendButton = null;
 
-  function labels() {
-    var lang = (document.documentElement.lang
-      || navigator.language || "").toLowerCase();
-    return lang.indexOf("zh") === 0 ? ZH : EN;
-  }
-  function norm(text) {
-    return (text || "").replace(/\\u00a0/g, " ")
-      .replace(/\\s+/g, " ").trim();
-  }
-  function isVisible(el) {
-    if (!el || !el.isConnected) return false;
-    var rects = el.getClientRects();
-    if (!rects || rects.length === 0) return false;
-    var style = window.getComputedStyle(el);
-    return style.display !== "none"
-      && style.visibility !== "hidden" && style.opacity !== "0";
-  }
-  function labelOf(el) {
-    var text = (el.getAttribute
-      && el.getAttribute("aria-label") || "").trim();
-    if (!text) {
-      text = (el.getAttribute
-        && el.getAttribute("title") || "").trim();
-    }
-    if (!text) text = (el.textContent || "").trim();
-    return text.replace(/\\s+/g, " ");
-  }
-  function composerEl() {
-    var candidates = document.querySelectorAll(
-      'textarea, [contenteditable="true"], [role="textbox"]');
-    for (var i = Math.min(candidates.length, 500) - 1;
-         i >= 0; i--) {
-      var el = candidates[i];
-      if (el.disabled || el.readOnly) continue;
-      if (!isVisible(el)) continue;
-      return el;
-    }
-    return null;
-  }
-  function composerText(el) {
-    if (!el) return "";
-    return el.tagName === "TEXTAREA" || el.tagName === "INPUT"
-      ? (el.value || "")
-      : (el.innerText || el.textContent || "");
-  }
-  function inComposerArea(el) {
-    var node = el;
-    while (node && node !== document.body) {
-      var hint = ((node.className
-        && node.className.baseVal !== undefined
-        ? node.className.baseVal : node.className) || "")
-        + " " + (node.getAttribute
-          && node.getAttribute("data-testid") || "");
-      if (/(composer|input-area)/i.test(hint)) return true;
-      node = node.parentElement;
-    }
-    return false;
-  }
-  // User-message nodes. Prefer author-scoped selectors; the
-  // generic message-item selector is only a fallback when the
-  // page exposes no author marking at all.
-  function userNodes() {
-    var scoped = document.querySelectorAll(
-      '[data-role="user"], [data-author="user"], '
-      + '[data-message-author-role="user"], '
-      + '[data-testid*="user-message" i], '
-      + '[data-testid*="message-user" i]');
-    if (scoped.length) return scoped;
-    return document.querySelectorAll(
-      '[data-message-item="true"], '
-      + '[data-testid*="message" i]');
-  }
-  function nodeKey(el) {
-    if (!el || !el.getAttribute) return "";
-    return el.getAttribute("data-message-id")
-      || el.getAttribute("data-id") || el.id || "";
-  }
-  // Baseline = identity of the user nodes (and their stable
-  // keys) that already existed before this send. A delivered
-  // message is a node that is NOT in that baseline -- count
-  // growth is not used: a virtualised list unmounts old
-  // identical messages (count flat, delivered message read as
-  // undelivered -> duplicate resend) and an optimistic echo
-  // grows the count before the server has accepted anything.
-  function snapshotBaseline() {
-    var nodes = new Set();
-    var keys = new Set();
-    var items = userNodes();
-    for (var i = 0; i < items.length && i < 2000; i++) {
-      nodes.add(items[i]);
-      var key = nodeKey(items[i]);
-      if (key) keys.add(key);
-    }
-    return { nodes: nodes, keys: keys };
-  }
-  function isNewNode(el) {
-    var key = nodeKey(el);
-    // A stable key decides even when the virtual list recycles
-    // the same element for the new message, and a remounted
-    // old message (new element, old key) is not new.
-    if (key) return !pending.baselineKeys.has(key);
-    return !pending.baselineNodes.has(el);
-  }
-  function textMatches(nodeText) {
-    if (!nodeText) return false;
-    if (nodeText === pending.norm) return true;
-    // Node carries extra chrome after the message (time,
-    // edited marker): prefix match with NO length window --
-    // the old +300 window rejected long chrome and read a
-    // delivered message as undelivered.
-    if (nodeText.indexOf(pending.norm) === 0) return true;
-    // Truncated rendering of a long message.
-    var bare = nodeText.replace(/(…|\\.\\.\\.)$/, "").trim();
-    return bare.length >= 40
-      && pending.norm.indexOf(bare) === 0;
-  }
-  function newUserNodeVisible() {
-    var items = userNodes();
-    for (var i = 0; i < items.length && i < 2000; i++) {
-      var el = items[i];
-      if (inComposerArea(el)) continue;
-      if (!isNewNode(el)) continue;
-      if (textMatches(norm(el.textContent || ""))) {
-        return true;
-      }
-    }
-    return false;
-  }
-  // Assistant-activity elements (stop button / aria-busy).
-  // Aria-label coarse screen first: no innerText/layout read
-  // for the hundreds of unrelated buttons on the page.
-  function activityElements() {
-    var found = [];
-    var busy = document.querySelectorAll(
-      'main [aria-busy="true"]');
-    for (var i = 0; i < busy.length && i < 50; i++) {
-      found.push(busy[i]);
-    }
-    var labelled = document.querySelectorAll(
-      'button[aria-label], [role="button"][aria-label], '
-      + 'button[title], [role="button"][title]');
-    for (var j = 0; j < labelled.length && j < 500; j++) {
-      var hint = (labelled[j].getAttribute("aria-label")
-        || labelled[j].getAttribute("title") || "").trim();
-      if (/^(stop|stop generating|停止|停止生成)$/i
-            .test(hint)) found.push(labelled[j]);
-    }
-    if (!found.length) {
-      var buttons = document.querySelectorAll(
-        'button, [role="button"]');
-      for (var k = 0; k < buttons.length && k < 500; k++) {
-        var text = (buttons[k].textContent || "")
-          .replace(/\\s+/g, " ").trim();
-        if (text.length <= 20
-            && /^(stop|stop generating|停止|停止生成)$/i
-                 .test(text)) found.push(buttons[k]);
-      }
-    }
-    return found;
-  }
-  function snapshotActivity() {
-    var set = new Set();
-    var els = activityElements();
-    for (var i = 0; i < els.length; i++) set.add(els[i]);
-    return set;
-  }
-  // Only activity that was NOT already running at capture
-  // counts: a previous reply still generating (stop button
-  // already visible) says nothing about this send.
-  function activityNew() {
-    var els = activityElements();
-    for (var i = 0; i < els.length; i++) {
-      if (!pending.baselineActivity.has(els[i])
-          && isVisible(els[i])) return true;
-    }
-    return false;
-  }
-  function failureVisible() {
-    var nodes = document.querySelectorAll(
-      '[role="alert"], [role="status"], '
-      + '[class*="toast" i], [class*="banner" i], '
-      + '[class*="error" i]');
-    for (var i = 0; i < nodes.length && i < 200; i++) {
-      var text = norm(nodes[i].textContent || "");
-      if (!text || text.length > 300) continue;
-      if (!/(未确认送达|未送达|发送失败|未能发送|消息发送失败|not delivered|failed to send|message failed|couldn'?t send|could not send|send failed)/i
-            .test(text)) continue;
-      if (isVisible(nodes[i])) return true;
-    }
-    return false;
-  }
-  // Strong delivery signal only: the composer cleared (or was
-  // replaced by a new draft) AND a baseline-new user node
-  // carries the text; or the composer was seen empty AND
-  // generation activity started that was not running at
-  // capture. An explicit failure marker for this attempt
-  // overrides both -- the optimistic echo of a failed send
-  // must not read as delivered.
-  function isDelivered() {
-    if (!pending) return false;
-    if (pending.explicitFailure) return false;
-    if (pending.composerCleared && newUserNodeVisible()) {
-      return true;
-    }
-    return pending.composerEmptied && activityNew();
-  }
-  function currentURL() {
-    return location.pathname + location.search;
-  }
-  // A first send from a new-conversation route navigates to
-  // the created conversation (/new or / -> /chat/<id>); that
-  // jump must not drop the confirmation watch. A provisional
-  // (id-less) capture URL may rebind ONCE per attempt, within
-  // 30s, to the conversation URL it lands on. A capture on a
-  // real conversation URL never rebinds, so switching threads
-  // still drops the record.
-  function isProvisionalURL(url) {
-    var path = url.split("?")[0];
-    return path === "/" || path === "/new"
-      || path === "/chat" || path === "/chat/"
-      || path === "/chat/new";
-  }
-  function urlBound() {
-    if (!pending) return false;
-    var url = currentURL();
-    if (url === pending.url) return true;
-    if (pending.provisional && !pending.rebound
-        && Date.now() - pending.capturedAt < 30000
-        && !isProvisionalURL(url)) {
-      pending.url = url;
-      pending.rebound = true;
-      pending.provisional = false;
-      return true;
-    }
-    return false;
-  }
-  function clearPending() {
-    if (!pending) return;
-    if (pending.timer) clearInterval(pending.timer);
-    if (pending.autoTimer) clearTimeout(pending.autoTimer);
-    if (pending.buttonHost
-        && pending.buttonHost.parentElement) {
-      pending.buttonHost.remove();
-    }
-    pending = null;
-  }
-  function showButton(noteIndex) {
-    if (!pending) return;
-    hideButton();
-    var text = labels();
-    var host = document.createElement("div");
-    host.id = "ml-resend-host";
-    host.style.cssText = "position:fixed;left:50%;"
-      + "transform:translateX(-50%);"
-      + "bottom:calc(104px + env(safe-area-inset-bottom,0px));"
-      + "z-index:2147483647;display:flex;align-items:center;"
-      + "gap:8px;background:rgba(28,28,30,0.94);color:#fff;"
-      + "border-radius:999px;padding:8px 8px 8px 16px;"
-      + "font-size:14px;line-height:1.3;"
-      + "box-shadow:0 6px 24px rgba(0,0,0,0.35);"
-      + "max-width:92vw;";
-    var label = document.createElement("span");
-    label.textContent = noteIndex != null
-      ? text[noteIndex] : text[0];
-    host.appendChild(label);
-    var exhausted = pending.attempts >= MAX_RETRIES;
-    var button = document.createElement("button");
-    button.type = "button";
-    button.textContent = exhausted
-      ? text[4]
-      : text[1] + " (" + pending.attempts + "/"
-        + MAX_RETRIES + ")";
-    button.disabled = exhausted;
-    button.style.cssText = "background:#fff;color:#111;"
-      + "border:0;border-radius:999px;padding:7px 14px;"
-      + "font-size:14px;font-weight:600;"
-      + (exhausted ? "opacity:0.55;" : "");
-    button.addEventListener("click", function () {
-      retry(false);
-    });
-    host.appendChild(button);
-    var dismiss = document.createElement("button");
-    dismiss.type = "button";
-    dismiss.textContent = "×";
-    dismiss.setAttribute("aria-label", "Dismiss");
-    dismiss.style.cssText = "background:transparent;"
-      + "color:#fff;border:0;font-size:18px;"
-      + "padding:2px 8px 2px 2px;";
-    dismiss.addEventListener("click", function () {
-      clearPending();
-    });
-    host.appendChild(dismiss);
-    document.body.appendChild(host);
-    pending.buttonHost = host;
-  }
-  function hideButton() {
-    if (pending && pending.buttonHost
-        && pending.buttonHost.parentElement) {
-      pending.buttonHost.remove();
-    }
-    if (pending) pending.buttonHost = null;
-    var stale = document.getElementById("ml-resend-host");
-    if (stale) stale.remove();
-  }
-  function scheduleAutoRetry() {
-    if (!pending) return;
-    if (pending.autoAttempts >= AUTO_MAX) return;
-    if (pending.attempts >= MAX_RETRIES) return;
-    if (pending.autoTimer) clearTimeout(pending.autoTimer);
-    // Backoff: first auto retry after 5s, second after 15s,
-    // and never sooner than MIN_INTERVAL after the last try.
-    var backoff = pending.autoAttempts === 0 ? 5000 : 15000;
-    var wait = Math.max(backoff,
-      pending.lastAttemptAt + MIN_INTERVAL_MS - Date.now());
-    pending.autoTimer = setTimeout(function () {
-      if (!pending) return;
-      pending.autoTimer = null;
-      // Page hidden when the retry comes due: do not drop it
-      // silently -- park it and run on return to visible
-      // (visibilitychange handler below).
-      if (document.visibilityState !== "visible") {
-        pending.autoRetryDue = true;
-        return;
-      }
-      retry(true);
-    }, wait);
-  }
-  function markFailed(explicit) {
-    if (!pending || pending.state === "failed") return;
-    pending.state = "failed";
-    if (explicit) pending.explicitFailure = true;
-    // Stop the 700ms full-DOM confirm scan once failed: the
-    // button (and any scheduled auto-retry) is the state now,
-    // and retry() re-checks delivery at the last moment. The
-    // scan used to run forever behind the button, janking
-    // typing in the next draft.
-    if (pending.timer) {
-      clearInterval(pending.timer);
-      pending.timer = null;
-    }
-    showButton(null);
-    // Auto-retry only on an explicit failure marker. A pure
-    // confirmation timeout may be a slow network with the
-    // original still in flight, so that path is manual-only
-    // (the button above) -- resending then could duplicate.
-    if (explicit) scheduleAutoRetry();
-  }
-  function updateComposerFlags(preReadDraft) {
-    var composer = composerEl();
-    if (!composer) return;
-    // preReadDraft (66): the confirm tick already read
-    // the composer once; innerText forces layout, so no
-    // caller may read it again in the same tick.
-    var draft = preReadDraft != null
-      ? preReadDraft : norm(composerText(composer));
-    if (!draft) {
-      pending.composerEmptied = true;
-      pending.composerCleared = true;
-    } else if (draft !== pending.norm) {
-      // A different draft means the sent text left the
-      // composer; only the new-node half of the strong
-      // signal may confirm from here, never activity alone.
-      pending.composerCleared = true;
-    }
-  }
-  function startConfirmWatch() {
-    if (!pending) return;
-    if (pending.timer) clearInterval(pending.timer);
-    var deadline = Date.now() + CONFIRM_MS;
-    var tick = 0;
-    pending.timer = setInterval(function () {
-      if (!pending) return;
-      tick++;
-      if (!urlBound()) {
-        // Conversation switched: this record belongs to the
-        // old thread (and, across accounts, to another web
-        // view's document entirely -- state is memory-only,
-        // never persisted or shared).
-        clearPending();
-        return;
-      }
-      // Hidden page: no DOM scans at all. The wall-clock
-      // deadline is re-evaluated on the first visible tick.
-      // Expired while hidden (66): a waiting record five
-      // minutes past its deadline is stale -- the send
-      // long since resolved one way or the other -- so
-      // clean it up instead of waking every 700ms in a
-      // hidden page forever. A failed record (button /
-      // parked auto-retry) is never expired here.
-      if (document.visibilityState !== "visible") {
-        if (pending.state === "waiting"
-            && Date.now() > deadline + 300000) {
-          clearPending();
-        }
-        return;
-      }
-      // Typing the next draft (or IME composition): scan at
-      // most every ~2.8s instead of every 700ms, so the
-      // confirm watch never janks the keyboard. The
-      // throttle decision reads NO text (66): a focused
-      // editable is enough to throttle; the old check read
-      // innerText twice per tick just to decide to skip.
-      // Delivery/failure detection still runs on every
-      // fourth tick, well inside the confirm deadline.
-      var ime = window.__mlIME;
-      if (ime && ime.composing) return;
-      var active = document.activeElement;
-      if (active && (active.isContentEditable
-            || active.tagName === "TEXTAREA"
-            || active.tagName === "INPUT")
-          && tick % 4 !== 0) return;
-      // One composer read per scan tick, reused for the
-      // flags and the exact-text check below (66).
-      var tickComposer = composerEl();
-      var tickDraft = tickComposer
-        ? norm(composerText(tickComposer)) : null;
-      updateComposerFlags(tickDraft);
-      // Failure marker FIRST, before any delivered check: an
-      // optimistic echo + spinner render ahead of the failure
-      // toast, and confirming on them dropped the resend.
-      // A marker already showing at capture (stale toast from
-      // an earlier send, or the previous attempt's) is not
-      // armed until it has cleared once.
-      var failed = failureVisible();
-      if (!failed) pending.failureArmed = true;
-      if (pending.state === "waiting" && failed
-          && pending.failureArmed) {
-        markFailed(true);
-        return;
-      }
-      if (isDelivered()) {
-        // Require the strong signal to persist across two
-        // ticks (~1.4s) with no failure marker, so a marker
-        // landing a beat after the optimistic echo still wins.
-        if (!pending.candidateSince) {
-          pending.candidateSince = Date.now();
-        } else if (Date.now() - pending.candidateSince
-                   >= 1400) {
-          clearPending();
-          return;
-        }
-      } else {
-        pending.candidateSince = 0;
-        // Composer still holds the exact text seconds after
-        // capture: the Enter/click never actually sent (Enter
-        // inserted a newline, send was blocked). The text is
-        // still in front of the user; drop the guard quietly
-        // instead of raising a false undelivered button.
-        if (!pending.composerCleared && tickComposer
-            && tickDraft === pending.norm
-            && Date.now() - pending.capturedAt > 4000) {
-          clearPending();
-          return;
-        }
-      }
-      if (pending.state === "waiting"
-          && Date.now() > deadline) {
-        if (pending.candidateSince) {
-          clearPending();
-        } else {
-          markFailed(false);
-        }
-      }
-    }, 700);
-  }
-  function findSendButton(composer) {
-    var scope = composer;
-    for (var up = 0; up < 8 && scope.parentElement; up++) {
-      scope = scope.parentElement;
-      var buttons = scope.querySelectorAll(
-        'button, [role="button"]');
-      for (var i = Math.min(buttons.length, 500) - 1;
-           i >= 0; i--) {
-        var button = buttons[i];
-        if (!/^(send|send message|submit|发送|发送消息)$/i
-              .test(labelOf(button))) continue;
-        if (!isVisible(button)) continue;
-        if (button.disabled
-            || button.getAttribute("aria-disabled")
-              === "true") continue;
-        return button;
-      }
-    }
-    return null;
-  }
-  function fillComposer(composer, text) {
-    composer.focus();
-    if (composer.tagName === "TEXTAREA"
-        || composer.tagName === "INPUT") {
-      var prototype = composer.tagName === "TEXTAREA"
-        ? window.HTMLTextAreaElement.prototype
-        : window.HTMLInputElement.prototype;
-      var descriptor = Object.getOwnPropertyDescriptor(
-        prototype, "value");
-      if (descriptor && descriptor.set) {
-        descriptor.set.call(composer, text);
-      } else {
-        composer.value = text;
-      }
-      composer.dispatchEvent(
-        new Event("input", { bubbles: true }));
-      composer.dispatchEvent(
-        new Event("change", { bubbles: true }));
-    } else {
-      var selection = window.getSelection();
-      if (selection) {
-        var range = document.createRange();
-        range.selectNodeContents(composer);
-        range.collapse(false);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-      if (!document.execCommand("insertText", false, text)) {
-        composer.textContent = text;
-      }
-      composer.dispatchEvent(
-        new InputEvent("input", { bubbles: true }));
-    }
-    return norm(composerText(composer)) === norm(text);
-  }
-  function retry(isAuto) {
-    if (!pending || pending.retrying) return;
-    if (!urlBound()) {
-      clearPending();
-      return;
-    }
-    if (pending.attempts >= MAX_RETRIES) {
-      showButton(null);
-      return;
-    }
-    var wait = pending.lastAttemptAt + MIN_INTERVAL_MS
-      - Date.now();
-    if (wait > 0) {
-      if (isAuto) {
-        // Defer, never drop, an auto-retry that came due
-        // inside the minimum interval.
-        if (pending.autoTimer) {
-          clearTimeout(pending.autoTimer);
-        }
-        pending.autoTimer = setTimeout(function () {
-          if (!pending) return;
-          pending.autoTimer = null;
-          if (document.visibilityState !== "visible") {
-            pending.autoRetryDue = true;
-            return;
+          function labels() {
+            var lang = (document.documentElement.lang
+              || navigator.language || "").toLowerCase();
+            return lang.indexOf("zh") === 0 ? ZH : EN;
           }
-          retry(true);
-        }, wait);
-      } else {
-        // Label index 2 is the wait wording ("please wait
-        // before retrying"), not "resending" -- nothing has
-        // been resent yet at this point.
-        showButton(2);
-        setTimeout(function () {
-          if (pending && pending.state === "failed") {
+          function norm(text) {
+            return (text || "").replace(/\\u00a0/g, " ")
+              .replace(/\\s+/g, " ").trim();
+          }
+          function isVisible(el) {
+            if (!el || !el.isConnected) return false;
+            var rects = el.getClientRects();
+            if (!rects || rects.length === 0) return false;
+            var style = window.getComputedStyle(el);
+            return style.display !== "none"
+              && style.visibility !== "hidden" && style.opacity !== "0";
+          }
+          function labelOf(el) {
+            var text = (el.getAttribute
+              && el.getAttribute("aria-label") || "").trim();
+            if (!text) {
+              text = (el.getAttribute
+                && el.getAttribute("title") || "").trim();
+            }
+            if (!text) text = (el.textContent || "").trim();
+            return text.replace(/\\s+/g, " ");
+          }
+          function composerEl() {
+            if (cachedComposer && cachedComposer.isConnected
+                && !cachedComposer.disabled
+                && !cachedComposer.readOnly
+                && isVisible(cachedComposer)) {
+              return cachedComposer;
+            }
+            cachedComposer = null;
+            var candidates = document.querySelectorAll(
+              'textarea, [contenteditable="true"], [role="textbox"]');
+            // Budget: only the last 50 editables are examined;
+            // the composer is the last visible one in practice.
+            var floor = Math.max(0, candidates.length - 50);
+            for (var i = candidates.length - 1; i >= floor; i--) {
+              var el = candidates[i];
+              if (el.disabled || el.readOnly) continue;
+              if (!isVisible(el)) continue;
+              cachedComposer = el;
+              return el;
+            }
+            return null;
+          }
+          function composerText(el) {
+            if (!el) return "";
+            return el.tagName === "TEXTAREA" || el.tagName === "INPUT"
+              ? (el.value || "")
+              : (el.innerText || el.textContent || "");
+          }
+          function inComposerArea(el) {
+            var node = el;
+            while (node && node !== document.body) {
+              var hint = ((node.className
+                && node.className.baseVal !== undefined
+                ? node.className.baseVal : node.className) || "")
+                + " " + (node.getAttribute
+                  && node.getAttribute("data-testid") || "");
+              if (/(composer|input-area)/i.test(hint)) return true;
+              node = node.parentElement;
+            }
+            return false;
+          }
+          // User-message nodes. Prefer author-scoped selectors; the
+          // generic message-item selector is only a fallback when the
+          // page exposes no author marking at all.
+          function userNodes() {
+            var scoped = document.querySelectorAll(
+              '[data-role="user"], [data-author="user"], '
+              + '[data-message-author-role="user"], '
+              + '[data-testid*="user-message" i], '
+              + '[data-testid*="message-user" i]');
+            if (scoped.length) return scoped;
+            return document.querySelectorAll(
+              '[data-message-item="true"], '
+              + '[data-testid*="message" i]');
+          }
+          function nodeKey(el) {
+            if (!el || !el.getAttribute) return "";
+            return el.getAttribute("data-message-id")
+              || el.getAttribute("data-id") || el.id || "";
+          }
+          // Baseline = identity of the user nodes (and their stable
+          // keys) that already existed before this send. A delivered
+          // message is a node that is NOT in that baseline -- count
+          // growth is not used: a virtualised list unmounts old
+          // identical messages (count flat, delivered message read as
+          // undelivered -> duplicate resend) and an optimistic echo
+          // grows the count before the server has accepted anything.
+          function snapshotBaseline() {
+            var nodes = new Set();
+            var keys = new Set();
+            var items = userNodes();
+            // Budget (68): baseline is only the last 20 user
+            // nodes; a delivered message lands at the end, and
+            // newUserNodeVisible scans the same tail window so
+            // an older identical message can never confirm.
+            var start = Math.max(0, items.length - 20);
+            for (var i = start; i < items.length; i++) {
+              nodes.add(items[i]);
+              var key = nodeKey(items[i]);
+              if (key) keys.add(key);
+            }
+            return { nodes: nodes, keys: keys };
+          }
+          function isNewNode(el) {
+            var key = nodeKey(el);
+            // A stable key decides even when the virtual list recycles
+            // the same element for the new message, and a remounted
+            // old message (new element, old key) is not new.
+            if (key) return !pending.baselineKeys.has(key);
+            return !pending.baselineNodes.has(el);
+          }
+          function textMatches(nodeText) {
+            if (!nodeText) return false;
+            if (nodeText === pending.norm) return true;
+            // Node carries extra chrome after the message (time,
+            // edited marker): prefix match with NO length window --
+            // the old +300 window rejected long chrome and read a
+            // delivered message as undelivered.
+            if (nodeText.indexOf(pending.norm) === 0) return true;
+            // Truncated rendering of a long message.
+            var bare = nodeText.replace(/(…|\\.\\.\\.)$/, "").trim();
+            return bare.length >= 40
+              && pending.norm.indexOf(bare) === 0;
+          }
+          function matchingNewNodes() {
+            var found = [];
+            var items = userNodes();
+            var start = Math.max(0, items.length - 20);
+            for (var i = start; i < items.length; i++) {
+              var el = items[i];
+              if (inComposerArea(el)) continue;
+              if (!isNewNode(el)) continue;
+              if (textMatches(norm(el.textContent || ""))) {
+                found.push(el);
+              }
+            }
+            return found;
+          }
+          function newUserNodeVisible() {
+            return matchingNewNodes().length > 0;
+          }
+          // Explicit-failure latch release (68 audit P1-3):
+          // the optimistic echo present when failure was marked
+          // is snapshotted; a DIFFERENT baseline-new matching
+          // node appearing before the retry means the send
+          // actually landed late -- clear the failure and
+          // cancel the retry instead of duplicating it.
+          function snapshotFailureEcho() {
+            if (!pending) return;
+            pending.failureEchoNodes = new Set(
+              matchingNewNodes());
+            pending.failureEchoKeys = new Set();
+            pending.failureEchoNodes.forEach(function (el) {
+              var key = nodeKey(el);
+              if (key) pending.failureEchoKeys.add(key);
+            });
+          }
+          function deliveredAfterFailure() {
+            if (!pending || !pending.explicitFailure) return false;
+            var nodes = matchingNewNodes();
+            for (var i = 0; i < nodes.length; i++) {
+              var key = nodeKey(nodes[i]);
+              if (key && pending.failureEchoKeys
+                  && pending.failureEchoKeys.has(key)) continue;
+              if (pending.failureEchoNodes
+                  && pending.failureEchoNodes.has(nodes[i])) {
+                continue;
+              }
+              return true;
+            }
+            return false;
+          }
+          // Assistant-activity elements (stop button / aria-busy).
+          // Aria-label coarse screen first: no innerText/layout read
+          // for the hundreds of unrelated buttons on the page.
+          function activityElements() {
+            var found = [];
+            var busy = document.querySelectorAll(
+              'main [aria-busy="true"]');
+            for (var i = 0; i < busy.length && i < 50; i++) {
+              found.push(busy[i]);
+            }
+            var labelled = document.querySelectorAll(
+              'button[aria-label], [role="button"][aria-label], '
+              + 'button[title], [role="button"][title]');
+            // Budget (68): last 50 labelled buttons only; the
+            // stop control sits by the composer at the end.
+            var labelledFloor = Math.max(0, labelled.length - 50);
+            for (var j = labelled.length - 1;
+                 j >= labelledFloor; j--) {
+              var hint = (labelled[j].getAttribute("aria-label")
+                || labelled[j].getAttribute("title") || "").trim();
+              if (/^(stop|stop generating|停止|停止生成)$/i
+                    .test(hint)) found.push(labelled[j]);
+            }
+            if (!found.length) {
+              var buttons = document.querySelectorAll(
+                'button, [role="button"]');
+              var buttonFloor = Math.max(0, buttons.length - 50);
+              for (var k = buttons.length - 1;
+                   k >= buttonFloor; k--) {
+                var text = (buttons[k].textContent || "")
+                  .replace(/\\s+/g, " ").trim();
+                if (text.length <= 20
+                    && /^(stop|stop generating|停止|停止生成)$/i
+                         .test(text)) found.push(buttons[k]);
+              }
+            }
+            return found;
+          }
+          function snapshotActivity() {
+            var set = new Set();
+            var els = activityElements();
+            for (var i = 0; i < els.length; i++) set.add(els[i]);
+            return set;
+          }
+          // Only activity that was NOT already running at capture
+          // counts: a previous reply still generating (stop button
+          // already visible) says nothing about this send.
+          function activityNew() {
+            var els = activityElements();
+            for (var i = 0; i < els.length; i++) {
+              if (!pending.baselineActivity.has(els[i])
+                  && isVisible(els[i])) return true;
+            }
+            return false;
+          }
+          function failureVisible() {
+            // Budget (68): [role=alert] only, last 20. The old
+            // toast/banner/error class sweep matched hundreds
+            // of streaming nodes per tick.
+            var nodes = document.querySelectorAll(
+              '[role="alert"]');
+            var start = Math.max(0, nodes.length - 20);
+            for (var i = start; i < nodes.length; i++) {
+              var text = norm(nodes[i].textContent || "");
+              if (!text || text.length > 300) continue;
+              if (!/(未确认送达|未送达|发送失败|未能发送|消息发送失败|not delivered|failed to send|message failed|couldn'?t send|could not send|send failed)/i
+                    .test(text)) continue;
+              if (isVisible(nodes[i])) return true;
+            }
+            return false;
+          }
+          // Strong delivery signal only: the composer cleared (or was
+          // replaced by a new draft) AND a baseline-new user node
+          // carries the text; or the composer was seen empty AND
+          // generation activity started that was not running at
+          // capture. An explicit failure marker for this attempt
+          // overrides both -- the optimistic echo of a failed send
+          // must not read as delivered.
+          function isDelivered() {
+            if (!pending) return false;
+            if (pending.explicitFailure) return false;
+            if (pending.composerCleared && newUserNodeVisible()) {
+              return true;
+            }
+            return pending.composerEmptied && activityNew();
+          }
+          function currentURL() {
+            return location.pathname + location.search;
+          }
+          // A first send from a new-conversation route navigates to
+          // the created conversation (/new or / -> /chat/<id>); that
+          // jump must not drop the confirmation watch. A provisional
+          // (id-less) capture URL may rebind ONCE per attempt, within
+          // 30s, to the conversation URL it lands on. A capture on a
+          // real conversation URL never rebinds, so switching threads
+          // still drops the record.
+          function isProvisionalURL(url) {
+            var path = url.split("?")[0];
+            return path === "/" || path === "/new"
+              || path === "/chat" || path === "/chat/"
+              || path === "/chat/new";
+          }
+          function urlBound() {
+            if (!pending) return false;
+            var url = currentURL();
+            if (url === pending.url) return true;
+            if (pending.provisional && !pending.rebound
+                && Date.now() - pending.capturedAt < 30000
+                && !isProvisionalURL(url)) {
+              pending.url = url;
+              pending.rebound = true;
+              pending.provisional = false;
+              return true;
+            }
+            return false;
+          }
+          function clearPending() {
+            if (!pending) return;
+            if (pending.timer) clearInterval(pending.timer);
+            if (pending.autoTimer) clearTimeout(pending.autoTimer);
+            if (pending.buttonHost
+                && pending.buttonHost.parentElement) {
+              pending.buttonHost.remove();
+            }
+            pending = null;
+          }
+          function showButton(noteIndex) {
+            if (!pending) return;
+            hideButton();
+            var text = labels();
+            var host = document.createElement("div");
+            host.id = "ml-resend-host";
+            host.style.cssText = "position:fixed;left:50%;"
+              + "transform:translateX(-50%);"
+              + "bottom:calc(104px + env(safe-area-inset-bottom,0px));"
+              + "z-index:2147483647;display:flex;align-items:center;"
+              + "gap:8px;background:rgba(28,28,30,0.94);color:#fff;"
+              + "border-radius:999px;padding:8px 8px 8px 16px;"
+              + "font-size:14px;line-height:1.3;"
+              + "box-shadow:0 6px 24px rgba(0,0,0,0.35);"
+              + "max-width:92vw;";
+            var label = document.createElement("span");
+            label.textContent = noteIndex != null
+              ? text[noteIndex] : text[0];
+            host.appendChild(label);
+            var exhausted = pending.attempts >= MAX_RETRIES;
+            var button = document.createElement("button");
+            button.type = "button";
+            button.textContent = exhausted
+              ? text[4]
+              : text[1] + " (" + pending.attempts + "/"
+                + MAX_RETRIES + ")";
+            button.disabled = exhausted;
+            button.style.cssText = "background:#fff;color:#111;"
+              + "border:0;border-radius:999px;padding:7px 14px;"
+              + "font-size:14px;font-weight:600;"
+              + (exhausted ? "opacity:0.55;" : "");
+            button.addEventListener("click", function () {
+              retry(false);
+            });
+            host.appendChild(button);
+            var dismiss = document.createElement("button");
+            dismiss.type = "button";
+            dismiss.textContent = "×";
+            dismiss.setAttribute("aria-label", "Dismiss");
+            dismiss.style.cssText = "background:transparent;"
+              + "color:#fff;border:0;font-size:18px;"
+              + "padding:2px 8px 2px 2px;";
+            dismiss.addEventListener("click", function () {
+              clearPending();
+            });
+            host.appendChild(dismiss);
+            document.body.appendChild(host);
+            pending.buttonHost = host;
+          }
+          function hideButton() {
+            if (pending && pending.buttonHost
+                && pending.buttonHost.parentElement) {
+              pending.buttonHost.remove();
+            }
+            if (pending) pending.buttonHost = null;
+            var stale = document.getElementById("ml-resend-host");
+            if (stale) stale.remove();
+          }
+          function scheduleAutoRetry() {
+            if (!pending) return;
+            if (pending.autoAttempts >= AUTO_MAX) return;
+            if (pending.attempts >= MAX_RETRIES) return;
+            if (pending.autoTimer) clearTimeout(pending.autoTimer);
+            // Backoff: first auto retry after 5s, second after 15s,
+            // and never sooner than MIN_INTERVAL after the last try.
+            var backoff = pending.autoAttempts === 0 ? 5000 : 15000;
+            var wait = Math.max(backoff,
+              pending.lastAttemptAt + MIN_INTERVAL_MS - Date.now());
+            pending.autoTimer = setTimeout(function () {
+              if (!pending) return;
+              pending.autoTimer = null;
+              // Page hidden when the retry comes due: do not drop it
+              // silently -- park it and run on return to visible
+              // (visibilitychange handler below).
+              if (document.visibilityState !== "visible") {
+                pending.autoRetryDue = true;
+                return;
+              }
+              retry(true);
+            }, wait);
+          }
+          function markFailed(explicit) {
+            if (!pending || pending.state === "failed") return;
+            pending.state = "failed";
+            if (explicit) {
+              pending.explicitFailure = true;
+              snapshotFailureEcho();
+            }
+            // Stop the 700ms full-DOM confirm scan once failed: the
+            // button (and any scheduled auto-retry) is the state now,
+            // and retry() re-checks delivery at the last moment. The
+            // scan used to run forever behind the button, janking
+            // typing in the next draft.
+            if (pending.timer) {
+              clearInterval(pending.timer);
+              pending.timer = null;
+            }
             showButton(null);
+            // Auto-retry only on an explicit failure marker. A pure
+            // confirmation timeout may be a slow network with the
+            // original still in flight, so that path is manual-only
+            // (the button above) -- resending then could duplicate.
+            if (explicit) scheduleAutoRetry();
           }
-        }, wait);
-      }
-      return;
-    }
-    // Final anti-duplicate gate, checked at the last moment:
-    // if the message has landed since the failure marker,
-    // never send it again. (An explicit failure for this
-    // attempt overrides the optimistic echo inside
-    // isDelivered, so a genuinely failed send can resend.)
-    updateComposerFlags();
-    if (!pending.explicitFailure && failureVisible()) {
-      pending.explicitFailure = true;
-    }
-    if (isDelivered()) {
-      clearPending();
-      return;
-    }
-    var composer = composerEl();
-    if (!composer) {
-      if (!isAuto) showButton(null);
-      return;
-    }
-    var draft = norm(composerText(composer));
-    if (draft && draft !== pending.norm) {
-      // Never overwrite or piggyback on a new draft.
-      showButton(3);
-      return;
-    }
-    pending.retrying = true;
-    var record = pending;
-    var filled = draft === pending.norm
-      || fillComposer(composer, pending.text);
-    if (!filled) {
-      pending.retrying = false;
-      showButton(null);
-      return;
-    }
-    // The send button often stays disabled for a beat after
-    // a programmatic fill (framework state catching up);
-    // clicking immediately -- or giving up -- lost the
-    // retry. Poll briefly for an enabled button, re-checking
-    // the draft and delivery before the actual click.
-    var waitDeadline = Date.now() + 3000;
-    (function awaitSendButton() {
-      if (pending !== record) return;
-      var current = composerEl();
-      var sendButton = current
-        ? findSendButton(current) : null;
-      if (!sendButton && Date.now() < waitDeadline) {
-        setTimeout(awaitSendButton, 250);
-        return;
-      }
-      record.retrying = false;
-      if (!current || !sendButton) {
-        showButton(null);
-        return;
-      }
-      if (norm(composerText(current)) !== record.norm) {
-        showButton(3);
-        return;
-      }
-      if (isDelivered()) {
-        clearPending();
-        return;
-      }
-      if (isAuto) record.autoAttempts++;
-      record.attempts++;
-      record.lastAttemptAt = Date.now();
-      record.capturedAt = Date.now();
-      record.state = "waiting";
-      record.explicitFailure = false;
-      record.autoRetryDue = false;
-      record.candidateSince = 0;
-      record.composerCleared = false;
-      record.composerEmptied = false;
-      record.rebound = false;
-      record.provisional = isProvisionalURL(record.url);
-      // Fresh baseline for this attempt: the failed attempt's
-      // optimistic node is already in the DOM and must not
-      // confirm (or block) the retry.
-      var baseline = snapshotBaseline();
-      record.baselineNodes = baseline.nodes;
-      record.baselineKeys = baseline.keys;
-      record.baselineActivity = snapshotActivity();
-      record.failureArmed = !failureVisible();
-      hideButton();
-      // Our own click must not be captured as a fresh send.
-      suppressCaptureUntil = Date.now() + 1500;
-      sendButton.click();
-      startConfirmWatch();
-    })();
-  }
-  function captureSend() {
-    if (Date.now() < suppressCaptureUntil) return;
-    var ime = window.__mlIME;
-    if (ime && ime.composing) return;
-    var composer = composerEl();
-    if (!composer) return;
-    var text = composerText(composer);
-    var normText = norm(text);
-    if (!normText || normText.length > 50000) return;
-    // Workflow sends verify/retry in the native engine;
-    // never double-manage them here.
-    if (normText.indexOf("[ML-WORKFLOW]") > -1) return;
-    clearPending();
-    var baseline = snapshotBaseline();
-    pending = {
-      text: text,
-      norm: normText,
-      baselineNodes: baseline.nodes,
-      baselineKeys: baseline.keys,
-      baselineActivity: snapshotActivity(),
-      url: currentURL(),
-      provisional: isProvisionalURL(currentURL()),
-      rebound: false,
-      attempts: 0,
-      autoAttempts: 0,
-      lastAttemptAt: Date.now(),
-      capturedAt: Date.now(),
-      state: "waiting",
-      explicitFailure: false,
-      failureArmed: !failureVisible(),
-      composerCleared: false,
-      composerEmptied: false,
-      candidateSince: 0,
-      autoRetryDue: false,
-      retrying: false,
-      timer: null,
-      autoTimer: null,
-      buttonHost: null
-    };
-    startConfirmWatch();
-  }
-  // An auto-retry that came due while the page was hidden
-  // runs as soon as the page is visible again.
-  document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState !== "visible") return;
-    if (pending && pending.autoRetryDue
-        && pending.state === "failed") {
-      pending.autoRetryDue = false;
-      retry(true);
-    }
-  });
-  document.addEventListener("click", function (event) {
-    var target = event.target;
-    if (!target || !target.closest) return;
-    if (target.closest("#ml-resend-host")) return;
-    var button = target.closest('button, [role="button"]');
-    if (!button) return;
-    // A disabled send button sends nothing; capturing it
-    // would raise a false undelivered button.
-    if (button.disabled
-        || button.getAttribute("aria-disabled") === "true") {
-      return;
-    }
-    if (!/^(send|send message|submit|发送|发送消息)$/i
-          .test(labelOf(button))) return;
-    captureSend();
-  }, true);
-  document.addEventListener("keydown", function (event) {
-    if (event.key !== "Enter" || event.shiftKey
-        || event.isComposing) return;
-    var composer = composerEl();
-    if (!composer) return;
-    var active = document.activeElement;
-    if (active !== composer
-        && !(active && composer.contains(active))) return;
-    // Enter only sends when a send control is actually
-    // enabled; with a disabled send button it is a newline
-    // or a no-op, not a send to guard. (No send button found
-    // at all keeps the capture: some layouts send on Enter
-    // without rendering one. The watch also drops the record
-    // if the composer never clears.)
-    var scope = composer;
-    var sawSend = false;
-    var sawEnabled = false;
-    for (var up = 0; up < 8 && scope.parentElement
-         && !sawEnabled; up++) {
-      scope = scope.parentElement;
-      var buttons = scope.querySelectorAll(
-        'button, [role="button"]');
-      for (var i = 0; i < buttons.length && i < 500; i++) {
-        if (!/^(send|send message|submit|发送|发送消息)$/i
-              .test(labelOf(buttons[i]))) continue;
-        sawSend = true;
-        if (!buttons[i].disabled
-            && buttons[i].getAttribute("aria-disabled")
-              !== "true") sawEnabled = true;
-      }
-    }
-    if (sawSend && !sawEnabled) return;
-    captureSend();
-  }, true);
-})();
+          function updateComposerFlags(preReadDraft) {
+            var composer = composerEl();
+            if (!composer) return;
+            // preReadDraft (66): the confirm tick already read
+            // the composer once; innerText forces layout, so no
+            // caller may read it again in the same tick.
+            var draft = preReadDraft != null
+              ? preReadDraft : norm(composerText(composer));
+            if (!draft) {
+              pending.composerEmptied = true;
+              pending.composerCleared = true;
+            } else if (draft !== pending.norm) {
+              // A different draft means the sent text left the
+              // composer; only the new-node half of the strong
+              // signal may confirm from here, never activity alone.
+              pending.composerCleared = true;
+            }
+          }
+          function startConfirmWatch() {
+            if (!pending) return;
+            if (pending.timer) clearInterval(pending.timer);
+            var deadline = Date.now() + CONFIRM_MS;
+            var tick = 0;
+            pending.timer = setInterval(function () {
+              if (!pending) return;
+              tick++;
+              if (!urlBound()) {
+                // Conversation switched: this record belongs to the
+                // old thread (and, across accounts, to another web
+                // view's document entirely -- state is memory-only,
+                // never persisted or shared).
+                clearPending();
+                return;
+              }
+              // Hidden page: no DOM scans at all. The wall-clock
+              // deadline is re-evaluated on the first visible tick.
+              // Expired while hidden (66): a waiting record five
+              // minutes past its deadline is stale -- the send
+              // long since resolved one way or the other -- so
+              // clean it up instead of waking every 700ms in a
+              // hidden page forever. A failed record (button /
+              // parked auto-retry) is never expired here.
+              if (document.visibilityState !== "visible") {
+                if (pending.state === "waiting"
+                    && Date.now() > deadline + 300000) {
+                  clearPending();
+                }
+                return;
+              }
+              // Typing the next draft (or IME composition): scan at
+              // most every ~2.8s instead of every 700ms, so the
+              // confirm watch never janks the keyboard. The
+              // throttle decision reads NO text (66): a focused
+              // editable is enough to throttle; the old check read
+              // innerText twice per tick just to decide to skip.
+              // Delivery/failure detection still runs on every
+              // fourth tick, well inside the confirm deadline.
+              var ime = window.__mlIME;
+              if (ime && ime.composing) return;
+              var active = document.activeElement;
+              if (active && (active.isContentEditable
+                    || active.tagName === "TEXTAREA"
+                    || active.tagName === "INPUT")
+                  && tick % 4 !== 0) return;
+              // One composer read per scan tick, reused for the
+              // flags and the exact-text check below (66).
+              var tickComposer = composerEl();
+              var tickDraft = tickComposer
+                ? norm(composerText(tickComposer)) : null;
+              updateComposerFlags(tickDraft);
+              // Failure marker FIRST, before any delivered check: an
+              // optimistic echo + spinner render ahead of the failure
+              // toast, and confirming on them dropped the resend.
+              // A marker already showing at capture (stale toast from
+              // an earlier send, or the previous attempt's) is not
+              // armed until it has cleared once.
+              var failed = failureVisible();
+              if (!failed) pending.failureArmed = true;
+              if (pending.state === "waiting" && failed
+                  && pending.failureArmed) {
+                markFailed(true);
+                return;
+              }
+              // Tick budget (68): composer checked first --
+              // while it still holds the exact sent text the
+              // send has not left it, so no user-node/activity
+              // scan runs this tick at all.
+              var composerStillExact = !pending.composerCleared
+                && tickDraft === pending.norm;
+              if (!composerStillExact && isDelivered()) {
+                // Require the strong signal to persist across two
+                // ticks (~1.4s) with no failure marker, so a marker
+                // landing a beat after the optimistic echo still wins.
+                if (!pending.candidateSince) {
+                  pending.candidateSince = Date.now();
+                } else if (Date.now() - pending.candidateSince
+                           >= 1400) {
+                  clearPending();
+                  return;
+                }
+              } else {
+                pending.candidateSince = 0;
+                // Composer still holds the exact text seconds after
+                // capture: the Enter/click never actually sent (Enter
+                // inserted a newline, send was blocked). The text is
+                // still in front of the user; drop the guard quietly
+                // instead of raising a false undelivered button.
+                if (!pending.composerCleared && tickComposer
+                    && tickDraft === pending.norm
+                    && Date.now() - pending.capturedAt > 4000) {
+                  clearPending();
+                  return;
+                }
+              }
+              if (pending.state === "waiting"
+                  && Date.now() > deadline) {
+                if (pending.candidateSince) {
+                  clearPending();
+                } else {
+                  markFailed(false);
+                }
+              }
+            }, 700);
+          }
+          function findSendButton(composer) {
+            if (cachedSendButton
+                && cachedSendButton.isConnected
+                && !cachedSendButton.disabled
+                && cachedSendButton.getAttribute("aria-disabled")
+                     !== "true"
+                && /^(send|send message|submit|发送|发送消息)$/i
+                     .test(labelOf(cachedSendButton))
+                && isVisible(cachedSendButton)) {
+              return cachedSendButton;
+            }
+            cachedSendButton = null;
+            var scope = composer;
+            var budget = 50;
+            for (var up = 0; up < 8 && scope.parentElement
+                 && budget > 0; up++) {
+              scope = scope.parentElement;
+              var buttons = scope.querySelectorAll(
+                'button, [role="button"]');
+              for (var i = buttons.length - 1;
+                   i >= 0 && budget > 0; i--) {
+                budget -= 1;
+                var button = buttons[i];
+                if (!/^(send|send message|submit|发送|发送消息)$/i
+                      .test(labelOf(button))) continue;
+                if (!isVisible(button)) continue;
+                if (button.disabled
+                    || button.getAttribute("aria-disabled")
+                      === "true") continue;
+                cachedSendButton = button;
+                return button;
+              }
+            }
+            return null;
+          }
+          function fillComposer(composer, text) {
+            composer.focus();
+            if (composer.tagName === "TEXTAREA"
+                || composer.tagName === "INPUT") {
+              var prototype = composer.tagName === "TEXTAREA"
+                ? window.HTMLTextAreaElement.prototype
+                : window.HTMLInputElement.prototype;
+              var descriptor = Object.getOwnPropertyDescriptor(
+                prototype, "value");
+              if (descriptor && descriptor.set) {
+                descriptor.set.call(composer, text);
+              } else {
+                composer.value = text;
+              }
+              composer.dispatchEvent(
+                new Event("input", { bubbles: true }));
+              composer.dispatchEvent(
+                new Event("change", { bubbles: true }));
+            } else {
+              var selection = window.getSelection();
+              if (selection) {
+                var range = document.createRange();
+                range.selectNodeContents(composer);
+                range.collapse(false);
+                selection.removeAllRanges();
+                selection.addRange(range);
+              }
+              if (!document.execCommand("insertText", false, text)) {
+                composer.textContent = text;
+              }
+              composer.dispatchEvent(
+                new InputEvent("input", { bubbles: true }));
+            }
+            return norm(composerText(composer)) === norm(text);
+          }
+          function retry(isAuto) {
+            if (!pending || pending.retrying) return;
+            if (!urlBound()) {
+              clearPending();
+              return;
+            }
+            if (pending.attempts >= MAX_RETRIES) {
+              showButton(null);
+              return;
+            }
+            var wait = pending.lastAttemptAt + MIN_INTERVAL_MS
+              - Date.now();
+            if (wait > 0) {
+              if (isAuto) {
+                // Defer, never drop, an auto-retry that came due
+                // inside the minimum interval.
+                if (pending.autoTimer) {
+                  clearTimeout(pending.autoTimer);
+                }
+                pending.autoTimer = setTimeout(function () {
+                  if (!pending) return;
+                  pending.autoTimer = null;
+                  if (document.visibilityState !== "visible") {
+                    pending.autoRetryDue = true;
+                    return;
+                  }
+                  retry(true);
+                }, wait);
+              } else {
+                // Label index 2 is the wait wording ("please wait
+                // before retrying"), not "resending" -- nothing has
+                // been resent yet at this point.
+                showButton(2);
+                setTimeout(function () {
+                  if (pending && pending.state === "failed") {
+                    showButton(null);
+                  }
+                }, wait);
+              }
+              return;
+            }
+            // Final anti-duplicate gate, checked at the last moment:
+            // if the message has landed since the failure marker,
+            // never send it again. (An explicit failure for this
+            // attempt overrides the optimistic echo inside
+            // isDelivered, so a genuinely failed send can resend.)
+            updateComposerFlags();
+            if (!pending.explicitFailure && failureVisible()) {
+              pending.explicitFailure = true;
+              snapshotFailureEcho();
+            }
+            // Late landing after an explicit failure (68
+            // P1-3): a new matching node beyond the failure
+            // echo clears the latch and cancels this retry.
+            if (deliveredAfterFailure() || isDelivered()) {
+              clearPending();
+              return;
+            }
+            var composer = composerEl();
+            if (!composer) {
+              if (!isAuto) showButton(null);
+              return;
+            }
+            var draft = norm(composerText(composer));
+            if (draft && draft !== pending.norm) {
+              // Never overwrite or piggyback on a new draft.
+              showButton(3);
+              return;
+            }
+            pending.retrying = true;
+            var record = pending;
+            var filled = draft === pending.norm
+              || fillComposer(composer, pending.text);
+            if (!filled) {
+              pending.retrying = false;
+              showButton(null);
+              return;
+            }
+            // The send button often stays disabled for a beat after
+            // a programmatic fill (framework state catching up);
+            // clicking immediately -- or giving up -- lost the
+            // retry. Poll briefly for an enabled button, re-checking
+            // the draft and delivery before the actual click.
+            var waitDeadline = Date.now() + 3000;
+            (function awaitSendButton() {
+              if (pending !== record) return;
+              var current = composerEl();
+              var sendButton = current
+                ? findSendButton(current) : null;
+              if (!sendButton && Date.now() < waitDeadline) {
+                setTimeout(awaitSendButton, 250);
+                return;
+              }
+              record.retrying = false;
+              if (!current || !sendButton) {
+                showButton(null);
+                return;
+              }
+              if (norm(composerText(current)) !== record.norm) {
+                showButton(3);
+                return;
+              }
+              if (deliveredAfterFailure() || isDelivered()) {
+                clearPending();
+                return;
+              }
+              if (isAuto) record.autoAttempts++;
+              record.attempts++;
+              record.lastAttemptAt = Date.now();
+              record.capturedAt = Date.now();
+              record.state = "waiting";
+              record.explicitFailure = false;
+              record.autoRetryDue = false;
+              record.candidateSince = 0;
+              record.composerCleared = false;
+              record.composerEmptied = false;
+              record.rebound = false;
+              record.provisional = isProvisionalURL(record.url);
+              // Fresh baseline for this attempt: the failed attempt's
+              // optimistic node is already in the DOM and must not
+              // confirm (or block) the retry.
+              var baseline = snapshotBaseline();
+              record.baselineNodes = baseline.nodes;
+              record.baselineKeys = baseline.keys;
+              record.baselineActivity = snapshotActivity();
+              record.failureArmed = !failureVisible();
+              hideButton();
+              // Our own click must not be captured as a fresh send.
+              suppressCaptureUntil = Date.now() + 1500;
+              sendButton.click();
+              startConfirmWatch();
+            })();
+          }
+          function captureSend(sendButton) {
+            if (sendButton) cachedSendButton = sendButton;
+            if (Date.now() < suppressCaptureUntil) return;
+            var ime = window.__mlIME;
+            if (ime && ime.composing) return;
+            var composer = composerEl();
+            if (!composer) return;
+            var text = composerText(composer);
+            var normText = norm(text);
+            if (!normText || normText.length > 50000) return;
+            // Workflow sends verify/retry in the native engine;
+            // never double-manage them here.
+            if (normText.indexOf("[ML-WORKFLOW]") > -1) return;
+            clearPending();
+            var baseline = snapshotBaseline();
+            pending = {
+              text: text,
+              norm: normText,
+              baselineNodes: baseline.nodes,
+              baselineKeys: baseline.keys,
+              baselineActivity: snapshotActivity(),
+              url: currentURL(),
+              provisional: isProvisionalURL(currentURL()),
+              rebound: false,
+              attempts: 0,
+              autoAttempts: 0,
+              lastAttemptAt: Date.now(),
+              capturedAt: Date.now(),
+              state: "waiting",
+              explicitFailure: false,
+              failureEchoNodes: null,
+              failureEchoKeys: null,
+              failureArmed: !failureVisible(),
+              composerCleared: false,
+              composerEmptied: false,
+              candidateSince: 0,
+              autoRetryDue: false,
+              retrying: false,
+              timer: null,
+              autoTimer: null,
+              buttonHost: null
+            };
+            startConfirmWatch();
+          }
+          // An auto-retry that came due while the page was hidden
+          // runs as soon as the page is visible again.
+          document.addEventListener("visibilitychange", function () {
+            if (document.visibilityState !== "visible") return;
+            if (pending && pending.autoRetryDue
+                && pending.state === "failed") {
+              pending.autoRetryDue = false;
+              retry(true);
+            }
+          });
+          document.addEventListener("click", function (event) {
+            var target = event.target;
+            if (!target || !target.closest) return;
+            if (target.closest("#ml-resend-host")) return;
+            var button = target.closest('button, [role="button"]');
+            if (!button) return;
+            // A disabled send button sends nothing; capturing it
+            // would raise a false undelivered button.
+            if (button.disabled
+                || button.getAttribute("aria-disabled") === "true") {
+              return;
+            }
+            if (!/^(send|send message|submit|发送|发送消息)$/i
+                  .test(labelOf(button))) return;
+            captureSend(button);
+          }, true);
+          document.addEventListener("keydown", function (event) {
+            if (event.key !== "Enter" || event.shiftKey
+                || event.isComposing) return;
+            var composer = composerEl();
+            if (!composer) return;
+            var active = document.activeElement;
+            if (active !== composer
+                && !(active && composer.contains(active))) return;
+            // Enter only sends when a send control is actually
+            // enabled; with a disabled send button it is a newline
+            // or a no-op, not a send to guard. (No send button found
+            // at all keeps the capture: some layouts send on Enter
+            // without rendering one. The watch also drops the record
+            // if the composer never clears.)
+            var scope = composer;
+            var sawSend = false;
+            var sawEnabled = false;
+            var budget = 50;
+            for (var up = 0; up < 8 && scope.parentElement
+                 && !sawEnabled && budget > 0; up++) {
+              scope = scope.parentElement;
+              var buttons = scope.querySelectorAll(
+                'button, [role="button"]');
+              for (var i = buttons.length - 1;
+                   i >= 0 && budget > 0; i--) {
+                budget -= 1;
+                if (!/^(send|send message|submit|发送|发送消息)$/i
+                      .test(labelOf(buttons[i]))) continue;
+                sawSend = true;
+                if (!buttons[i].disabled
+                    && buttons[i].getAttribute("aria-disabled")
+                      !== "true") sawEnabled = true;
+              }
+            }
+            if (sawSend && !sawEnabled) return;
+            captureSend();
+          }, true);
+        })();
         """
     }
 
@@ -2280,7 +2399,7 @@ enum InjectedScripts {
         var visited = 0;
         var current;
         while ((current = walker.nextNode()) !== null
-               && visited < 200 && out.length < cap) {
+               && visited < 50 && out.length < cap) {
           visited += 1;
           out += (current.nodeValue || "")
             .substring(0, cap - out.length);
@@ -2294,7 +2413,11 @@ enum InjectedScripts {
         // one mutation callback during streaming. 600 nodes
         // examined total; an approval card re-fires on its
         // own mutations and the 30s interval backstops.
-        var budget = 600;
+        // Narrowed gate (68 audit P2): 150 nodes, and only
+        // an approval LABEL (button/aria) or card copy in a
+        // short head arms a scan -- streamed prose mentioning
+        // "permission/review" no longer wakes it.
+        var budget = 150;
         for (var i = 0; i < records.length && budget > 0; i++) {
           var added = records[i].addedNodes;
           if (!added) continue;
@@ -2307,10 +2430,32 @@ enum InjectedScripts {
               if (label && MUTATION_KEYWORDS.test(label)) {
                 return true;
               }
+              // A real approval card carries a button whose
+              // label is allow/approve/review vocabulary.
+              if (node.querySelectorAll) {
+                var btns = node.querySelectorAll(
+                  'button, [role="button"]');
+                for (var b = 0;
+                     b < btns.length && b < 20; b++) {
+                  var bl = (btns[b].getAttribute
+                      && btns[b].getAttribute("aria-label")
+                      || btns[b].textContent || "")
+                    .replace(/\\s+/g, " ").trim();
+                  if (bl.length <= 40
+                      && MUTATION_KEYWORDS.test(bl)) {
+                    return true;
+                  }
+                }
+              }
+              var role = node.getAttribute
+                && node.getAttribute("role");
+              if (role !== "dialog" && role !== "alertdialog") {
+                continue;
+              }
             } else if (node.nodeType !== 3) {
               continue;
             }
-            var text = textHead(node, 4000);
+            var text = textHead(node, 800);
             if (text && MUTATION_KEYWORDS.test(text)) {
               return true;
             }
@@ -5063,9 +5208,27 @@ enum InjectedScripts {
     /// button whose label is a send label qualifies; stop/approve
     /// buttons never match. Returns "clicked" / "disabled" /
     /// "notfound".
-    static let workflowSendScript = """
+    static func workflowSendScript(boundPath: String) -> String {
+        let boundLiteral = jsStringLiteral(boundPath)
+        return """
     (function () {
       if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "notfound";
+      var boundPath = \(boundLiteral);
+      // Click-time page re-check (68 audit P1-5): the native
+      // stillBoundPage check ran before this evaluation; the
+      // page may have navigated since. A root/new binding
+      // accepts only root/new or the created /chat/<id>;
+      // any other binding must still be on its exact path.
+      function pageStillBound() {
+        var path = location.pathname || "";
+        var rootLike = boundPath === "" || boundPath === "/"
+          || boundPath === "/chat" || boundPath === "/new";
+        if (!rootLike) return path === boundPath;
+        if (path === "" || path === "/" || path === "/chat"
+            || path === "/new") return true;
+        return /^\\/chat\\/[^\\/]+\\/?$/.test(path);
+      }
+      if (!pageStillBound()) return "notfound";
       try {
         var ime = window.__mlIME;
         if (ime && (ime.composing || Date.now() - ime.lastCompositionEndAt < 250)) return "busy";
@@ -5123,6 +5286,19 @@ enum InjectedScripts {
             disabledMatch = true;
             continue;
           }
+          // Last-moment re-checks before the click itself:
+          // page still bound, composer still connected and
+          // still holding the workflow marker.
+          if (!pageStillBound() || !composer.isConnected) {
+            return "notfound";
+          }
+          var liveText = composer.tagName === "TEXTAREA" ||
+                composer.tagName === "INPUT"
+              ? (composer.value || "")
+              : (composer.innerText || composer.textContent || "");
+          if (liveText.indexOf("[ML-WORKFLOW]") === -1) {
+            return "notfound";
+          }
           button.click();
           return "clicked";
         }
@@ -5132,6 +5308,7 @@ enum InjectedScripts {
       }
     })();
     """
+    }
 
     /// Snapshot for workflow step tracking: task-probe status plus the
     /// latest assistant message text. Assistant candidates come from

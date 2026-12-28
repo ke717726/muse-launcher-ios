@@ -273,6 +273,20 @@ final class WorkflowStore: ObservableObject {
         runs.first { $0.id == id }
     }
 
+    /// Whether the engine loop is currently driving this run,
+    /// in any status. Paused / needs-attention runs the loop is
+    /// still parked inside (waitWhilePaused / awaitResolution,
+    /// with a step's sendAndWait on its stack) count as driven:
+    /// editing their nodes would let the resumed step write its
+    /// result into a redefined or deleted node. A paused run
+    /// restored after relaunch has no loop and is not driven.
+    /// Views key edit affordances off this so they match
+    /// updateNodes; isEngineRunning/runs publish on every
+    /// transition into and out of the driven state.
+    func isEngineDriving(runID: UUID) -> Bool {
+        isEngineRunning && engineRunID == runID
+    }
+
     func accountName(_ id: UUID?) -> String {
         guard let id,
               let account = accountStore?.accounts.first(where: { $0.id == id }) else {
@@ -399,14 +413,19 @@ final class WorkflowStore: ObservableObject {
         launchQueuedIfPossible()
     }
 
-    /// Replaces the node list after user editing. Refused while the
-    /// engine is actively executing (pause or wait for an attention
-    /// stop first). Returns a localization key on validation failure.
+    /// Replaces the node list after user editing. Refused while
+    /// the engine loop is driving this run in ANY status --
+    /// pausing does not park the in-flight step anywhere safe:
+    /// its sendAndWait is still on the loop's stack behind
+    /// waitWhilePaused and would write back by node ID into an
+    /// edited/deleted node on resume (same for the attention
+    /// gate). Edit after cancelling, or on a run no loop is
+    /// driving (draft / plan review / restored paused / failed).
+    /// Returns a localization key on validation failure.
     func updateNodes(runID: UUID, nodes: [WorkflowNode]) -> String? {
         guard isLoaded else { return "workflow_invalid_run" }
         guard let run = self.run(id: runID) else { return "workflow_invalid_run" }
-        if isEngineRunning, engineRunID == runID,
-           run.status == .running || run.status == .planning {
+        if isEngineDriving(runID: runID) {
             return "workflow_edit_while_running"
         }
         let committedIDs = Set(run.nodes.filter { $0.status == .committed }.map(\.id))
@@ -1260,12 +1279,12 @@ final class WorkflowStore: ObservableObject {
     /// work item. The old persist blocked the main actor
     /// twice (ioQueue.sync to encode, slim on the main
     /// actor, ioQueue.sync to write). This synchronous form
-    /// remains for manual paths (create/delete/clear) and
-    /// the pre-send saveState markers, whose contract is
-    /// durable-before-return; engine checked paths use
-    /// persistCheckedAsync() and suspend instead of
-    /// blocking the main thread, with the same durability
-    /// point (the await completes only after the write).
+    /// remains only for manual paths (create/delete/clear);
+    /// engine checked paths -- including the pre-send
+    /// saveState markers -- use persistCheckedAsync() and
+    /// suspend instead of blocking the main thread, with the
+    /// same durability point (the await completes only after
+    /// the write, so nothing is sent before its marker lands).
     @discardableResult
     private func persist() -> Bool {
         guard isLoaded, !persistenceBlocked else {
@@ -1449,11 +1468,11 @@ final class WorkflowStore: ObservableObject {
 
     /// Coalesced async persist for non-critical mutations
     /// (unchecked mutateRun progress/status transitions).
-    /// Checked paths (mutateNode / mutateRunChecked --
-    /// attempt markers, baselines, anything preceding an
-    /// irreversible send) keep the durability contract via
-    /// persistCheckedAsync(); manual create/delete/template
-    /// paths and pre-send saveState markers keep the
+    /// Checked paths (mutateNodeAsync / mutateRunCheckedAsync
+    /// -- attempt markers, baselines, anything preceding an
+    /// irreversible send, pre-send saveState markers included)
+    /// keep the durability contract via persistCheckedAsync();
+    /// manual create/delete/template paths keep the
     /// synchronous persist(). The flush captures memory at
     /// fire time; a checked/sync persist in the meantime
     /// writes the same state and cancels this.
@@ -1644,83 +1663,47 @@ final class WorkflowStore: ObservableObject {
         runs = kept
     }
 
+    /// Unchecked mutation for non-critical transitions:
+    /// coalesced async persist instead of blocking the main
+    /// actor on encode + rotation + fsync per progress tick.
+    /// Anything preceding an irreversible send must use the
+    /// checked async form below and await its durability.
     @discardableResult
-    private func mutateRun(_ runID: UUID, _ change: (inout WorkflowRun) -> Void) -> WorkflowRun? {
-        mutateRunImpl(runID, forcePersist: false, change).run
-    }
-
-    /// Like `mutateRun`, but also reports whether the resulting
-    /// state is durably persisted. A no-op mutation still runs
-    /// `persist()` (cheap when the committed bytes already match)
-    /// because "unchanged in memory" does not prove an earlier
-    /// failed write ever reached disk.
-    @discardableResult
-    private func mutateRunChecked(
+    private func mutateRun(
         _ runID: UUID,
         _ change: (inout WorkflowRun) -> Void
-    ) -> (run: WorkflowRun?, persisted: Bool) {
-        mutateRunImpl(runID, forcePersist: true, change)
-    }
-
-    private func mutateRunImpl(
-        _ runID: UUID,
-        forcePersist: Bool,
-        _ change: (inout WorkflowRun) -> Void
-    ) -> (run: WorkflowRun?, persisted: Bool) {
-        guard let index = runs.firstIndex(where: { $0.id == runID }) else {
-            return (nil, false)
+    ) -> WorkflowRun? {
+        guard let index = runs.firstIndex(
+            where: { $0.id == runID }
+        ) else {
+            return nil
         }
         // Mutate a copy first: writing through the @Published
         // subscript fires objectWillChange even for a no-op.
         var run = runs[index]
         change(&run)
-        // No-op mutation: do not bump updatedAt. Several engine
-        // paths re-assert a status the run is already in, and
-        // each used to pay a full serialize + .bak rotation + 2x
-        // fsync on the main actor (and republish `runs`,
-        // redrawing every workflow view). persist() itself
-        // dedupes identical committed bytes.
-        let changed = run != runs[index]
-        if changed {
-            run.updatedAt = Date()
-            runs[index] = run
-        }
-        // Unchecked no-op: skip persist entirely (old behaviour).
-        // Checked no-op: still verify durability via persist().
-        guard changed || forcePersist else { return (run, true) }
-        if forcePersist {
-            return (run, persist())
-        }
-        // Non-critical transition: coalesced async persist
-        // instead of blocking the main actor on encode +
-        // rotation + fsync per progress tick.
+        // No-op mutation: do not bump updatedAt or persist.
+        // Several engine paths re-assert a status the run is
+        // already in, and each used to pay a full serialize +
+        // .bak rotation + 2x fsync on the main actor (and
+        // republish `runs`, redrawing every workflow view).
+        guard run != runs[index] else { return run }
+        run.updatedAt = Date()
+        runs[index] = run
         schedulePersistAsync()
-        return (run, true)
+        return run
     }
 
-    /// Returns whether the mutation is durably persisted (false
-    /// when the run/node is gone or the write failed).
-    @discardableResult
-    private func mutateNode(
-        runID: UUID,
-        nodeID: String,
-        _ change: (inout WorkflowNode) -> Void
-    ) -> Bool {
-        var found = false
-        let result = mutateRunChecked(runID) { run in
-            guard let index = run.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
-            found = true
-            change(&run.nodes[index])
-        }
-        return found && result.persisted
-    }
-
-    /// Async checked mutation (66): same durability point
-    /// as mutateRunChecked, but the persist suspends the
-    /// engine instead of blocking the main thread. Engine
-    /// paths use this; the synchronous form remains only
-    /// for the pre-send saveState markers, whose closure
-    /// contract is durable-before-return.
+    /// Async checked mutation: reports whether the resulting
+    /// state is durably persisted, suspending the engine
+    /// instead of blocking the main thread on the write.
+    /// A no-op mutation still persists (cheap when the
+    /// committed bytes already match) because "unchanged in
+    /// memory" does not prove an earlier failed write ever
+    /// reached disk. All engine checked paths use this,
+    /// including the pre-send saveState markers: their
+    /// contract is durable-before-the-await-returns, so a
+    /// prompt is only ever sent after its marker is on disk.
     @discardableResult
     private func mutateRunCheckedAsync(
         _ runID: UUID,
@@ -1963,9 +1946,12 @@ extension WorkflowStore {
             initialState: run.sendState,
             saveState: { [weak self] state in
                 guard let self else { return false }
-                return self.mutateRunChecked(runID) { run in
-                    run.sendState = state
-                }.persisted
+                let result = await self.mutateRunCheckedAsync(
+                    runID
+                ) { storedRun in
+                    storedRun.sendState = state
+                }
+                return result.persisted
             }
         )
         switch outcome {
@@ -2104,8 +2090,10 @@ extension WorkflowStore {
             initialState: node.sendState,
             saveState: { [weak self] state in
                 guard let self else { return false }
-                return self.mutateNode(runID: runID, nodeID: nodeID) { node in
-                    node.sendState = state
+                return await self.mutateNodeAsync(
+                    runID: runID, nodeID: nodeID
+                ) { storedNode in
+                    storedNode.sendState = state
                 }
             }
         )
@@ -2266,8 +2254,10 @@ extension WorkflowStore {
             initialState: node.sendState,
             saveState: { [weak self] state in
                 guard let self else { return false }
-                return self.mutateNode(runID: runID, nodeID: nodeID) { node in
-                    node.sendState = state
+                return await self.mutateNodeAsync(
+                    runID: runID, nodeID: nodeID
+                ) { storedNode in
+                    storedNode.sendState = state
                 }
             }
         )
@@ -2695,7 +2685,22 @@ extension WorkflowStore {
         _ snapshot: WebViewStore.WorkflowPageSnapshot,
         boundURL: String?
     ) -> Bool {
-        guard let bound = conversationKey(boundURL) else { return true }
+        guard let bound = conversationKey(boundURL) else {
+            // Unbound (root/new baseline) evidence is still
+            // conversation-scoped (68 audit P2): only root/
+            // new or a /chat/<id> page may prove the send --
+            // never /settings or another section.
+            guard let url = URL(string: snapshot.urlString),
+                  URLPolicy.isMuseHost(url.host) else {
+                return false
+            }
+            let parts = url.path.split(separator: "/")
+            return parts.isEmpty
+                || (parts.count == 1
+                    && (parts.first == "chat"
+                        || parts.first == "new"))
+                || (parts.count == 2 && parts.first == "chat")
+        }
         return conversationKey(snapshot.urlString) == bound
     }
 
@@ -2777,7 +2782,7 @@ extension WorkflowStore {
         capability: WorkflowCapability,
         stepKey: String,
         initialState: WorkflowSendState,
-        saveState: @escaping (WorkflowSendState) -> Bool
+        saveState: @escaping (WorkflowSendState) async -> Bool
     ) async -> ReplyOutcome {
         guard let webViewStore else {
             return .attention(WorkflowAttention(
@@ -2813,6 +2818,20 @@ extension WorkflowStore {
                 kind: .sendFailed, nodeID: nodeID, accountID: accountID,
                 message: t("save_failed")
             ))
+        }
+        // saveState now suspends on the async persist instead
+        // of blocking the main actor, so a cancel/delete/pause
+        // can land while a marker write is in flight. Every
+        // path that would report an attention stop straight
+        // after a save re-gates first: a cancelled run must
+        // not get an attention stop reported over it, and a
+        // pause parks here until it lifts (the loop's
+        // attention gate would park the resolution anyway).
+        func persistenceAttentionAfterSave() async -> ReplyOutcome {
+            if !(await passSendGate(runID: runID)) {
+                return .cancelled
+            }
+            return persistenceAttention()
         }
 
         // Defence in depth against account switching: this exact
@@ -2854,8 +2873,8 @@ extension WorkflowStore {
                     // The prompt did land; if that fact cannot be
                     // persisted, stop blocked instead of advancing
                     // to further sends a relaunch would duplicate.
-                    guard saveState(state) else {
-                        return persistenceAttention()
+                    guard await saveState(state) else {
+                        return await persistenceAttentionAfterSave()
                     }
                 case .notSent:
                     // Fall through to a fresh baseline + real send.
@@ -2903,17 +2922,20 @@ extension WorkflowStore {
             // Critical: an unpersisted baseline must not be sent
             // against. Nothing has been filled/clicked yet, so
             // aborting here is definitively not-sent.
-            guard saveState(state) else {
-                return persistenceAttention()
+            guard await saveState(state) else {
+                return await persistenceAttentionAfterSave()
             }
 
-            // Last gate before the composer is filled and send is
-            // clicked; nothing suspends between it and the call.
-            // The same gate is passed in, so `workflowSend`
-            // re-checks it before every fill/click attempt and
-            // after every internal await: a cancel/delete/pause
-            // landing inside the call aborts it as `.cancelled`
-            // before the next fill/click instead of sending.
+            // Last gate before the attempt marker is persisted.
+            // The marker persist below suspends (async write),
+            // so the same gate is passed into `workflowSend`,
+            // which re-checks it before every fill/click
+            // attempt and after every internal await: a
+            // cancel/delete/pause landing during the persist
+            // or inside the call aborts as `.cancelled` before
+            // the next fill/click instead of sending. The send
+            // still only happens after the awaited marker
+            // write has landed on disk.
             if !(await passSendGate(runID: runID)) {
                 return .cancelled
             }
@@ -2926,8 +2948,8 @@ extension WorkflowStore {
             // do not fill/click at all. The in-memory attempt
             // stays set, pinning any retry to this account's
             // evidence check instead of another account.
-            guard saveState(state) else {
-                return persistenceAttention()
+            guard await saveState(state) else {
+                return await persistenceAttentionAfterSave()
             }
             let outcome = await webViewStore.workflowSend(
                 accountID: accountID, text: prompt
@@ -2938,9 +2960,10 @@ extension WorkflowStore {
             var sentMarkerPersisted = true
             if outcome == .sent {
                 // Confirmed sent: persist the sent marker
-                // immediately, before any further await, so a
-                // cancel/pause/relaunch right after this cannot
-                // turn into a duplicate send on resume. Only a
+                // immediately and await the write before the
+                // gate/switch below, so a cancel/pause/relaunch
+                // right after this cannot turn into a duplicate
+                // send on resume. Only a
                 // confirmed send ever sets this marker. If the
                 // write fails, the persisted attempt still pins
                 // resume to this account's evidence check, but do
@@ -2948,7 +2971,7 @@ extension WorkflowStore {
                 state.sentAccountID = accountID
                 state.sentAt = Date()
                 state.sentFingerprint = fingerprint
-                sentMarkerPersisted = saveState(state)
+                sentMarkerPersisted = await saveState(state)
             }
             // A cancel/delete/pause that landed during the send
             // itself (including one the in-call gate already
@@ -2974,7 +2997,10 @@ extension WorkflowStore {
                 // so retry captures a fresh baseline and sends,
                 // instead of evidence-checking a manual reply.
                 state.attemptedAt = nil
-                _ = saveState(state)
+                _ = await saveState(state)
+                if !(await passSendGate(runID: runID)) {
+                    return .cancelled
+                }
                 return .attention(WorkflowAttention(
                     kind: .composerDraft, nodeID: nodeID, accountID: accountID,
                     message: t("workflow_composer_draft")
@@ -2983,7 +3009,10 @@ extension WorkflowStore {
                 // Definitive: the prompt never reached a composer
                 // send click on a Muse page.
                 state.attemptedAt = nil
-                _ = saveState(state)
+                _ = await saveState(state)
+                if !(await passSendGate(runID: runID)) {
+                    return .cancelled
+                }
                 return .attention(WorkflowAttention(
                     kind: .sendFailed, nodeID: nodeID, accountID: accountID,
                     message: t(outcome == .notMusePage
@@ -3010,18 +3039,22 @@ extension WorkflowStore {
                     return .cancelled
                 }
                 if let snapshot, Self.isUsableSnapshot(snapshot),
-                   snapshot.status == .running
+                   Self.snapshotMatchesConversation(
+                       snapshot,
+                       boundURL: state.conversationURL
+                   ),
+                   (snapshot.status == .running
                     || snapshot.status == .waitingApproval
                     || Self.hasNewReply(
                         snapshot,
                         baselineCount: state.baselineCount,
                         baselineText: state.baselineText
-                    ) {
+                    )) {
                     state.sentAccountID = accountID
                     state.sentAt = state.attemptedAt ?? Date()
                     state.sentFingerprint = fingerprint
-                    guard saveState(state) else {
-                        return persistenceAttention()
+                    guard await saveState(state) else {
+                        return await persistenceAttentionAfterSave()
                     }
                     break
                 }
@@ -3047,7 +3080,9 @@ extension WorkflowStore {
             state.conversationURL = Self.boundConversationURL(
                 snapshot.urlString
             )
-            _ = saveState(state)
+            // A cancel/pause landing during this write is
+            // caught by waitForReply's entry gate below.
+            _ = await saveState(state)
         }
         let reply = await waitForReply(
             runID: runID,
@@ -3059,9 +3094,12 @@ extension WorkflowStore {
             onBindConversation: { bound in
                 // Persist the in-wait binding so a relaunch
                 // recovery waits on the same conversation.
+                // A cancel/pause landing during the write is
+                // caught by the gate after waitForReply below
+                // before the reply reaches the caller.
                 var updated = state
                 updated.conversationURL = bound
-                _ = saveState(updated)
+                _ = await saveState(updated)
             }
         )
         // A cancel/delete/pause landing as the reply arrived must
@@ -3080,7 +3118,7 @@ extension WorkflowStore {
         baselineCount: Int,
         baselineText: String,
         boundConversationURL: String? = nil,
-        onBindConversation: ((String) -> Void)? = nil
+        onBindConversation: ((String) async -> Void)? = nil
     ) async -> ReplyOutcome {
         guard let webViewStore else {
             return .attention(WorkflowAttention(
@@ -3162,7 +3200,7 @@ extension WorkflowStore {
                     snapshot.urlString
                 )
                 if let boundURL {
-                    onBindConversation?(boundURL)
+                    await onBindConversation?(boundURL)
                 }
             }
             guard Self.snapshotMatchesConversation(

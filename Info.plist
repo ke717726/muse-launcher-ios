@@ -42,7 +42,7 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于把图片或视频保存到相册。</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>用于在导出凭证或明文 Cookie 前验证是你本人操作。</string>
+	<string>用于在导出加密凭证前验证是你本人操作。</string>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>

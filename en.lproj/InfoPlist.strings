@@ -3,4 +3,4 @@
 "NSMicrophoneUsageDescription" = "Used for voice input or voice calls in Muse web pages.";
 "NSPhotoLibraryUsageDescription" = "Used to choose an account avatar image, and to import photos or videos into Shared Space.";
 "NSPhotoLibraryAddUsageDescription" = "Used to save photos or videos to your photo library.";
-"NSFaceIDUsageDescription" = "Used to verify it is you before exporting credentials or plaintext cookies.";
+"NSFaceIDUsageDescription" = "Used to verify it is you before exporting encrypted credentials.";

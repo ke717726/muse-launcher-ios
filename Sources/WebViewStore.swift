@@ -25,6 +25,11 @@ struct BrowserNavigationState: Equatable {
     var isLoading = false
     var progress = 0.0
     var currentURL: URL?
+    /// True once the main frame committed (didCommit): the
+    /// cold-start skeleton dismisses on commit + settle
+    /// instead of waiting for didFinish, which subresources
+    /// can delay long after first paint (68 audit P1-7).
+    var hasCommitted = false
     /// "domain/code" of the last main-frame navigation
     /// failure, nil after a successful finish. Surfaced in
     /// the UI overlay: a silent blank page is undiagnosable.
@@ -517,6 +522,15 @@ final class WebViewStore: ObservableObject {
         prewarmedAccountIDs.remove(id)
         recentAccountIDs.removeAll { $0 == id }
         recentAccountIDs.append(id)
+        // Cap enforcement on real use: a deferred eviction dropped
+        // because its victim was selected/touched in between
+        // used to leave live pages over the cap until the
+        // next creation. Touching an existing page (switching
+        // back to it) is exactly that moment, so re-evaluate
+        // here, keeping the just-touched page. Progress-
+        // checked, so this never schedules a doomed eviction
+        // on every UI event while only protected pages remain.
+        evictExcessIfProgressPossible(keeping: id)
         // Load first: writing a dict that only holds this
         // launch's touches would erase the persisted history
         // the prewarm ranking reads after a relaunch.
@@ -622,6 +636,60 @@ final class WebViewStore: ObservableObject {
         webViews.count + (hiddenMetaReservation == nil ? 0 : 1)
     }
 
+    /// The page evictExcessWebViews would schedule next:
+    /// preferred victim is the least-recently-used page that
+    /// is neither kept nor selected; fallback is ANY other
+    /// live page (least recent first, selected last) -- when
+    /// the cap is 1 and keep != selected, or a live page is
+    /// missing from recentAccountIDs, finding no victim would
+    /// stay over the cap indefinitely, keeping the extra
+    /// WebContent process the cap exists to prevent.
+    private func evictionVictim(keeping keepID: UUID) -> UUID? {
+        recentAccountIDs.first(where: {
+            $0 != keepID && $0 != selectedAccountID
+                && webViews[$0] != nil
+                && !pendingEvictionIDs.contains($0)
+        })
+            ?? webViews.keys
+                .filter {
+                    $0 != keepID
+                        && !pendingEvictionIDs.contains($0)
+                }
+                .sorted {
+                    let lhs = recentAccountIDs.firstIndex(of: $0)
+                        ?? -1
+                    let rhs = recentAccountIDs.firstIndex(of: $1)
+                        ?? -1
+                    if lhs != rhs { return lhs < rhs }
+                    return $0 != selectedAccountID
+                        && $1 == selectedAccountID
+                }
+                .first
+    }
+
+    /// Retry cap enforcement after a dropped deferred
+    /// eviction (or on touch), but only when the next victim
+    /// evictExcessWebViews would pick can actually pass the
+    /// teardown guard right now. An unconditional retry
+    /// loops forever when the only excess page is protected
+    /// (selected, or touched to the LRU end): schedule ->
+    /// guard drops it -> retry schedules it again, one
+    /// runloop turn at a time. With the progress check each
+    /// retry either evicts a page or finds only protected
+    /// pages and stops; the next touch/creation re-evaluates.
+    private func evictExcessIfProgressPossible(
+        keeping keepID: UUID
+    ) {
+        guard liveWebViewCount - pendingEvictionIDs.count
+                > Self.maxLiveWebViews,
+              let victim = evictionVictim(keeping: keepID),
+              victim != selectedAccountID,
+              recentAccountIDs.last != victim
+                  || recentAccountIDs.count <= 1
+        else { return }
+        evictExcessWebViews(keeping: keepID)
+    }
+
     /// Keep only current + most recent web view live (iOS 17 memory).
     /// The hidden Meta probe counts against the cap: creating a
     /// page while it runs evicts a non-selected page to make room,
@@ -633,36 +701,12 @@ final class WebViewStore: ObservableObject {
         // not schedule the same victim twice.
         while liveWebViewCount - pendingEvictionIDs.count
                 > Self.maxLiveWebViews {
-            // Preferred victim: least-recently-used page that
-            // is neither the one being kept nor selected.
-            // Fallback victim: ANY other live page (least
-            // recent first, selected last) -- when the cap is
-            // 1 and keep != selected, or a live page is missing
-            // from recentAccountIDs, the old code found no
-            // victim and stayed over the cap indefinitely,
-            // keeping the extra WebContent process the cap
-            // exists to prevent. The expendable hidden probe
-            // still goes before any real page.
-            let victim = recentAccountIDs.first(where: {
-                    $0 != keepID && $0 != selectedAccountID
-                        && webViews[$0] != nil
-                        && !pendingEvictionIDs.contains($0)
-                })
-                ?? webViews.keys
-                    .filter {
-                        $0 != keepID
-                            && !pendingEvictionIDs.contains($0)
-                    }
-                    .sorted {
-                        let lhs = recentAccountIDs.firstIndex(of: $0)
-                            ?? -1
-                        let rhs = recentAccountIDs.firstIndex(of: $1)
-                            ?? -1
-                        if lhs != rhs { return lhs < rhs }
-                        return $0 != selectedAccountID
-                            && $1 == selectedAccountID
-                    }
-                    .first
+            // Victim selection (preferred/fallback) lives in
+            // evictionVictim so the retry progress check picks
+            // exactly the page this loop would schedule. The
+            // expendable hidden probe still goes before any
+            // real page (below).
+            let victim = evictionVictim(keeping: keepID)
             guard let victim else {
                 if hiddenMetaReservation != nil {
                     // cancelHiddenMeta only marks the reason and
@@ -693,8 +737,10 @@ final class WebViewStore: ObservableObject {
             // just created the replacement page. The victim
             // is re-checked at teardown: if it was selected
             // or really used in between (touched to the LRU
-            // end), or replaced, the eviction is dropped and
-            // the next creation re-evaluates the cap.
+            // end), or replaced, this eviction is dropped --
+            // but the cap is re-evaluated immediately (another
+            // page may be evictable now) instead of staying
+            // over the cap until the next creation.
             pendingEvictionIDs.insert(victim)
             let victimPage = webViews[victim]
             DispatchQueue.main.async { [weak self] in
@@ -705,7 +751,13 @@ final class WebViewStore: ObservableObject {
                           victim != self.selectedAccountID,
                           self.recentAccountIDs.last != victim
                               || self.recentAccountIDs.count <= 1
-                    else { return }
+                    else {
+                        self.evictExcessIfProgressPossible(
+                            keeping: self.selectedAccountID
+                                ?? victim
+                        )
+                        return
+                    }
                     if let url = victimPage?.url {
                         self.resumeURLs[victim] = url
                     }
@@ -713,6 +765,13 @@ final class WebViewStore: ObservableObject {
                     self.recentAccountIDs.removeAll {
                         $0 == victim
                     }
+                    // Excess may have grown while this teardown
+                    // was deferred (pending counted against it
+                    // at schedule time); finish the job now if
+                    // another page is evictable.
+                    self.evictExcessIfProgressPossible(
+                        keeping: self.selectedAccountID ?? victim
+                    )
                 }
             }
         }
@@ -2504,10 +2563,22 @@ final class WebViewStore: ObservableObject {
             // that path change is the same dispatch, not a
             // page switch. Treating it as unbound returned
             // .notMusePage after the click and the retry
-            // duplicated the prompt.
+            // duplicated the prompt. Narrowed (68 audit P1-5):
+            // a root binding accepts only root/new or the
+            // created /chat/<id> -- never /settings, another
+            // section, or any other path the user wandered to.
             let boundPath = boundURL?.path ?? ""
-            return boundPath.isEmpty || boundPath == "/"
+            guard boundPath.isEmpty || boundPath == "/"
                 || boundPath == "/chat" || boundPath == "/new"
+            else { return false }
+            let currentPath = webView.url?.path ?? ""
+            if currentPath.isEmpty || currentPath == "/"
+                || currentPath == "/chat"
+                || currentPath == "/new" {
+                return true
+            }
+            let parts = currentPath.split(separator: "/")
+            return parts.count == 2 && parts.first == "chat"
         }
         let baseline = await workflowSnapshot(accountID: accountID)
         // Count-growth evidence needs a real baseline: an
@@ -2596,7 +2667,9 @@ final class WebViewStore: ObservableObject {
             guard await sendGate() else { return .cancelled }
             guard stillBoundPage() else { return .notMusePage }
             let raw = try? await webView.evaluateJavaScript(
-                InjectedScripts.workflowSendScript, timeout: 15
+                InjectedScripts.workflowSendScript(
+                    boundPath: boundURL?.path ?? ""
+                ), timeout: 15
             )
             // Gate after the click await before acting on its
             // result (retrying, or entering verification). A click

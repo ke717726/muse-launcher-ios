@@ -1996,10 +1996,10 @@ final class SharedSpaceStore: ObservableObject {
         var seenPaths: Set<String> = []
         seenPaths.reserveCapacity(entries.count)
         for entry in entries {
-            // Same duplicate-path refusal as ZipArchive's writer:
-            // readers must never silently pick one entry's bytes
-            // for another's name.
-            guard seenPaths.insert(entry.path.lowercased()).inserted else {
+            // Same duplicate-path + write-side path validation
+            // as ZipArchive's writer (68 audit P3).
+            guard ZipArchive.isValidEntryPath(entry.path),
+                  seenPaths.insert(entry.path.lowercased()).inserted else {
                 return false
             }
         }
