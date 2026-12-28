@@ -342,7 +342,10 @@ enum AvatarImagePredecoder {
     /// Returns nil for oversized-dimension or undecodable data; the
     /// caller shows the letter tile, exactly like AccountStore.
     static func decode(
-        data: Data, maxPixelSize: Int = defaultMaxPixelSize
+        data: Data, maxPixelSize: Int = defaultMaxPixelSize,
+        maxFileBytes: Int = AvatarImagePredecoder.maxFileBytes,
+        maxDeclaredPixels: Int = AvatarImagePredecoder
+            .maxDeclaredPixels
     ) -> UIImage? {
         guard !data.isEmpty, data.count <= maxFileBytes,
               maxPixelSize > 0,

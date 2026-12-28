@@ -27,6 +27,8 @@ enum URLPolicy {
     /// https endpoint); any other explicit port is kept.
     static func upgradedHTTPSURL(_ url: URL) -> URL? {
         guard url.scheme?.lowercased() == "http",
+              url.absoluteString.count <= 8192,
+              url.user == nil, url.password == nil,
               let host = url.host, !host.isEmpty,
               var components = URLComponents(
                   url: url, resolvingAgainstBaseURL: false

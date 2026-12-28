@@ -49,8 +49,41 @@ private final class AccountCommitGenerationBox:
     }
 }
 
+/// Avatar-image refresh signal, split out of AccountStore
+/// (1.5.8 (69)): an async avatar decode landing used to bump a
+/// @Published on the store, so every store observer -- the
+/// whole ContentView tree included -- re-rendered for one
+/// tile's image. Only avatar tiles (and the edit-form
+/// preview) observe this; ContentView does not.
+@MainActor
+final class AvatarRefreshSignal: ObservableObject {
+    @Published private(set) var version = 0
+    func bump() { version += 1 }
+}
+
+/// Login-state signal, split out of AccountStore for the
+/// same reason: a cookie-probe result for one account used
+/// to publish through the store and redraw the whole root
+/// view. Avatar tiles, the account list and the edit form
+/// observe this directly; ContentView reacts through a tiny
+/// observer view (login-prompt confirmation) instead of
+/// subscribing its whole tree.
+@MainActor
+final class LoginStateSignal: ObservableObject {
+    @Published var states: [UUID: LoginState] = [:]
+}
+
 @MainActor
 final class AccountStore: ObservableObject {
+    /// False until the deferred initial load lands (see
+    /// init). While false the in-memory state is an empty
+    /// placeholder: every commit path refuses to write, so
+    /// the placeholder can never overwrite good on-disk
+    /// data, and the UI shows the cold-start skeleton
+    /// instead of the empty state.
+    @Published private(set) var isLoaded = false
+    let avatarRefresh = AvatarRefreshSignal()
+    let loginStateSignal = LoginStateSignal()
     @Published private(set) var accounts: [Account] = [] {
         didSet {
             // O(1) id lookup for effectiveInvalidReason
@@ -73,7 +106,13 @@ final class AccountStore: ObservableObject {
     /// 0 = off, 1 = current account only. Higher levels need background
     /// keep-alive, which iOS does not allow for web views.
     @Published private(set) var autoApproveLevel: Int = 0
-    @Published private(set) var loginStates: [UUID: LoginState] = [:]
+    /// Forwarded to loginStateSignal (see its doc): reads
+    /// and writes keep the old spelling, but publishes go
+    /// to the narrow signal, not this store.
+    var loginStates: [UUID: LoginState] {
+        get { loginStateSignal.states }
+        set { loginStateSignal.states = newValue }
+    }
     /// Latest login-state probe token per account. A probe
     /// result is applied only while its token is still the
     /// account's current one, so a slow sweep/refresh started
@@ -116,11 +155,11 @@ final class AccountStore: ObservableObject {
     private var missingAvatarFiles: Set<String> = []
     /// Large avatars decoding off the main thread right now.
     private var avatarLoadsInFlight: Set<String> = []
-    /// Bumped (debounced) when an async avatar load lands, so
-    /// tiles showing the letter placeholder re-render with the
-    /// image. Observers already watch this store; the bump is
-    /// the only publish an async load causes.
-    @Published private(set) var avatarCacheVersion: Int = 0
+    /// Bumped (debounced, via avatarRefresh) when an async
+    /// avatar load lands, so tiles showing the letter
+    /// placeholder re-render with the image. The bump
+    /// publishes only on the narrow signal.
+    var avatarCacheVersion: Int { avatarRefresh.version }
     private var avatarVersionBumpScheduled: Bool = false
     /// refreshLoginStates coalescing: one cookie sweep at a
     /// time; a call landing mid-sweep queues exactly one
@@ -233,31 +272,33 @@ final class AccountStore: ObservableObject {
     private var pendingLegacyCleanup = false
 
     init() {
-        // Deliberately synchronous for accounts + workGroups
-        // (evaluated, not an oversight; 68 audit P2-4): both
-        // are first-frame state (account bar/list grouping)
-        // and every commit gate (loadFailure refusal,
-        // backup-freeze marker, lightweight selection, first
-        // persist) assumes the real state is present. The
-        // one large non-critical payload, mergedThreads
-        // (<=1000 records / 8MB, nothing on the first frame
-        // reads it), is already deferred: raw rides along as
-        // the commit raw-fallback and decodes off-main (see
-        // scheduleDeferredMergedThreadsDecode). The file is
-        // size-capped (16 MB, typically far smaller) and only
-        // the main file is parsed on the happy path -- backup
-        // generations and list_prev are read lazily, only
-        // when the main list is incomplete or damaged (see load).
-        // Moving this off the main actor would need a placeholder
-        // state that every commit path (loadFailure refusal,
-        // backup-freeze marker, lightweight selection, first
-        // persist) must refuse to touch until the real state
-        // lands; a single missed gate could overwrite good data
-        // with the empty placeholder. That data-safety risk
-        // outweighs shaving a bounded one-off parse at launch.
+        // Deferred initial load (1.5.8 (69)): parsing
+        // accounts.json (size-capped, happy path main file
+        // only) no longer blocks App init / first frame.
+        // The first frame is the cold-start skeleton fed by
+        // the bounded snapshot; ~50ms later (first frame
+        // painted) finishInitialLoad() runs the exact load
+        // this init used to run synchronously. Until
+        // isLoaded flips, the empty placeholder is fenced:
+        // prepareCommit/flushAutoCommit/selectAccount/
+        // scheduleColdStartSnapshot/refreshLoginStates all
+        // refuse, so no commit, selection mirror or snapshot
+        // overwrite can touch good on-disk data from the
+        // placeholder state (the gate the 68 audit required
+        // before moving this load). mergedThreads still
+        // decodes deferred off-main as before.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            self?.finishInitialLoad()
+        }
+    }
+
+    private func finishInitialLoad() {
+        guard !isLoaded else { return }
         load()
-        // didSet does not fire for assignments during init:
-        // seed the P2-2 caches from the loaded state.
+        // Seed the P2-2 caches from the loaded state
+        // (didSet also fired during load; this keeps the
+        // invariant explicit and covers the first-run path).
         cachedAccountIDSet = Set(accounts.map(\.id))
         cachedGroupByID = Dictionary(
             workGroups.map { ($0.id, $0) },
@@ -270,6 +311,11 @@ final class AccountStore: ObservableObject {
         CookieService.registerKnownAccountIDs(
             cachedAccountIDSet
         )
+        // Real state is in: lift the placeholder fence. The
+        // rest of this turn (deferred decode scheduling,
+        // keychain cleanup scheduling, snapshot, first
+        // persist) runs before the UI can act on the flip.
+        isLoaded = true
         scheduleDeferredMergedThreadsDecode()
         // Compat cleanup (proxy feature removed in 1.5.7 (48)):
         // delete the per-account proxy passwords and the proxy
@@ -1540,7 +1586,7 @@ final class AccountStore: ObservableObject {
     }
 
     private func flushAutoCommit() {
-        guard loadFailure == nil,
+        guard isLoaded, loadFailure == nil,
               accounts.count <= AccountLimits.maxStoredAccounts else {
             return
         }
@@ -1743,6 +1789,10 @@ final class AccountStore: ObservableObject {
         clearBackupFreeze: Bool = false,
         allowLoadFailureOverwrite: Bool = false
     ) -> PreparedCommit? {
+        // Placeholder fence (see init): no commit of any
+        // kind -- manual, async candidate, fresh-start --
+        // may write before the real state has loaded.
+        guard isLoaded else { return nil }
         if loadFailure != nil, !allowLoadFailureOverwrite {
             return nil
         }
@@ -2118,6 +2168,9 @@ final class AccountStore: ObservableObject {
         accounts snapshotAccounts: [Account]? = nil,
         selectedID: UUID?? = nil
     ) {
+        // Never overwrite the good snapshot with the empty
+        // placeholder state (see init).
+        guard isLoaded else { return }
         let capturedAccounts = snapshotAccounts ?? accounts
         let capturedSelectedID = selectedID ?? selectedAccountID
         coldSnapshotWorkItem?.cancel()
@@ -2304,7 +2357,9 @@ final class AccountStore: ObservableObject {
     // MARK: - Account mutations
 
     func selectAccount(id: UUID) {
-        guard accounts.contains(where: { $0.id == id }), selectedAccountID != id else { return }
+        guard isLoaded,
+              accounts.contains(where: { $0.id == id }),
+              selectedAccountID != id else { return }
         // Lightweight persistence only: the account list is unchanged,
         // so a full accounts.json rewrite (serialize + .bak rotation +
         // fsync) per switch is wasted main-thread work. Startup
@@ -3162,6 +3217,7 @@ final class AccountStore: ObservableObject {
     /// where cookies just changed under known accounts)
     /// sweeps everyone.
     func refreshLoginStates(force: Bool = false) {
+        guard isLoaded else { return }
         // Coalesce: a second call while a sweep is running does
         // not start a parallel sweep over the same cookie store;
         // it queues one trailing sweep so accounts added (or
@@ -3535,7 +3591,7 @@ final class AccountStore: ObservableObject {
             guard let self else { return }
             MainActor.assumeIsolated {
                 self.avatarVersionBumpScheduled = false
-                self.avatarCacheVersion += 1
+                self.avatarRefresh.bump()
             }
         }
     }

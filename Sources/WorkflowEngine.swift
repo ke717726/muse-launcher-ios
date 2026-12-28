@@ -201,7 +201,7 @@ final class WorkflowStore: ObservableObject {
     /// Consecutive failures per "accountID|capability" for breakers.
     private var consecutiveFailures: [String: Int] = [:]
     /// Set when a corrupt store file could not be quarantined at
-    /// load: persist() then refuses to write rather than overwrite
+    /// load: persists then refuse to write rather than overwrite
     /// the only (damaged but possibly recoverable) copy.
     private var persistenceBlocked = false
     /// False until the async load publishes. Mutations and
@@ -217,7 +217,7 @@ final class WorkflowStore: ObservableObject {
     /// never write anything larger — otherwise one oversized write
     /// locks the whole store out on next launch. 50 runs x 30
     /// nodes x 60_000-char outputs can exceed this many times
-    /// over, hence the slimming pass in persist().
+    /// over, hence the slimming pass on persist.
     static let maxStoreFileBytes = 32 * 1024 * 1024
     static let stepTimeoutSeconds: TimeInterval = 600
     static let approvalWaitSeconds: TimeInterval = 90
@@ -336,7 +336,7 @@ final class WorkflowStore: ObservableObject {
             breakers = []
             consecutiveFailures = [:]
         }
-        persist()
+        persistAsyncImmediate()
     }
 
     // MARK: - Creation / templates
@@ -380,14 +380,14 @@ final class WorkflowStore: ObservableObject {
                 templates = Array(templates.prefix(Self.maxTemplates))
             }
         }
-        persist()
+        persistAsyncImmediate()
         return run.id
     }
 
     func deleteTemplate(id: UUID) {
         guard isLoaded else { return }
         templates.removeAll { $0.id == id }
-        persist()
+        persistAsyncImmediate()
     }
 
     func deleteRun(id: UUID) {
@@ -409,7 +409,7 @@ final class WorkflowStore: ObservableObject {
             activeRunID = nil
         }
         restoreActiveRunID()
-        persist()
+        persistAsyncImmediate()
         launchQueuedIfPossible()
     }
 
@@ -1269,58 +1269,25 @@ final class WorkflowStore: ObservableObject {
         return changed
     }
 
-    /// Persists the store; returns whether the current in-memory
-    /// state is durably on disk. Callers about to do something
-    /// irreversible (sending a prompt) must check this: a baseline
-    /// or attempt marker that only exists in memory does not
-    /// survive a relaunch, so sending anyway can duplicate.
-    ///
-    /// 66: encode + slim + rotation + write are ONE ioQueue
-    /// work item. The old persist blocked the main actor
-    /// twice (ioQueue.sync to encode, slim on the main
-    /// actor, ioQueue.sync to write). This synchronous form
-    /// remains only for manual paths (create/delete/clear);
-    /// engine checked paths -- including the pre-send
-    /// saveState markers -- use persistCheckedAsync() and
-    /// suspend instead of blocking the main thread, with the
-    /// same durability point (the await completes only after
-    /// the write, so nothing is sent before its marker lands).
-    @discardableResult
-    private func persist() -> Bool {
-        guard isLoaded, !persistenceBlocked else {
-            saveError = "save_failed"
-            return false
+    /// Manual-path persist (create/delete/clear, 1.5.8
+    /// (69)): fire the checked async write immediately
+    /// instead of blocking the main actor in ioQueue.sync
+    /// through encode + slim + rotation + fsync in the tap
+    /// turn. Durability ordering is unchanged where it
+    /// matters: any later send still awaits its own
+    /// persistCheckedAsync() marker write on the same
+    /// serial IO queue before filling/clicking, so nothing
+    /// is ever sent before its marker is on disk. The only
+    /// widened window is killing the app in the ~ms before
+    /// this write lands, losing the manual edit itself --
+    /// the same trade-off schedulePersistAsync documents.
+    private func persistAsyncImmediate() {
+        Task { @MainActor [weak self] in
+            _ = await self?.persistCheckedAsync()
         }
-        persistGeneration += 1
-        pendingPersistTask?.cancel()
-        pendingPersistTask = nil
-        let templates = templates
-        let runs = runs
-        let breakers = breakers
-        let url = fileURL
-        let cachedBefore = committedCache
-        let backupBefore = lastBackupData
-        let outcome: PersistOutcome = Self.ioQueue.sync {
-            Self.performPersistWork(
-                templates: templates, runs: runs,
-                breakers: breakers, url: url,
-                cachedBefore: cachedBefore,
-                backupBefore: backupBefore
-            )
-        }
-        // Main was blocked for the whole write, so state
-        // cannot have moved since capture: applying the
-        // slimmed copies back is exact.
-        applyPersistOutcome(
-            outcome, generation: persistGeneration,
-            capturedTemplates: templates, capturedRuns: runs,
-            capturedBreakers: breakers
-        )
-        return outcome.success
     }
 
-    /// Checked persist for engine paths: same durability
-    /// contract as persist() (returns only after the write
+    /// Checked persist: returns only after the write
     /// lands on the serial IO queue), but the main actor
     /// suspends instead of blocking, so the UI stays live
     /// through encode/slim/fsync.
@@ -1472,9 +1439,10 @@ final class WorkflowStore: ObservableObject {
     /// -- attempt markers, baselines, anything preceding an
     /// irreversible send, pre-send saveState markers included)
     /// keep the durability contract via persistCheckedAsync();
-    /// manual create/delete/template paths keep the
-    /// synchronous persist(). The flush captures memory at
-    /// fire time; a checked/sync persist in the meantime
+    /// manual create/delete/template paths fire the same
+    /// checked write immediately (persistAsyncImmediate).
+    /// The flush captures memory at
+    /// fire time; a checked persist in the meantime
     /// writes the same state and cancels this.
     /// Trade-off: killing the app inside the 600ms window
     /// loses the last non-critical transition (e.g. a pause
@@ -1602,8 +1570,9 @@ final class WorkflowStore: ObservableObject {
 
     /// Atomically points `url` at the same inode as `source`
     /// via a hard link staged under a temp name, then renames
-    /// it over `url`. See persist() for why no data copy or
-    /// fsync is needed for the backup to be durable.
+    /// it over `url`. No data copy or
+    /// fsync is needed for the backup to be durable
+    /// (the source bytes were fsynced when they landed).
     private nonisolated static func atomicLinkBackup(
         from source: URL, to url: URL
     ) throws {
@@ -2372,13 +2341,21 @@ extension WorkflowStore {
             }
             mutateRun(runID) { $0.phase = .executing }
         case .replan:
+            // Exhausted replan lands as .failed so the first
+            // retry hits handleRetry's .failed branch instead
+            // of normalising .verifying and stalling (L-1).
+            let replanExhausted = run.replanCount >= Self.maxReplans
             await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                 node.reviewVerdict = .replan
                 node.reviewReason = reason
                 node.leaseExpiresAt = nil
                 node.sendState = WorkflowSendState()
+                if replanExhausted {
+                    node.status = .failed
+                    node.reworkFeedback = reason
+                }
             }
-            if run.replanCount >= Self.maxReplans {
+            if replanExhausted {
                 setAttention(runID: runID, attention: WorkflowAttention(
                     kind: .stepFailed,
                     nodeID: nodeID,

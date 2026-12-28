@@ -818,7 +818,9 @@ enum WorkflowPlanParser {
                !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return value
             }
-            if let number = object[key] as? NSNumber {
+            if let number = object[key] as? NSNumber,
+               CFGetTypeID(number as CFTypeRef)
+                   != CFBooleanGetTypeID() {
                 return number.stringValue
             }
         }

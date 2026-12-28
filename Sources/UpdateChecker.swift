@@ -40,7 +40,7 @@ enum UpdateChecker {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
     }
 
-    /// "1.5.7 (68)" for the About row: marketing version
+    /// "1.5.8 (69)" for the About row: marketing version
     /// plus build number, so support reports name the exact
     /// build instead of only the marketing version.
     static var displayVersion: String {

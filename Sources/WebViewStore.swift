@@ -265,16 +265,30 @@ final class WebViewStore: ObservableObject {
     /// adaptive prewarm order across launches.
     private var lastUsedAt: [UUID: Date] = [:]
     private static let lastUsedDefaultsKey = "ml.accountLastUsed.v1"
-    /// Live web-view cap, adaptive to physical memory: <=3 GiB
-    /// devices keep only the foreground page (a second WebContent
-    /// process is what gets the app jetsammed there), larger
-    /// devices keep current + most recent.
+    /// Live web-view cap (1.5.8 (69): up to 3), adaptive:
+    /// <=3 GiB devices keep only the foreground page (a
+    /// second WebContent process is what gets the app
+    /// jetsammed there), 4 GiB-class keep current + most
+    /// recent, >=5 GiB (iPhone 15, 6 GB) keep current + two
+    /// most recent so A/B/C switching stays instant. LRU
+    /// eviction + deferred-teardown retry are unchanged;
+    /// the hidden identity probe still counts against the
+    /// cap. Degradation: Low Power Mode or serious/critical
+    /// thermal state drops to 1 immediately (observers in
+    /// makeWebView evict down), memory warning sheds every
+    /// non-selected page as before.
     static var maxLiveWebViews: Int {
-        // Low Power Mode also drops to one live page: a second
-        // WebContent process is pure background burn there
-        // (idea: NX VideoPrewarmManager low-power gating).
-        if ProcessInfo.processInfo.isLowPowerModeEnabled { return 1 }
-        return ProcessInfo.processInfo.physicalMemory <= 3 * 1024 * 1024 * 1024 ? 1 : 2
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            return 1
+        }
+        let thermal = ProcessInfo.processInfo.thermalState
+        if thermal == .serious || thermal == .critical {
+            return 1
+        }
+        let memory = ProcessInfo.processInfo.physicalMemory
+        if memory <= 3 * 1024 * 1024 * 1024 { return 1 }
+        if memory < 5 * 1024 * 1024 * 1024 { return 2 }
+        return 3
     }
 
     enum LoadBlockedReason: Equatable {
@@ -315,6 +329,7 @@ final class WebViewStore: ObservableObject {
     /// needs no isolation hop.
     nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     nonisolated(unsafe) private var lowPowerObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var thermalObserver: NSObjectProtocol?
 
     /// Set by the UI layer whenever theme / auto-approve / selection change.
     var themeDark: Bool = false {
@@ -389,6 +404,11 @@ final class WebViewStore: ObservableObject {
         if let lowPowerObserver {
             NotificationCenter.default.removeObserver(
                 lowPowerObserver
+            )
+        }
+        if let thermalObserver {
+            NotificationCenter.default.removeObserver(
+                thermalObserver
             )
         }
     }
@@ -690,7 +710,7 @@ final class WebViewStore: ObservableObject {
         evictExcessWebViews(keeping: keepID)
     }
 
-    /// Keep only current + most recent web view live (iOS 17 memory).
+    /// Keep at most maxLiveWebViews pages live (LRU).
     /// The hidden Meta probe counts against the cap: creating a
     /// page while it runs evicts a non-selected page to make room,
     /// and if only protected pages remain the expendable probe is
@@ -830,6 +850,30 @@ final class WebViewStore: ObservableObject {
                         guard let self,
                               ProcessInfo.processInfo
                                 .isLowPowerModeEnabled,
+                              let keep = self.selectedAccountID
+                                ?? self.webViews.keys.first
+                        else { return }
+                        self.evictExcessWebViews(keeping: keep)
+                    }
+                }
+        }
+        if thermalObserver == nil {
+            // Serious/critical thermal state drops the cap
+            // to 1 (see maxLiveWebViews): evict down the
+            // moment it engages, same as Low Power Mode,
+            // instead of waiting for the next page creation.
+            thermalObserver = NotificationCenter.default
+                .addObserver(
+                    forName: Notification.Name
+                        .NSProcessInfoThermalStateDidChange,
+                    object: nil, queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let thermal = ProcessInfo.processInfo
+                            .thermalState
+                        guard thermal == .serious
+                                || thermal == .critical,
                               let keep = self.selectedAccountID
                                 ?? self.webViews.keys.first
                         else { return }
@@ -1735,6 +1779,11 @@ final class WebViewStore: ObservableObject {
         injectionTime: .atDocumentEnd,
         forMainFrameOnly: true
     )
+    private static let mutationHubUserScript = WKUserScript(
+        source: InjectedScripts.mutationHubScript,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
     private static let headerAvatarRepairUserScript = WKUserScript(
         source: InjectedScripts.headerAvatarRepairScript,
         injectionTime: .atDocumentEnd,
@@ -1788,6 +1837,10 @@ final class WebViewStore: ObservableObject {
         // because removeAllUserScripts above wipes it on every
         // theme change. Muse-host only, debounced scans, no
         // input observers (see InjectedScripts).
+        // Shared mutation hub first: header-avatar /
+        // attachment / auto-approve subscribe to it instead
+        // of each running a whole-document observer.
+        controller.addUserScript(Self.mutationHubUserScript)
         controller.addUserScript(Self.headerAvatarRepairUserScript)
         // Settings/general narrow-viewport CSS + undelivered
         // resend guard; both muse-host gated inside, and both
@@ -4511,17 +4564,35 @@ final class WebViewStore: ObservableObject {
                   ] as? NSNumber)?.intValue,
                   pixelWidth >= 16, pixelHeight >= 16,
                   pixelWidth <= 4096, pixelHeight <= 4096,
-                  pixelWidth * pixelHeight <= 16_777_216,
-                  let image = UIImage(data: data) else {
+                  pixelWidth * pixelHeight <= 16_777_216 else {
                 return nil
             }
+            // ImageIO thumbnail at the 512px output bound
+            // (1.5.8 (69)) instead of UIImage(data:) full
+            // decode: a 4096x4096 source used to materialise
+            // ~64MB to produce a <=512px avatar. Aspect and
+            // side checks use the header dimensions above;
+            // the thumbnail preserves aspect + orientation.
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 512,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(
+                      source, 0, thumbOptions as CFDictionary
+                  ) else {
+                return nil
+            }
+            let image = UIImage(cgImage: thumbnail)
             let size = image.size
-            guard size.width >= 16, size.height >= 16,
-                  size.width <= 4096, size.height <= 4096 else {
+            guard size.width >= 8, size.height >= 8 else {
                 return nil
             }
-            let side = min(size.width, size.height)
-            guard max(size.width, size.height) / side <= 2 else {
+            let side = min(CGFloat(pixelWidth),
+                           CGFloat(pixelHeight))
+            guard max(CGFloat(pixelWidth),
+                      CGFloat(pixelHeight)) / side <= 2 else {
                 return nil
             }
             let targetSide = min(512, side)
@@ -4533,7 +4604,11 @@ final class WebViewStore: ObservableObject {
                 format: format
             )
             let square = renderer.image { _ in
-                let scale = targetSide / side
+                // Scale from the THUMBNAIL's short side (the
+                // bitmap actually drawn), not the original's:
+                // targetSide was derived from header pixels.
+                let scale = targetSide
+                    / min(size.width, size.height)
                 let drawSize = CGSize(
                     width: size.width * scale, height: size.height * scale
                 )

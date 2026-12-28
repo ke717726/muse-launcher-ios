@@ -508,6 +508,7 @@ enum AccountQuotaProbe {
                        "yyyy-MM-dd"] {
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
             formatter.dateFormat = format
             if let date = formatter.date(from: string) {
                 return valid(date)

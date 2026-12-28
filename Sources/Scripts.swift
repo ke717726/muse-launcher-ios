@@ -354,6 +354,65 @@ enum InjectedScripts {
         """
     }
 
+    /// Shared mutation hub (1.5.8 (69)): ONE document-wide
+    /// MutationObserver (childList+subtree) fanning out to
+    /// subscribers, replacing the separate whole-document
+    /// observers header-avatar repair, attachment-preview
+    /// repair and auto-approve each used to run. Streaming
+    /// replies mutate constantly; three observers meant
+    /// three record deliveries per batch. Subscribers keep
+    /// their own debounce/gates/budgets -- the hub only
+    /// transports records. subscribe() returns a handle
+    /// with disconnect(), mirroring MutationObserver, and
+    /// the underlying observer disconnects when the last
+    /// subscriber leaves. Every consumer falls back to its
+    /// own observer if the hub is absent (script-order or
+    /// evaluate-injected paths), so behaviour never depends
+    /// on install order. Muse-host only, like its consumers.
+    static let mutationHubScript = """
+    (function () {
+      if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
+      if (window.__mlMutationHub) return;
+      var subs = [];
+      var observer = null;
+      function ensureObserver() {
+        if (observer || !document.documentElement) return;
+        observer = new MutationObserver(function (records) {
+          // No hidden gate here: subscribers gate
+          // themselves (attachment repair must still see
+          // records while hidden; header/auto-approve
+          // check document.hidden in their handlers).
+          var snapshot = subs.slice();
+          for (var i = 0; i < snapshot.length; i++) {
+            try { snapshot[i](records); } catch (e) {}
+          }
+        });
+        observer.observe(document.documentElement, {
+          childList: true, subtree: true
+        });
+      }
+      window.__mlMutationHub = {
+        subscribe: function (fn) {
+          subs.push(fn);
+          ensureObserver();
+          var active = true;
+          return {
+            disconnect: function () {
+              if (!active) return;
+              active = false;
+              var index = subs.indexOf(fn);
+              if (index !== -1) subs.splice(index, 1);
+              if (!subs.length && observer) {
+                observer.disconnect();
+                observer = null;
+              }
+            }
+          };
+        }
+      };
+    })();
+    """
+
     /// Repairs the centred header avatar on muse.ai when it
     /// renders as a blank white disc (seen on iPhone 15 /
     /// iOS 17.1.2: the ~60pt circle above the name plate stays
@@ -624,12 +683,18 @@ enum InjectedScripts {
         }
       }, true);
       try {
-        var observer = new MutationObserver(function () {
-          schedule(4000);
-        });
-        observer.observe(document.documentElement, {
-          childList: true, subtree: true
-        });
+        if (window.__mlMutationHub) {
+          window.__mlMutationHub.subscribe(function () {
+            if (!document.hidden) schedule(4000);
+          });
+        } else {
+          var observer = new MutationObserver(function () {
+            schedule(4000);
+          });
+          observer.observe(document.documentElement, {
+            childList: true, subtree: true
+          });
+        }
       } catch (e) {}
       scan();
       setTimeout(scan, 4100);
@@ -1016,13 +1081,19 @@ enum InjectedScripts {
         selectedAt = Date.now();
         baselineImgs = new Set(composerImgs());
         try {
-          observer = new MutationObserver(function () {
+          var onMutations = function () {
             if (Date.now() - lastCheckAt < 350) return;
             schedule(gen, 350);
-          });
-          observer.observe(document.body, {
-            childList: true, subtree: true
-          });
+          };
+          if (window.__mlMutationHub) {
+            observer = window.__mlMutationHub
+              .subscribe(onMutations);
+          } else {
+            observer = new MutationObserver(onMutations);
+            observer.observe(document.body, {
+              childList: true, subtree: true
+            });
+          }
         } catch (e) {}
         hardTimer = setTimeout(function () {
           if (gen !== generation) return;
@@ -2465,7 +2536,10 @@ enum InjectedScripts {
         contextCache: null,
         compositionStart: null,
         compositionEnd: null,
-        inputHandler: null
+        inputHandler: null,
+        mutationHandler: null,
+        subscribeMutations: null,
+        visibilityHandler: null
       };
       window.__mlAutoApprove = state;
 
@@ -2924,10 +2998,30 @@ enum InjectedScripts {
         return false;
       }
 
-      state.observer = new MutationObserver(function (records) {
-        if (state.paused) return;
+      state.mutationHandler = function (records) {
+        if (state.paused || document.hidden) return;
         if (mutationRelevant(records)) schedule();
-      });
+      };
+      // Shared hub when present (one document observer for
+      // all consumers); own observer as fallback. The hub
+      // handle's disconnect() mirrors MutationObserver's,
+      // so pause/stop below are transport-agnostic; resume
+      // re-subscribes because a disconnected hub handle
+      // cannot be re-observed.
+      state.subscribeMutations = function () {
+        if (window.__mlMutationHub) {
+          state.observer = window.__mlMutationHub
+            .subscribe(state.mutationHandler);
+        } else {
+          state.observer = new MutationObserver(
+            state.mutationHandler);
+          state.observer.observe(
+            document.body || document.documentElement,
+            { childList: true, subtree: true }
+          );
+        }
+        state.observing = true;
+      };
       // Pause is a real disconnect, not just a flag: while the
       // keyboard is up the observer must not even receive
       // mutation records (streaming replies mutate constantly,
@@ -2944,21 +3038,41 @@ enum InjectedScripts {
       };
       state.resume = function () {
         state.paused = false;
-        if (state.observer && !state.observing) {
-          state.observer.observe(
-            document.body || document.documentElement,
-            { childList: true, subtree: true }
-          );
-          state.observing = true;
+        if (!state.observing) {
+          state.subscribeMutations();
         }
         // Mutation debounce is the primary trigger; the interval
         // is only a backstop for cards that appear without a DOM
         // mutation we observe (or that the keyword gate above
         // misses), so it runs at 30s (57 P1-14) instead of
         // waking a full scan for the page's whole life.
-        if (!state.timer) state.timer = setInterval(scan, 30000);
+        if (!state.timer && !document.hidden) {
+          state.timer = setInterval(scan, 30000);
+        }
         schedule();
       };
+      // Hidden page: the 30s backstop must not wake at all
+      // (scan() would only bail on document.hidden).
+      // Visible again: restart it and scan once, so a card
+      // that appeared while hidden is not delayed a full
+      // interval.
+      state.visibilityHandler = function () {
+        if (document.hidden) {
+          if (state.timer) {
+            clearInterval(state.timer);
+            state.timer = null;
+          }
+        } else if (state.running && !state.paused) {
+          if (!state.timer) {
+            state.timer = setInterval(scan, 30000);
+          }
+          schedule();
+        }
+      };
+      try {
+        document.addEventListener(
+          "visibilitychange", state.visibilityHandler, true);
+      } catch (e) {}
       state.resume();
       // First scan is deferred, not immediate: injection happens
       // on selection/page-finish, exactly when the page (and
@@ -3007,6 +3121,7 @@ enum InjectedScripts {
       try { if (state.compositionStart) document.removeEventListener("compositionstart", state.compositionStart, true); } catch (e) {}
       try { if (state.compositionEnd) document.removeEventListener("compositionend", state.compositionEnd, true); } catch (e) {}
       try { if (state.inputHandler) document.removeEventListener("input", state.inputHandler, true); } catch (e) {}
+      try { if (state.visibilityHandler) document.removeEventListener("visibilitychange", state.visibilityHandler, true); } catch (e) {}
       window.__mlAutoApprove = null;
     })();
     """

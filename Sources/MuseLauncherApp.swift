@@ -12,15 +12,18 @@ struct MuseLauncherApp: App {
         // makes the executor requirement explicit instead of relying on
         // an implicit nonisolated call into isolated initializers.
         let stores = MainActor.assumeIsolated {
-            // Preconnect BEFORE the synchronous account load
+            // Preconnect BEFORE the deferred account load
             // (56 P2-17): DNS/TLS warm-up then overlaps store
             // load + first-frame work instead of queueing
             // behind it. muse.ai only (api host dropped).
             ColdStartPreconnect.runOnce()
             let accountStore = AccountStore()
+            // AccountStore loads deferred (1.5.8 (69)): the
+            // skeleton account comes from the bounded
+            // cold-start snapshot, not the placeholder store.
             return (
                 accountStore, WebViewStore(),
-                accountStore.selectedAccount?.id
+                ColdStartCache.load()?.selectedAccountID
             )
         }
         _accountStore = StateObject(wrappedValue: stores.0)

@@ -110,6 +110,11 @@ struct ContentView: View {
     @State private var prewarmTask: Task<Void, Never>?
     @State private var pageProbeBox = PageProbeTaskBox()
     @State private var prewarmScheduledID: UUID?
+    /// handleAppear runs once the account store has loaded
+    /// (it may be deferred past first frame, see
+    /// AccountStore.init); this fences the onAppear +
+    /// isLoaded-onChange pair to a single run.
+    @State private var didHandleAppear = false
     @State private var lastEnsuredAccountID: UUID?
     /// Keyboard state is deliberately NOT observed here.
     /// KeyboardActivityCenter is the single source (shared with
@@ -170,6 +175,10 @@ struct ContentView: View {
         _coldSkeletonAccountID = State(
             initialValue: initialSkeletonAccountID
         )
+        // Bounded (<=512KB) snapshot, designed for the
+        // first frame: the skeleton below renders real
+        // account tiles while AccountStore loads deferred.
+        _coldSnapshot = State(initialValue: ColdStartCache.load())
     }
 
     private var selectedAccount: Account? {
@@ -231,11 +240,31 @@ struct ContentView: View {
                 Color(uiColor: .systemBackground)
                     .ignoresSafeArea()
             )
+            // Login-state changes publish on the narrow
+            // signal, not the store (1.5.8 (69)): this tiny
+            // observer is the only ContentView-side
+            // subscriber, so a cookie-probe result no longer
+            // redraws the whole root tree. It only re-arms /
+            // re-checks the A8 prompt; the prompt overlay
+            // itself appears via loginPromptConfirmedID.
+            .background {
+                LoginStateObserverView(
+                    signal: accountStore.loginStateSignal
+                ) { states in
+                    for (id, state) in states
+                    where state == .loggedIn {
+                        loginPromptDismissedIDs.remove(id)
+                    }
+                    scheduleLoginPromptConfirmation()
+                }
+            }
     }
 
     private var rootContent: some View {
         Group {
-            if let loadFailure = accountStore.loadFailure {
+            if !accountStore.isLoaded {
+                coldStartSkeleton
+            } else if let loadFailure = accountStore.loadFailure {
                 loadFailureView(message: loadFailure)
             } else if accountStore.accounts.isEmpty {
                 emptyView
@@ -243,6 +272,33 @@ struct ContentView: View {
                 mainView
             }
         }
+    }
+
+    /// First frame while AccountStore loads deferred:
+    /// snapshot account bar (taps queue the selection for
+    /// when the real account lands) over the static
+    /// skeleton. No toolbar/sheets/web view exist yet, so
+    /// nothing can act on the placeholder state.
+    private var coldStartSkeleton: some View {
+        let entry = coldSnapshot?.entries.first {
+            $0.id == coldSnapshot?.selectedAccountID
+        } ?? coldSnapshot?.entries.first
+        return VStack(spacing: 0) {
+            if let coldSnapshot, !coldSnapshot.entries.isEmpty {
+                ColdStartAccountBarView(
+                    snapshot: coldSnapshot,
+                    onSelect: { pendingColdSelectID = $0 }
+                )
+            }
+            ColdSkeletonView(
+                accountName: entry?.name ?? "MuseLauncher",
+                avatarDisplayText: entry?.avatarDisplayText ?? "m",
+                color: entry?.color ?? .accentColor,
+                dark: effectiveDark,
+                loadingText: accountStore.t("cold_start_loading")
+            )
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func withLifecycle<V: View>(_ view: V) -> some View {
@@ -255,13 +311,12 @@ struct ContentView: View {
             ) { _ in
                 consumePendingAccountOpen()
             }
-            .onChange(of: accountStore.loginStates) { _, states in
-                // A8: a successful sign-in re-arms the prompt
-                // for a future sign-out.
-                for (id, state) in states where state == .loggedIn {
-                    loginPromptDismissedIDs.remove(id)
-                }
-                scheduleLoginPromptConfirmation()
+            // Deferred store load landed: run the one-time
+            // appear work (pending open, skeleton arm, first
+            // web view, workflow configure) now that real
+            // state exists. handleAppear fences itself.
+            .onChange(of: accountStore.isLoaded) { _, loaded in
+                if loaded { handleAppear() }
             }
             .onChange(
                 of: webViewStore.selectedNavigationState
@@ -282,7 +337,19 @@ struct ContentView: View {
                 await refreshLoginStatesAfterFirstLoad()
             }
             .onChange(of: accountStore.selectedAccountID) { _, newID in
+                // Pre-load selection flips are the deferred
+                // load applying state; handleAppear (via
+                // isLoaded) does the sync/ensure once.
+                guard accountStore.isLoaded, didHandleAppear
+                else { return }
                 pageProbeBox.cancel(ifNot: newID)
+                // A pending prewarm for the outgoing selection
+                // must not start a page after the switch;
+                // ensureActivatedWebViews re-arms for the new
+                // selection below.
+                prewarmTask?.cancel()
+                prewarmTask = nil
+                prewarmScheduledID = nil
                 if let skeletonID = coldSkeletonAccountID,
                    newID != skeletonID {
                     dismissColdSkeleton()
@@ -312,6 +379,8 @@ struct ContentView: View {
                 }
             }
             .onChange(of: accountStore.accounts.map(\.id)) { _, _ in
+                guard accountStore.isLoaded, didHandleAppear
+                else { return }
                 ensureActivatedWebViews()
                 if let pendingColdSelectID,
                    let account = accountStore.accounts.first(
@@ -322,16 +391,24 @@ struct ContentView: View {
                 }
             }
             .onChange(of: effectiveDark) { _, _ in
-                syncWebViewStore()
+                // Pre-load flips are the deferred load
+                // applying state; handleAppear syncs once.
+                if didHandleAppear { syncWebViewStore() }
             }
             .onChange(of: accountStore.autoApproveLevel) { _, _ in
-                syncWebViewStore()
+                // Pre-load flips are the deferred load
+                // applying state; handleAppear syncs once.
+                if didHandleAppear { syncWebViewStore() }
             }
             .onChange(of: accountStore.taskBoardEnabled) { _, _ in
-                syncWebViewStore()
+                // Pre-load flips are the deferred load
+                // applying state; handleAppear syncs once.
+                if didHandleAppear { syncWebViewStore() }
             }
             .onChange(of: accountStore.languageMode) { _, _ in
-                syncWebViewStore()
+                // Pre-load flips are the deferred load
+                // applying state; handleAppear syncs once.
+                if didHandleAppear { syncWebViewStore() }
             }
             .onChange(of: scenePhase) { _, phase in
                 // Keyboard state is owned by KeyboardActivityCenter:
@@ -348,17 +425,41 @@ struct ContentView: View {
                 workflowStore.setForeground(phase == .active)
                 if phase != .active {
                     webViewStore.pauseAllMedia()
+                    // Background convergence (1.5.8 (69)):
+                    // probe/prewarm/login-confirm work is
+                    // foreground-only; cancel it instead of
+                    // letting sleeping tasks wake into a
+                    // frozen process and fire DOM scans on
+                    // return. Foreground re-arms via the
+                    // probe below / next selection.
+                    pageProbeBox.cancel(ifNot: nil)
+                    switchProbeTask?.cancel()
+                    switchProbeTask = nil
+                    switchRefreshTask?.cancel()
+                    switchRefreshTask = nil
+                    prewarmTask?.cancel()
+                    prewarmTask = nil
+                    prewarmScheduledID = nil
+                    loginPromptTask?.cancel()
+                    loginPromptTask = nil
                 }
                 if phase == .active {
                     consumePendingAccountOpen()
                     consumePendingShare()
                 }
-                if phase == .active, let selectedID = accountStore.selectedAccountID {
+                if phase == .active, accountStore.isLoaded,
+                   let selectedID = accountStore.selectedAccountID {
                     // Let the page recover first; probing immediately
                     // competes with WebContent restart after backgrounding.
-                    Task { @MainActor in
+                    // Owned by switchProbeTask so a switch or
+                    // re-background cancels it (was unstructured).
+                    switchProbeTask?.cancel()
+                    switchProbeTask = Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 3_000_000_000)
-                        if scenePhase == .active { probeIdentity(accountID: selectedID) }
+                        if !Task.isCancelled, scenePhase == .active,
+                           accountStore.selectedAccountID == selectedID {
+                            probeIdentity(accountID: selectedID)
+                        }
                     }
                 }
             }
@@ -380,10 +481,15 @@ struct ContentView: View {
             // account stays idle; activity resets to 6s.
             var idleCycles = 0
             while !Task.isCancelled {
-                let interval: UInt64 = idleCycles >= 5
+                // Low Power Mode: floor the poll at the idle
+                // 24s cadence even while tasks run.
+                let interval: UInt64 =
+                    ProcessInfo.processInfo.isLowPowerModeEnabled
                     ? 24_000_000_000
-                    : (idleCycles >= 2
-                        ? 12_000_000_000 : 6_000_000_000)
+                    : (idleCycles >= 5
+                        ? 24_000_000_000
+                        : (idleCycles >= 2
+                            ? 12_000_000_000 : 6_000_000_000))
                 try? await Task.sleep(nanoseconds: interval)
                 if accountStore.taskBoardEnabled, scenePhase == .active,
                    !KeyboardActivityCenter.shared.isBusyForPageWork {
@@ -429,6 +535,12 @@ struct ContentView: View {
 
     @MainActor
     private func handleAppear() {
+            // Deferred load: onAppear may fire over the
+            // skeleton before real state exists; the
+            // isLoaded onChange re-invokes this. Once only.
+            guard accountStore.isLoaded, !didHandleAppear
+            else { return }
+            didHandleAppear = true
             // B3/C4 rule lists compile on demand at first
             // web-view creation (makeWebView), not at
             // launch: domain lock is opt-in (default off)
@@ -444,6 +556,16 @@ struct ContentView: View {
                 activatedAccountIDs.insert(pending.id)
                 webViewStore.selectedAccountID = pending.id
                 accountStore.selectAccount(id: pending.id)
+            } else if let pendingColdSelectID,
+                      let tapped = accountStore.accounts.first(
+                          where: { $0.id == pendingColdSelectID }
+                      ) {
+                // Skeleton account-bar tap queued before the
+                // store loaded: honour it as the selection.
+                self.pendingColdSelectID = nil
+                activatedAccountIDs.insert(tapped.id)
+                webViewStore.selectedAccountID = tapped.id
+                accountStore.selectAccount(id: tapped.id)
             } else if let selected = accountStore.selectedAccount {
                 activatedAccountIDs.insert(selected.id)
             }
@@ -694,7 +816,10 @@ struct ContentView: View {
             .alert(
                 accountStore.t("settings"),
                 isPresented: Binding(
-                    get: { accountStore.recoveryNotice != nil },
+                    get: {
+                        accountStore.isLoaded
+                            && accountStore.recoveryNotice != nil
+                    },
                     set: { if !$0 { accountStore.recoveryNotice = nil } }
                 )
             ) {
@@ -763,7 +888,10 @@ struct ContentView: View {
             .alert(
                 accountStore.t("settings"),
                 isPresented: Binding(
-                    get: { accountStore.saveError != nil },
+                    get: {
+                        accountStore.isLoaded
+                            && accountStore.saveError != nil
+                    },
                     set: { if !$0 { accountStore.saveError = nil } }
                 )
             ) {
@@ -2318,6 +2446,23 @@ struct ContentView: View {
             let info = await UpdateChecker.check()
             accountStore.noteUpdateCheck(info: info)
         }
+    }
+}
+
+/// Sole ContentView-side subscriber to login-state
+/// publishes (see body background): re-renders only itself
+/// (clear, hit-test transparent) and forwards changes to
+/// the A8 prompt logic.
+private struct LoginStateObserverView: View {
+    @ObservedObject var signal: LoginStateSignal
+    var onChange: ([UUID: LoginState]) -> Void
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .onChange(of: signal.states) { _, states in
+                onChange(states)
+            }
     }
 }
 

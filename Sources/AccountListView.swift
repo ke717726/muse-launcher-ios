@@ -4,6 +4,9 @@ import SwiftUI
 /// swipe edit/delete and login-state indicators.
 struct AccountListView: View {
     @ObservedObject var store: AccountStore
+    /// Login-state text/dots refresh from the narrow signal
+    /// (1.5.8 (69)), not a whole-store publish.
+    @ObservedObject private var loginSignal: LoginStateSignal
     var webViewStore: WebViewStore?
     @Environment(\.dismiss) private var dismiss
 
@@ -27,6 +30,23 @@ struct AccountListView: View {
     var onSelect: (Account) -> Void
     var onDelete: (Account) -> Void
     var onOpenGroup: (WorkGroup) -> Void = { _ in }
+
+    init(
+        store: AccountStore,
+        webViewStore: WebViewStore? = nil,
+        onSelect: @escaping (Account) -> Void,
+        onDelete: @escaping (Account) -> Void,
+        onOpenGroup: @escaping (WorkGroup) -> Void = { _ in }
+    ) {
+        _store = ObservedObject(wrappedValue: store)
+        _loginSignal = ObservedObject(
+            wrappedValue: store.loginStateSignal
+        )
+        self.webViewStore = webViewStore
+        self.onSelect = onSelect
+        self.onDelete = onDelete
+        self.onOpenGroup = onOpenGroup
+    }
 
     /// Filtered groups/accounts plus each group's joined member
     /// names, computed in ONE pass per body evaluation. The old
@@ -72,6 +92,7 @@ struct AccountListView: View {
     }
 
     var body: some View {
+        _ = loginSignal.states.count
         let filteredSnapshot = filtered
         return NavigationStack {
             Group {

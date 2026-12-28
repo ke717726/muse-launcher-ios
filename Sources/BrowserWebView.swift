@@ -345,6 +345,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         /// page can bypass by posting to the handler directly,
         /// so native concurrency/size caps are the hard bound.
         let isExternal: Bool
+        let sourceHost: String?
         var receivedSize: Int64 = 0
         var nextSeq = 0
         var lastActivity = Date()
@@ -356,7 +357,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             fileName: String,
             mimeType: String,
             expectedSize: Int64?,
-            isExternal: Bool
+            isExternal: Bool,
+            sourceHost: String?
         ) {
             self.fileHandle = fileHandle
             self.tempURL = tempURL
@@ -364,6 +366,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             self.mimeType = mimeType
             self.expectedSize = expectedSize
             self.isExternal = isExternal
+            self.sourceHost = sourceHost
         }
     }
     private var blobTransfers: [String: BlobTransfer] = [:]
@@ -485,7 +488,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// always called exactly once; no presenter = refuse.
     private func confirmNonMuseDownload(
         host: String?,
-        webView: WKWebView,
+        webView: WKWebView?,
+        fileName: String? = nil,
         completion: @escaping (Bool) -> Void
     ) {
         DispatchQueue.main.async { [self] in
@@ -513,8 +517,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                     zh: "下载文件？", en: "Download file?"
                 ),
                 message: localized(
-                    zh: "\(host ?? "") 想要下载一个文件到本机。",
-                    en: "\(host ?? "") wants to download a file to this device."
+                    zh: "\(host ?? "") 想要下载文件\(fileName.map { "「\($0)」" } ?? "")到本机。",
+                    en: "\(host ?? "") wants to download \(fileName ?? "a file") to this device."
                 ),
                 preferredStyle: .alert
             )
@@ -1875,7 +1879,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         case "begin":
             beginBlobTransfer(
                 id: transferID, body: body,
-                isExternal: isExternalFrame
+                isExternal: isExternalFrame,
+                sourceHost: frameURL.host
             )
         case "chunk":
             appendBlobChunk(id: transferID, body: body)
@@ -2003,7 +2008,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     private func beginBlobTransfer(
         id: String,
         body: [String: Any],
-        isExternal: Bool
+        isExternal: Bool,
+        sourceHost: String?
     ) {
         pruneStaleBlobTransfers()
         abortBlobTransfer(id: id)
@@ -2062,7 +2068,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             fileName: String((body["name"] as? String ?? "").prefix(512)),
             mimeType: String((body["mime"] as? String ?? "").prefix(128)),
             expectedSize: expectedSize,
-            isExternal: isExternal
+            isExternal: isExternal,
+            sourceHost: sourceHost
         )
         blobSelfRetain = self
         scheduleBlobPruneCheck()
@@ -2171,7 +2178,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // between end and move must not delete the file. The
         // retain ends with this block; blobSelfRetain is
         // cleared below once no transfer remains.
-        if blobTransfers.isEmpty { blobSelfRetain = nil }
+        if blobTransfers.isEmpty, !transfer.isExternal {
+            blobSelfRetain = nil
+        }
         blobWriteQueue.async { [self] in
             try? transfer.fileHandle.close()
             let actualSize = (try? FileManager.default.attributesOfItem(
@@ -2182,42 +2191,86 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 || (transfer.expectedSize != nil
                     && transfer.expectedSize != actualSize) {
                 try? FileManager.default.removeItem(at: transfer.tempURL)
+                DispatchQueue.main.async { [self] in
+                    if blobTransfers.isEmpty {
+                        blobSelfRetain = nil
+                    }
+                }
                 self.presentDownloadAlert(
                     title: self.t("download_failed"),
                     message: self.t("download_blob_failed")
                 )
                 return
             }
-            // Same atomic reservation as WKDownload: the move below
-            // is not the claim — another account could otherwise
-            // reserve this name between the existence check and it.
-            guard let destination = DownloadFileStore.reserveUniqueDestination(
-                suggestedFilename: transfer.fileName,
-                mimeType: transfer.mimeType.isEmpty ? nil : transfer.mimeType
-            ) else {
-                try? FileManager.default.removeItem(at: transfer.tempURL)
-                self.presentDownloadAlert(
-                    title: self.t("download_failed"),
-                    message: self.t("download_missing")
-                )
+            // M-1: external blob bytes sit in a non-visible
+            // temp file until the user confirms; only then do
+            // they land in Documents/Downloads. A hostile page
+            // posting directly to mlDownload (bypassing the JS
+            // gesture gate) cannot plant a visible file.
+            if transfer.isExternal {
+                DispatchQueue.main.async { [self] in
+                    confirmNonMuseDownload(
+                        host: transfer.sourceHost,
+                        webView: nil,
+                        fileName: transfer.fileName.isEmpty
+                            ? nil : String(transfer.fileName
+                                .unicodeScalars.filter {
+                                    !CharacterSet.controlCharacters
+                                        .contains($0)
+                                }.prefix(80))
+                    ) { [self] confirmed in
+                        blobWriteQueue.async { [self] in
+                            if confirmed {
+                                finalizeBlobTransfer(transfer)
+                            } else {
+                                try? FileManager.default.removeItem(
+                                    at: transfer.tempURL
+                                )
+                            }
+                        }
+                        if blobTransfers.isEmpty {
+                            blobSelfRetain = nil
+                        }
+                    }
+                }
                 return
             }
-            do {
-                try FileManager.default.moveItem(at: transfer.tempURL, to: destination)
-            } catch {
-                DownloadFileStore.releaseReservedDestination(destination)
-                try? FileManager.default.removeItem(at: transfer.tempURL)
-                self.presentDownloadAlert(
-                    title: self.t("download_failed"),
-                    message: error.localizedDescription
-                )
-                return
-            }
-            // The file exists on disk now; existence checks alone
-            // keep later same-name downloads off this path.
-            DownloadFileStore.releaseReservedDestination(destination)
-            self.presentDownloadComplete(for: destination)
+            finalizeBlobTransfer(transfer)
         }
+    }
+
+    /// Move a completed blob temp file into Downloads.
+    /// Runs on blobWriteQueue.
+    private func finalizeBlobTransfer(_ transfer: BlobTransfer) {
+        // Same atomic reservation as WKDownload: the move below
+        // is not the claim — another account could otherwise
+        // reserve this name between the existence check and it.
+        guard let destination = DownloadFileStore.reserveUniqueDestination(
+            suggestedFilename: transfer.fileName,
+            mimeType: transfer.mimeType.isEmpty ? nil : transfer.mimeType
+        ) else {
+            try? FileManager.default.removeItem(at: transfer.tempURL)
+            self.presentDownloadAlert(
+                title: self.t("download_failed"),
+                message: self.t("download_missing")
+            )
+            return
+        }
+        do {
+            try FileManager.default.moveItem(at: transfer.tempURL, to: destination)
+        } catch {
+            DownloadFileStore.releaseReservedDestination(destination)
+            try? FileManager.default.removeItem(at: transfer.tempURL)
+            self.presentDownloadAlert(
+                title: self.t("download_failed"),
+                message: error.localizedDescription
+            )
+            return
+        }
+        // The file exists on disk now; existence checks alone
+        // keep later same-name downloads off this path.
+        DownloadFileStore.releaseReservedDestination(destination)
+        self.presentDownloadComplete(for: destination)
     }
 
     private func abortBlobTransfer(id: String) {

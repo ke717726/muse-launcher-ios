@@ -6,6 +6,11 @@ import UIKit
 /// publishes them after the candidate state has been persisted.
 struct AccountEditView: View {
     @ObservedObject var store: AccountStore
+    /// Narrow signals (1.5.8 (69)): avatar decode landing /
+    /// login-state probe refresh this form without a store
+    /// publish redrawing every other observer.
+    @ObservedObject private var avatarRefresh: AvatarRefreshSignal
+    @ObservedObject private var loginSignal: LoginStateSignal
     var webViewStore: WebViewStore?
     @Environment(\.dismiss) private var dismiss
 
@@ -52,6 +57,12 @@ struct AccountEditView: View {
 
     init(store: AccountStore, webViewStore: WebViewStore? = nil, account: Account?) {
         _store = ObservedObject(wrappedValue: store)
+        _avatarRefresh = ObservedObject(
+            wrappedValue: store.avatarRefresh
+        )
+        _loginSignal = ObservedObject(
+            wrappedValue: store.loginStateSignal
+        )
         self.webViewStore = webViewStore
         accountID = account?.id
         if let account {
@@ -68,6 +79,10 @@ struct AccountEditView: View {
     }
 
     var body: some View {
+        // Narrow-signal subscriptions (see declarations):
+        // read once so the dependency is explicit.
+        _ = avatarRefresh.version
+        _ = loginSignal.states.count
         // Resolved once per body pass (linear scan); the sections
         // below used to each re-scan store.accounts.
         let existing = existingAccount
@@ -225,7 +240,21 @@ struct AccountEditView: View {
                           generation == photoSelectionGeneration
                     else { return }
                     let encoded = await Task.detached(priority: .userInitiated) {
-                        guard let image = UIImage(data: data) else {
+                        // ImageIO downsample to 512px BEFORE any
+                        // full bitmap exists (1.5.8 (69)): a
+                        // 48MP pick used to materialise whole
+                        // (~190MB) just to shrink to a 512px
+                        // avatar. Caps are looser than the
+                        // avatar-file ones -- the data is the
+                        // user's own pick, already in memory --
+                        // but declared dimensions are still
+                        // bounded before decode.
+                        guard let image = AvatarImagePredecoder
+                            .decode(
+                                data: data, maxPixelSize: 512,
+                                maxFileBytes: 64 * 1024 * 1024,
+                                maxDeclaredPixels: 12000
+                            ) else {
                             return Data?.none
                         }
                         return Self.encodeAvatar(image)
@@ -499,19 +528,45 @@ struct AccountEditView: View {
 /// account bar uses the circular form centred in its capsule;
 /// lists keep the rounded-square tile.
 ///
-/// The outer view observes the store (login dot + avatar file can
-/// change under it), but the rendered tile is an Equatable inner
-/// view: an unrelated store publish (update info, another
-/// account's login state) re-evaluates only this cheap
-/// lookup, not every avatar's image/clip/overlay subtree.
+/// The outer view observes the store (avatar file can
+/// change under it) plus the narrow avatar/login signals,
+/// but the rendered tile is an Equatable inner view: an
+/// unrelated publish re-evaluates only this cheap lookup,
+/// not every avatar's image/clip/overlay subtree.
 struct AccountAvatarView: View {
     @ObservedObject var store: AccountStore
+    /// Avatar/login publishes land on these narrow signals
+    /// (1.5.8 (69)), so a decode or cookie probe re-renders
+    /// tiles only, not every store observer's whole tree.
+    @ObservedObject private var avatarRefresh: AvatarRefreshSignal
+    @ObservedObject private var loginSignal: LoginStateSignal
     let account: Account
     var size: CGFloat = 44
     var circular: Bool = false
 
+    init(
+        store: AccountStore,
+        account: Account,
+        size: CGFloat = 44,
+        circular: Bool = false
+    ) {
+        _store = ObservedObject(wrappedValue: store)
+        _avatarRefresh = ObservedObject(
+            wrappedValue: store.avatarRefresh
+        )
+        _loginSignal = ObservedObject(
+            wrappedValue: store.loginStateSignal
+        )
+        self.account = account
+        self.size = size
+        self.circular = circular
+    }
+
     var body: some View {
-        AvatarTile(
+        // Explicit narrow-signal dependency (see above).
+        _ = avatarRefresh.version
+        _ = loginSignal.states.count
+        return AvatarTile(
             image: store.avatarImage(for: account),
             account: account,
             loginState: store.loginStates[account.id] ?? .unknown,
