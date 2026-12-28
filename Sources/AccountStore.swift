@@ -75,7 +75,7 @@ final class AccountStore: ObservableObject {
         }
     }
     private var cachedGroupByID: [UUID: WorkGroup] = [:]
-    private var cachedGroupMemberIDs: [UUID: Set<UUID>] = []
+    private var cachedGroupMemberIDs: [UUID: Set<UUID>] = [:]
     @Published private(set) var mergedThreads: [MergedThreadRecord] = []
     @Published private(set) var taskBoardEnabled: Bool = false
     @Published var recoveryNotice: String?
