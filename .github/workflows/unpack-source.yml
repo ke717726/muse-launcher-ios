@@ -1,4 +1,4 @@
-name: Unpack MuseLauncher 1.5.7 (53) source
+name: Unpack MuseLauncher 1.5.7 (57) source
 # Kept (not deleted) so the existing "push a source zip to main" flow keeps
 # working; the exact-version check below makes an old (or newer, mismatched)
 # zip fail instead of downgrading/renaming the repo under a 1.5.7 zip name.
@@ -196,14 +196,14 @@ jobs:
           fi
           test -s /tmp/src/project.yml
           grep -q 'PRODUCT_BUNDLE_IDENTIFIER: com.misskey24.muselauncher' /tmp/src/project.yml
-          # Exact version: this zip name/workflow pair is 1.5.7 (53) only.
+          # Exact version: this zip name/workflow pair is 1.5.7 (57) only.
           # A floor (>=) would let a 1.5.8 tree unpack under the 1.5.7 zip
           # name and then fail build.yml's exact guard after committing.
           VERSION=$(sed -n 's/.*MARKETING_VERSION:[[:space:]]*"\?\([0-9.]*\)"\?.*/\1/p' /tmp/src/project.yml | head -1)
           BUILD=$(sed -n 's/.*CURRENT_PROJECT_VERSION:[[:space:]]*"\?\([0-9]*\)"\?.*/\1/p' /tmp/src/project.yml | head -1)
           echo "Source zip version: ${VERSION:-?} (${BUILD:-?})"
-          if [ "$VERSION" != "1.5.7" ] || [ "$BUILD" != "53" ]; then
-            echo "Refusing source not exactly 1.5.7 (53): $VERSION ($BUILD)" >&2; exit 1
+          if [ "$VERSION" != "1.5.7" ] || [ "$BUILD" != "57" ]; then
+            echo "Refusing source not exactly 1.5.7 (57): $VERSION ($BUILD)" >&2; exit 1
           fi
           # Required files: the FULL manifest (56 files), mirrored from
           # Scripts/source-manifest.txt. A zip missing any of them would
@@ -297,7 +297,8 @@ jobs:
           info = plistlib.loads((root / "Info.plist").read_bytes())
           usage = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
                    "NSPhotoLibraryUsageDescription",
-                   "NSPhotoLibraryAddUsageDescription"]
+                   "NSPhotoLibraryAddUsageDescription",
+                   "NSFaceIDUsageDescription"]
           for k in usage:
               check(isinstance(info.get(k), str) and info[k].strip(), f"Info.plist lacks {k}")
           check(info.get("CFBundleLocalizations") == ["en", "zh-Hans"],
@@ -341,7 +342,7 @@ jobs:
               check(en[k].strip() and zh[k].strip() and en[k] != zh[k],
                     f"InfoPlist.strings {k} empty or identical en/zh")
           project = (root / "project.yml").read_text(encoding="utf-8")
-          for needle in ('MARKETING_VERSION: "1.5.7"', 'CURRENT_PROJECT_VERSION: "53"',
+          for needle in ('MARKETING_VERSION: "1.5.7"', 'CURRENT_PROJECT_VERSION: "57"',
                          "- path: en.lproj\n", "- path: zh-Hans.lproj\n",
                          "postGenCommand:", "knownRegions",
                          "PRODUCT_BUNDLE_IDENTIFIER: com.misskey24.muselauncher",

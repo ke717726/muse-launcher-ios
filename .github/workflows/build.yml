@@ -40,7 +40,7 @@ jobs:
   # on a cheap Linux runner before any macOS build or Release upload.
   # publish needs build, which needs this job with proceed=true.
   guard:
-    name: Guard tree state (no source zip / hidden, 1.5.7 (53))
+    name: Guard tree state (no source zip / hidden, 1.5.7 (57))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -579,14 +579,14 @@ jobs:
             # release's notes otherwise keep naming the previous commit
             # while the asset now comes from this one.
             gh release edit v1.5.7 \
-              --title "MuseLauncher 1.5.7 (53)" \
-              --notes "Unsigned IPA for MuseLauncher 1.5.7 (53), built on macos-26 from commit $GITHUB_SHA. Bundle ID com.misskey24.muselauncher. Minimum iOS 17.0. IPA sha256: $IPA_SHA256 (see MuseLauncher-unsigned.ipa.sha256)."
+              --title "MuseLauncher 1.5.7 (57)" \
+              --notes "Unsigned IPA for MuseLauncher 1.5.7 (57), built on macos-26 from commit $GITHUB_SHA. Bundle ID com.misskey24.muselauncher. Minimum iOS 17.0. IPA sha256: $IPA_SHA256 (see MuseLauncher-unsigned.ipa.sha256)."
           else
             test -z "$TAG_SHA" || { echo "Tag v1.5.7 exists without a release; refusing" >&2; exit 1; }
             gh release create v1.5.7 MuseLauncher-unsigned.ipa MuseLauncher-unsigned.ipa.sha256 \
               --target "$GITHUB_SHA" \
-              --title "MuseLauncher 1.5.7 (53)" \
-              --notes "Unsigned IPA for MuseLauncher 1.5.7 (53), built on macos-26 from commit $GITHUB_SHA. Bundle ID com.misskey24.muselauncher. Minimum iOS 17.0. IPA sha256: $IPA_SHA256 (see MuseLauncher-unsigned.ipa.sha256)."
+              --title "MuseLauncher 1.5.7 (57)" \
+              --notes "Unsigned IPA for MuseLauncher 1.5.7 (57), built on macos-26 from commit $GITHUB_SHA. Bundle ID com.misskey24.muselauncher. Minimum iOS 17.0. IPA sha256: $IPA_SHA256 (see MuseLauncher-unsigned.ipa.sha256)."
           fi
           # Post-conditions: the tag still resolves to the built
           # commit, and the published asset digest matches the IPA
