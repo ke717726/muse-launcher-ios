@@ -156,8 +156,8 @@ struct CredentialActionsView: View {
             .sheet(
                 item: $activeSheet,
                 onDismiss: { handleSheetDismissed() },
-                content: { sheet in
-                    sheetContent(sheet)
+                content: { (presentedSheet: ActiveSheet) in
+                    sheetContent(presentedSheet)
                         .opaqueSheetBackground()
                 }
             )
@@ -184,8 +184,8 @@ struct CredentialActionsView: View {
     }
 
     @ViewBuilder
-    private func sheetContent(_ sheet: ActiveSheet) -> some View {
-        switch sheet {
+    private func sheetContent(_ presentedSheet: ActiveSheet) -> some View {
+        switch presentedSheet {
         case .exportPassword:
             PasswordSheet(
                 store: store,
@@ -231,9 +231,9 @@ struct CredentialActionsView: View {
         }
     }
 
-    private func presentSheet(_ sheet: ActiveSheet) {
-        lastPresentedSheet = sheet
-        activeSheet = sheet
+    private func presentSheet(_ presentedSheet: ActiveSheet) {
+        lastPresentedSheet = presentedSheet
+        activeSheet = presentedSheet
     }
 
     private func handleSheetDismissed() {
