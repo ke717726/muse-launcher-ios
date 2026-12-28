@@ -1,0 +1,445 @@
+name: Unpack MuseLauncher 1.5.7 (60) source
+# Kept (not deleted) so the existing "push a source zip to main" flow keeps
+# working; the exact-version check below makes an old (or newer, mismatched)
+# zip fail instead of downgrading/renaming the repo under a 1.5.7 zip name.
+# Only the exact 1.5.7 zip name triggers on push. Package the zip with
+# Scripts/package-source.sh (worktree + Scripts/source-manifest.txt); the
+# required-file list below mirrors that manifest and must be updated with it.
+# Ordering vs build.yml: a zip-only push is paths-ignored there, and a
+# mixed push's guard job skips build/publish (green, proceed=false), so
+# the old source can never build/publish first. This workflow removes the zip (and
+# hidden/) in its commit, then explicitly dispatches build.yml on the new
+# tree. (A push made with GITHUB_TOKEN does not itself trigger other
+# workflows, hence the explicit dispatch at the end.)
+"on":
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [MuseLauncher-1.5.7-source.zip]
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: unpack-source-156-32
+  cancel-in-progress: false
+jobs:
+  unpack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # persist-credentials stays on (default): this job pushes the unpack
+      # commit (checkout v7 keeps that credential in a separate file under
+      # $RUNNER_TEMP, not in .git/config; git fetch/push still work).
+      # ref pins the exact triggering commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+      - name: Unpack and commit source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Main-only: a manual dispatch from another branch must never
+          # unpack-and-push onto main.
+          test "$GITHUB_REF" = "refs/heads/main" \
+            || { echo "Unpack only runs on main, got $GITHUB_REF" >&2; exit 1; }
+          ZIP=MuseLauncher-1.5.7-source.zip
+          if [ ! -f "$ZIP" ] || [ -L "$ZIP" ]; then
+            echo "No $ZIP in this tree: unpack only runs on a push (or manual" >&2
+            echo "dispatch) whose tree contains that exact zip on main." >&2
+            exit 1
+          fi
+          # Size caps (mirrored in Scripts/package-source.sh): the real
+          # package is well under 1 MiB; 16 MiB compressed / 64 MiB total
+          # uncompressed / 8 MiB per file / 512 entries leaves huge headroom
+          # while stopping zip bombs and accidental binary dumps.
+          ZIP_SIZE=$(stat -c %s "$ZIP")
+          echo "Source zip: $ZIP_SIZE bytes"
+          test "$ZIP_SIZE" -le 16777216 \
+            || { echo "Source zip over 16 MiB cap: $ZIP_SIZE" >&2; exit 1; }
+          rm -rf /tmp/src && mkdir -p /tmp/src
+          # Validate each entry before writing it, extracting with Python
+          # instead of unzip: unzip happily creates symlink
+          # entries, and a later entry under that link would be written
+          # through it to wherever it points (outside /tmp/src), after
+          # which cp -a would carry the link into the repo. Here any
+          # non-regular entry is refused up front:
+          #   - symlink entries (unix mode S_IFLNK; Info-ZIP also stores
+          #     hard links this way, so those are refused too -- the zip
+          #     format has no separate hard-link entry type)
+          #   - FIFO / device / socket entries, encrypted entries
+          #   - absolute, drive-letter, backslash, "." or ".." components
+          #     (a leading "./" is normalized away), empty components
+          #   - duplicate normalized paths (incl. case-folded duplicates,
+          #     which collide on case-insensitive filesystems),
+          #     file-as-parent conflicts
+          #   - anything under hidden/ (removed from the repo for good)
+          #   - top-level entries outside the whitelist, build junk
+          #     (*.ipa/*.zip/*.xcodeproj/build/Payload/DerivedData/.DS_Store,
+          #     .git/.gitmodules), and size-cap violations (entries > 512,
+          #     per-file > 8 MiB, total uncompressed > 64 MiB, counted both
+          #     from headers and from bytes actually written)
+          # Files are created O_EXCL|O_NOFOLLOW under a realpath-checked
+          # destination, and parent components are re-checked to be real
+          # directories, so extraction cannot escape /tmp/src.
+          python3 - "$ZIP" /tmp/src <<'PY'
+          import os, stat, sys, zipfile
+          zip_path, dest = sys.argv[1], sys.argv[2]
+          root = os.path.realpath(dest)
+          def refuse(msg):
+              raise SystemExit(f"Refusing source zip: {msg}")
+          seen, files, folded = set(), set(), set()
+          total_written = 0
+          TOP_OK = {".github", ".gitignore", "Assets.xcassets", "Info.plist",
+                    "PrivacyInfo.xcprivacy", "README.md", "Scripts", "Sources",
+                    "codemagic.yaml", "en.lproj", "project.yml", "project-share.yml",
+                    "MuseLauncher.entitlements", "ShareExtension",
+                    "zh-Hans.lproj"}
+          JUNK_PARTS = {"build", "Payload", "DerivedData", "xcuserdata",
+                        ".git", ".gitmodules", ".DS_Store"}
+          with zipfile.ZipFile(zip_path) as z:
+              infos = z.infolist()
+              if len(infos) > 512:
+                  refuse(f"too many entries: {len(infos)} (> 512)")
+              declared = sum(i.file_size for i in infos if not i.is_dir())
+              if declared > 64 * 1024 * 1024:
+                  refuse(f"total uncompressed {declared} bytes (> 64 MiB cap)")
+              for info in infos:
+                  raw = info.filename
+                  if not raw or "\x00" in raw or "\\" in raw:
+                      refuse(f"bad entry name {raw!r}")
+                  name = raw
+                  while name.startswith("./"):
+                      name = name[2:]
+                  if (not name or name.startswith("/")
+                          or (len(name) >= 2 and name[1] == ":" and name[0].isalpha())):
+                      refuse(f"absolute entry {raw!r}")
+                  is_dir = name.endswith("/")
+                  parts = name.rstrip("/").split("/")
+                  if any(p in ("", ".", "..") for p in parts):
+                      refuse(f"traversing entry {raw!r}")
+                  norm = "/".join(parts)
+                  if norm in seen:
+                      refuse(f"duplicate entry {norm!r}")
+                  if norm.casefold() in folded:
+                      refuse(f"case-folded duplicate entry {norm!r}")
+                  folded.add(norm.casefold())
+                  if parts[0] == "hidden":
+                      refuse("hidden/ must not be in the source zip")
+                  if parts[0] not in TOP_OK:
+                      refuse(f"top-level entry outside whitelist {raw!r}")
+                  if any(p in JUNK_PARTS or p.endswith((".ipa", ".zip", ".xcodeproj", ".xcarchive"))
+                         for p in parts):
+                      refuse(f"build-junk entry {raw!r}")
+                  if not is_dir and info.file_size > 8 * 1024 * 1024:
+                      refuse(f"entry over 8 MiB cap {raw!r}: {info.file_size}")
+                  if info.flag_bits & 0x1:
+                      refuse(f"encrypted entry {raw!r}")
+                  mode = (info.external_attr >> 16) & 0xFFFF
+                  typ = stat.S_IFMT(mode) if mode else 0
+                  if typ not in (0, stat.S_IFREG, stat.S_IFDIR):
+                      refuse(f"non-regular entry {raw!r} (unix mode {oct(mode)}): "
+                             "symlink/hard-link/special entries are not allowed")
+                  if is_dir and typ == stat.S_IFREG:
+                      refuse(f"directory entry with regular-file mode {raw!r}")
+                  if not is_dir and typ == stat.S_IFDIR:
+                      refuse(f"file entry with directory mode {raw!r}")
+                  for i in range(1, len(parts)):
+                      if "/".join(parts[:i]) in files:
+                          refuse(f"entry under a file entry {raw!r}")
+                  if not is_dir and any(s.startswith(norm + "/") for s in seen):
+                      refuse(f"file entry is a parent of another entry {raw!r}")
+                  seen.add(norm)
+                  target = os.path.join(root, *parts)
+                  if os.path.commonpath([root, target]) != root:
+                      refuse(f"entry escapes destination {raw!r}")
+                  if is_dir:
+                      os.makedirs(target, exist_ok=True)
+                      continue
+                  files.add(norm)
+                  cur = root
+                  for p in parts[:-1]:
+                      cur = os.path.join(cur, p)
+                      if os.path.islink(cur):
+                          refuse(f"symlink in destination path for {raw!r}")
+                      os.makedirs(cur, exist_ok=True)
+                      if os.path.islink(cur) or not os.path.isdir(cur):
+                          refuse(f"non-directory in destination path for {raw!r}")
+                  flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                  fd = os.open(target, flags, 0o644)
+                  written = 0
+                  with os.fdopen(fd, "wb") as out, z.open(info, "r") as inp:
+                      while True:
+                          chunk = inp.read(1024 * 1024)
+                          if not chunk:
+                              break
+                          written += len(chunk)
+                          total_written += len(chunk)
+                          if written > 8 * 1024 * 1024 or total_written > 64 * 1024 * 1024:
+                              refuse(f"entry exceeds size cap while writing {raw!r}")
+                          out.write(chunk)
+                  if mode & 0o111:
+                      os.chmod(target, 0o755)
+          PY
+          # Defence in depth on the extracted tree: no links or special
+          # files at all, and no hard-linked regular files (link count > 1
+          # would mean an entry aliased a file outside the zip).
+          if find /tmp/src \( -type l -o \( ! -type f ! -type d \) \) -print | grep -q .; then
+            echo "Refusing extracted tree with symlink/special files:" >&2
+            find /tmp/src \( -type l -o \( ! -type f ! -type d \) \) -print >&2
+            exit 1
+          fi
+          if find /tmp/src -type f -links +1 -print | grep -q .; then
+            echo "Refusing extracted tree with hard-linked files:" >&2
+            find /tmp/src -type f -links +1 -print >&2
+            exit 1
+          fi
+          test -s /tmp/src/project.yml
+          grep -q 'PRODUCT_BUNDLE_IDENTIFIER: com.misskey24.muselauncher' /tmp/src/project.yml
+          # Exact version: this zip name/workflow pair is 1.5.7 (60) only.
+          # A floor (>=) would let a 1.5.8 tree unpack under the 1.5.7 zip
+          # name and then fail build.yml's exact guard after committing.
+          VERSION=$(sed -n 's/.*MARKETING_VERSION:[[:space:]]*"\?\([0-9.]*\)"\?.*/\1/p' /tmp/src/project.yml | head -1)
+          BUILD=$(sed -n 's/.*CURRENT_PROJECT_VERSION:[[:space:]]*"\?\([0-9]*\)"\?.*/\1/p' /tmp/src/project.yml | head -1)
+          echo "Source zip version: ${VERSION:-?} (${BUILD:-?})"
+          if [ "$VERSION" != "1.5.7" ] || [ "$BUILD" != "60" ]; then
+            echo "Refusing source not exactly 1.5.7 (60): $VERSION ($BUILD)" >&2; exit 1
+          fi
+          # Required files: the FULL manifest (56 files), mirrored from
+          # Scripts/source-manifest.txt. A zip missing any of them would
+          # silently drop sources/assets/localization/privacy manifest on
+          # unpack, because the worktree top level is cleaned below.
+          REQUIRED=".github/workflows/build.yml
+          .github/workflows/unpack-source.yml
+          .gitignore
+          Assets.xcassets/AppIcon.appiconset/Contents.json
+          Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          Assets.xcassets/Contents.json
+          Info.plist
+          MuseLauncher.entitlements
+          PrivacyInfo.xcprivacy
+          README.md
+          Scripts/package-source.sh
+          Scripts/source-manifest.txt
+          Scripts/validate-swift-syntax.sh
+          ShareExtension/Info.plist
+          ShareExtension/PrivacyInfo.xcprivacy
+          ShareExtension/ShareExtension.entitlements
+          ShareExtension/ShareViewController.swift
+          Sources/Account.swift
+          Sources/AccountEditView.swift
+          Sources/AccountListView.swift
+          Sources/AccountQuota.swift
+          Sources/AccountStore.swift
+          Sources/BrowserWebView.swift
+          Sources/ContentView.swift
+          Sources/CookieService.swift
+          Sources/CredentialActionsView.swift
+          Sources/CredentialArchive.swift
+          Sources/CredentialService.swift
+          Sources/FeatureData.swift
+          Sources/FeatureGroup.swift
+          Sources/FeatureSystem.swift
+          Sources/FeatureWeb.swift
+          Sources/InputStability.swift
+          Sources/KeychainHelper.swift
+          Sources/Localization.swift
+          Sources/MuseLauncherApp.swift
+          Sources/Scripts.swift
+          Sources/SettingsView.swift
+          Sources/SharedSpace.swift
+          Sources/SharedSpaceViews.swift
+          Sources/SurfaceStyle.swift
+          Sources/TaskBoard.swift
+          Sources/URLPolicy.swift
+          Sources/UpdateChecker.swift
+          Sources/WebViewStore.swift
+          Sources/WorkGroup.swift
+          Sources/WorkGroupViews.swift
+          Sources/Workflow.swift
+          Sources/WorkflowEngine.swift
+          Sources/WorkflowViews.swift
+          Sources/ZipArchive.swift
+          codemagic.yaml
+          en.lproj/InfoPlist.strings
+          project-share.yml
+          project.yml
+          zh-Hans.lproj/InfoPlist.strings"
+          for f in $REQUIRED; do
+            test -s "/tmp/src/$f" || { echo "Missing/empty required file in zip: $f" >&2; exit 1; }
+          done
+          # The zip's own manifest must agree with this hard-coded list;
+          # drift means the workflow was not updated first (direct push).
+          grep -v '^#' /tmp/src/Scripts/source-manifest.txt | grep -v '^$' > /tmp/manifest-in-zip.txt
+          printf '%s\n' "$REQUIRED" > /tmp/manifest-required.txt
+          diff -u /tmp/manifest-required.txt /tmp/manifest-in-zip.txt \
+            || { echo "Zip manifest differs from unpack whitelist; update workflow first" >&2; exit 1; }
+          # No extra files beyond the manifest either: unpack replaces the
+          # tree, so anything extra would land in the repo unreviewed.
+          (cd /tmp/src && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > /tmp/files-in-zip.txt
+          LC_ALL=C sort /tmp/manifest-required.txt > /tmp/manifest-sorted.txt
+          diff -u /tmp/manifest-sorted.txt /tmp/files-in-zip.txt \
+            || { echo "Zip file set differs from manifest (extra/missing files)" >&2; exit 1; }
+          grep -qx 'hidden/' /tmp/src/.gitignore || { echo "Source zip .gitignore lacks hidden/ entry" >&2; exit 1; }
+          # Structured validation of the zip tree, inline on purpose:
+          # the zip's own Scripts/validate-swift-syntax.sh is untrusted
+          # input here and must never execute in this write-token job.
+          # This subset mirrors the validator's plist/privacy-pairing/
+          # strings/project checks; build.yml's guard re-runs the full
+          # validator on the committed tree before anything builds.
+          python3 - <<'PYEOF'
+          import plistlib, re
+          from pathlib import Path
+          root = Path("/tmp/src")
+          def check(cond, msg):
+              if not cond:
+                  raise SystemExit(f"Refusing source zip: {msg}")
+          info = plistlib.loads((root / "Info.plist").read_bytes())
+          usage = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription",
+                   "NSPhotoLibraryUsageDescription",
+                   "NSPhotoLibraryAddUsageDescription",
+                   "NSFaceIDUsageDescription"]
+          for k in usage:
+              check(isinstance(info.get(k), str) and info[k].strip(), f"Info.plist lacks {k}")
+          check(info.get("CFBundleLocalizations") == ["en", "zh-Hans"],
+                "CFBundleLocalizations != [en, zh-Hans]")
+          docs = info.get("CFBundleDocumentTypes") or []
+          check(len(docs) == 1 and docs[0].get("LSItemContentTypes") == ["com.misskey24.musecred"]
+                and docs[0].get("CFBundleTypeExtensions") == ["musecred"]
+                and docs[0].get("CFBundleTypeRole") == "Viewer"
+                and docs[0].get("LSHandlerRank") == "Owner",
+                "CFBundleDocumentTypes musecred declaration wrong")
+          ut = info.get("UTExportedTypeDeclarations") or []
+          check(len(ut) == 1 and ut[0].get("UTTypeIdentifier") == "com.misskey24.musecred"
+                and ut[0].get("UTTypeConformsTo") == ["public.data"]
+                and ut[0].get("UTTypeTagSpecification", {}).get(
+                    "public.filename-extension") == ["musecred"],
+                "UTExportedTypeDeclarations musecred declaration wrong")
+          privacy = plistlib.loads((root / "PrivacyInfo.xcprivacy").read_bytes())
+          check(privacy.get("NSPrivacyTracking") is False
+                and privacy.get("NSPrivacyTrackingDomains") == []
+                and privacy.get("NSPrivacyCollectedDataTypes") == [],
+                "privacy tracking/collected-data declarations wrong")
+          got = {e["NSPrivacyAccessedAPIType"]: e["NSPrivacyAccessedAPITypeReasons"]
+                 for e in privacy.get("NSPrivacyAccessedAPITypes", [])}
+          check(got == {
+              "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
+              "NSPrivacyAccessedAPICategoryFileTimestamp": ["C617.1"],
+              "NSPrivacyAccessedAPICategoryDiskSpace": ["E174.1"],
+          }, f"privacy category/reason pairing wrong: {got}")
+          def parse_strings(path):
+              text = path.read_text(encoding="utf-8")
+              pairs = re.findall(r'"((?:\\.|[^"\\])*)"\s*=\s*"((?:\\.|[^"\\])*)"\s*;', text)
+              check(len(pairs) == len(set(k for k, _ in pairs)),
+                    f"{path} has duplicate keys")
+              return dict(pairs)
+          en = parse_strings(root / "en.lproj/InfoPlist.strings")
+          zh = parse_strings(root / "zh-Hans.lproj/InfoPlist.strings")
+          expected = {"CFBundleDisplayName", *usage}
+          check(set(en) == expected and set(zh) == expected,
+                f"InfoPlist.strings keys en={sorted(en)} zh={sorted(zh)}")
+          for k in usage:
+              check(en[k].strip() and zh[k].strip() and en[k] != zh[k],
+                    f"InfoPlist.strings {k} empty or identical en/zh")
+          project = (root / "project.yml").read_text(encoding="utf-8")
+          for needle in ('MARKETING_VERSION: "1.5.7"', 'CURRENT_PROJECT_VERSION: "60"',
+                         "- path: en.lproj\n", "- path: zh-Hans.lproj\n",
+                         "postGenCommand:", "knownRegions",
+                         "PRODUCT_BUNDLE_IDENTIFIER: com.misskey24.muselauncher",
+                         'minimumXcodeGenVersion: "2.49.1"', 'xcodeVersion: "26.4"',
+                         "SWIFT_STRICT_CONCURRENCY: targeted"):
+              check(needle in project, f"project.yml lacks {needle}")
+          print("Zip structured checks passed (plist/privacy/strings/project).")
+          PYEOF
+          # Show workflow drift BEFORE discarding the zip copies: the repo
+          # workflows are kept (token cannot edit workflows), so a zip that
+          # carries workflow changes needs them pushed directly first.
+          echo "=== workflow diff: source zip vs repo (repo version is kept) ==="
+          diff -ru .github /tmp/src/.github || true
+          # .git/.github from the zip are never taken (token cannot edit
+          # workflows; repo copies are restored below). hidden/ was already
+          # refused at entry validation, so it cannot come back this way.
+          rm -rf /tmp/src/.git /tmp/src/.github
+          # Clean the worktree top level. hidden/ is deliberately NOT kept:
+          # this commit is what removes it from the repo.
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github ! -name .gitignore ! -name "$ZIP" -exec rm -rf {} +
+          rm -rf hidden
+          cp -a --no-dereference /tmp/src/. .
+          # Script exec bits are part of the tree contract (build guard
+          # requires git mode 100755); a zip packed without them is
+          # repaired here instead of committing a broken mode.
+          chmod 755 Scripts/package-source.sh Scripts/validate-swift-syntax.sh
+          rm -f "$ZIP"
+          # Restore repo workflows (zip copies were already diffed above
+          # and discarded with /tmp/src/.github; they are never committed).
+          rm -rf .github
+          git checkout HEAD -- .github
+          # Final tree checks before anything is staged: no hidden/, no
+          # leftover zip, no symlink/special file anywhere in the worktree
+          # (outside .git), .gitignore still excludes hidden/.
+          test ! -e hidden && test ! -L hidden
+          test ! -e "$ZIP"
+          grep -qx 'hidden/' .gitignore
+          if find . -path ./.git -prune -o \( -type l -o \( ! -type f ! -type d \) \) -print | grep -q .; then
+            echo "Refusing to commit tree with symlink/special files:" >&2
+            find . -path ./.git -prune -o \( -type l -o \( ! -type f ! -type d \) \) -print >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          # Staged paths must stay inside the manifest top level, apart
+          # from the two deliberate deletions (source zip, hidden/).
+          git diff --cached --name-only > /tmp/staged.txt
+          while IFS= read -r p; do
+            case "$p" in
+              MuseLauncher-1.5.7-source.zip|hidden/*) ;;
+              .github/*|.gitignore|Assets.xcassets/*|Info.plist|MuseLauncher.entitlements|PrivacyInfo.xcprivacy|README.md|Scripts/*|ShareExtension/*|Sources/*|codemagic.yaml|en.lproj/*|project-share.yml|project.yml|zh-Hans.lproj/*) ;;
+              *) echo "Refusing staged path outside whitelist: $p" >&2; exit 1 ;;
+            esac
+          done < /tmp/staged.txt
+          # The tree about to be committed must be exactly the 56-file
+          # manifest: no extra file riding along, none dropped, no zip,
+          # no hidden/. (build.yml's guard re-checks this on the pushed
+          # commit; failing here keeps a bad tree off main entirely.)
+          git ls-files --cached | LC_ALL=C sort > /tmp/staged-tree.txt
+          diff -u /tmp/manifest-sorted.txt /tmp/staged-tree.txt \
+            || { echo "Staged tree differs from the 56-file manifest; refusing to commit" >&2; exit 1; }
+          # Race guard: if main moved since checkout, fail here with a
+          # clear message instead of a non-fast-forward push error (and
+          # never force-push over someone else's commit).
+          git fetch origin main
+          test "$(git rev-parse FETCH_HEAD)" = "$(git rev-parse HEAD)" \
+            || { echo "main moved since checkout; re-push the zip on latest main" >&2; exit 1; }
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "MuseLauncher $VERSION ($BUILD) (Bundle ID unchanged for in-place upgrade)"
+            git push origin HEAD:main
+          fi
+          # Bind the build dispatch to the exact unpack commit: pass its
+          # SHA as expected_sha so build.yml's guard fails if main moved
+          # between this push and the dispatch resolving --ref main (it
+          # must never build/publish a different tree than the one just
+          # unpacked). Also verify main still points at this commit
+          # before dispatching at all.
+          UNPACK_SHA=$(git rev-parse HEAD)
+          git fetch origin main
+          test "$(git rev-parse FETCH_HEAD)" = "$UNPACK_SHA" \
+            || { echo "main moved after unpack push (now $(git rev-parse FETCH_HEAD), unpack commit $UNPACK_SHA); not dispatching a build for a stale commit" >&2; exit 1; }
+          echo "Dispatching build.yml for unpack commit $UNPACK_SHA"
+          # Retry briefly: the dispatch API can lag the push. If it
+          # still fails, say exactly how to dispatch manually instead
+          # of leaving a silently unbuilt unpack commit.
+          attempt=1
+          until gh workflow run build.yml --ref main -f expected_sha="$UNPACK_SHA"; do
+            if [ "$attempt" -ge 3 ]; then
+              echo "Failed to dispatch build.yml for $UNPACK_SHA after 3 attempts." >&2
+              echo "Dispatch manually: Actions -> Build unsigned IPA -> Run workflow" >&2
+              echo "on main with expected_sha=$UNPACK_SHA" >&2
+              exit 1
+            fi
+            attempt=$((attempt + 1))
+            sleep 5
+          done

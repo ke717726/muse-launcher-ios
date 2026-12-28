@@ -1,0 +1,602 @@
+name: Build unsigned IPA
+"on":
+  push:
+    branches: [main]
+    # A push whose only change is the source zip must not build/publish the
+    # old tree still in the repo: unpack-source.yml handles that push, and
+    # only after it commits the unpacked source (zip removed) does it
+    # dispatch this workflow. NOTE: paths-ignore only skips when *every*
+    # changed file matches, so a mixed push (zip + other files) still starts
+    # this workflow -- the guard job below then SKIPS the build/publish
+    # jobs (proceed=false, run stays green) instead of failing red for a
+    # push the unpack workflow is about to handle correctly. The old tree
+    # still never builds or publishes; unpack dispatches the real build.
+    paths-ignore: [MuseLauncher-1.5.7-source.zip]
+  workflow_dispatch:
+    inputs:
+      # unpack-source.yml passes the exact commit it just pushed. When set,
+      # the guard job fails unless this run's commit is that commit, so a
+      # main that moved between unpack-commit and dispatch can never make
+      # this workflow build/publish a different (e.g. pre-unpack) tree.
+      # Empty only for a manual dispatch, which builds the commit the
+      # chosen ref resolves to (github.sha, checked out below).
+      expected_sha:
+        description: "Exact commit SHA this run must build (set by unpack-source.yml)"
+        required: false
+        type: string
+        default: ""
+permissions:
+  contents: read
+# No workflow-level concurrency: it serialized whole runs, so the
+# non-blocking Intel compile check (or a scarce macOS runner queue)
+# held the group and blocked the next run's publish. Only the
+# publish job below is serialized (job-level concurrency there),
+# which is the only step that must not race itself.
+jobs:
+  # Tree-state guard: the checked-out tree itself decides, not the event
+  # shape. A tree still containing the source zip is pre-unpack (old source
+  # + zip): build/publish are skipped (green run), never built. Any other
+  # stale tree (hidden/, wrong file set, structured-check failure) fails
+  # on a cheap Linux runner before any macOS build or Release upload.
+  # publish needs build, which needs this job with proceed=true.
+  guard:
+    name: Guard tree state (no source zip / hidden, 1.5.7 (60))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      proceed: ${{ steps.detect.outputs.proceed }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Build exactly the commit that triggered this run, and do not
+          # leave a credential in the tree for later steps to leak.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Detect pre-unpack tree (source zip still present)
+        id: detect
+        run: |
+          set -euo pipefail
+          if [ -e MuseLauncher-1.5.7-source.zip ] || [ -L MuseLauncher-1.5.7-source.zip ]; then
+            echo "Source zip still in tree: this is the pre-unpack tree."
+            echo "Skipping build/publish (not a failure); unpack-source.yml"
+            echo "will commit the unpacked source and dispatch the real build"
+            echo "bound to that commit via expected_sha."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Reject stale trees and validate structure
+        if: steps.detect.outputs.proceed == 'true'
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          # Dispatch binding: an unpack-triggered run must build exactly
+          # the commit unpack pushed, nothing else.
+          if [ -n "$EXPECTED_SHA" ]; then
+            case "$EXPECTED_SHA" in
+              *[!0-9a-f]*|"") echo "expected_sha is not a commit SHA: $EXPECTED_SHA" >&2; exit 1 ;;
+            esac
+            test "${#EXPECTED_SHA}" -eq 40 \
+              || { echo "expected_sha must be a full 40-char SHA: $EXPECTED_SHA" >&2; exit 1; }
+            test "$EXPECTED_SHA" = "$GITHUB_SHA" \
+              || { echo "expected_sha $EXPECTED_SHA != this run's commit $GITHUB_SHA; main moved after unpack, refusing to build a different tree" >&2; exit 1; }
+            test "$(git rev-parse HEAD)" = "$EXPECTED_SHA" \
+              || { echo "Checked-out HEAD is not expected_sha $EXPECTED_SHA" >&2; exit 1; }
+          fi
+          if [ -e hidden ] || [ -L hidden ]; then
+            echo "hidden/ must not be in the repository" >&2
+            exit 1
+          fi
+          # File-set whitelist (56 files): a direct push to main must not
+          # bypass the unpack manifest. The tracked file set, the manifest
+          # file itself, and this hard-coded list must all agree exactly;
+          # any extra, missing, renamed or hidden/ file fails here, before
+          # any build or publish. Updating the file set means updating
+          # Scripts/source-manifest.txt, unpack-source.yml, codemagic.yaml
+          # and this list together (workflow first, by direct push).
+          EXPECTED_FILES=".github/workflows/build.yml
+          .github/workflows/unpack-source.yml
+          .gitignore
+          Assets.xcassets/AppIcon.appiconset/Contents.json
+          Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          Assets.xcassets/Contents.json
+          Info.plist
+          MuseLauncher.entitlements
+          PrivacyInfo.xcprivacy
+          README.md
+          Scripts/package-source.sh
+          Scripts/source-manifest.txt
+          Scripts/validate-swift-syntax.sh
+          ShareExtension/Info.plist
+          ShareExtension/PrivacyInfo.xcprivacy
+          ShareExtension/ShareExtension.entitlements
+          ShareExtension/ShareViewController.swift
+          Sources/Account.swift
+          Sources/AccountEditView.swift
+          Sources/AccountListView.swift
+          Sources/AccountQuota.swift
+          Sources/AccountStore.swift
+          Sources/BrowserWebView.swift
+          Sources/ContentView.swift
+          Sources/CookieService.swift
+          Sources/CredentialActionsView.swift
+          Sources/CredentialArchive.swift
+          Sources/CredentialService.swift
+          Sources/FeatureData.swift
+          Sources/FeatureGroup.swift
+          Sources/FeatureSystem.swift
+          Sources/FeatureWeb.swift
+          Sources/InputStability.swift
+          Sources/KeychainHelper.swift
+          Sources/Localization.swift
+          Sources/MuseLauncherApp.swift
+          Sources/Scripts.swift
+          Sources/SettingsView.swift
+          Sources/SharedSpace.swift
+          Sources/SharedSpaceViews.swift
+          Sources/SurfaceStyle.swift
+          Sources/TaskBoard.swift
+          Sources/URLPolicy.swift
+          Sources/UpdateChecker.swift
+          Sources/WebViewStore.swift
+          Sources/WorkGroup.swift
+          Sources/WorkGroupViews.swift
+          Sources/Workflow.swift
+          Sources/WorkflowEngine.swift
+          Sources/WorkflowViews.swift
+          Sources/ZipArchive.swift
+          codemagic.yaml
+          en.lproj/InfoPlist.strings
+          project-share.yml
+          project.yml
+          zh-Hans.lproj/InfoPlist.strings"
+          printf '%s\n' "$EXPECTED_FILES" | LC_ALL=C sort > /tmp/expected-files.txt
+          test "$(wc -l < /tmp/expected-files.txt | tr -d ' ')" = "56"
+          git ls-files | LC_ALL=C sort > /tmp/tracked-files.txt
+          diff -u /tmp/expected-files.txt /tmp/tracked-files.txt \
+            || { echo "Tracked file set differs from the 56-file manifest whitelist (extra/missing/hidden files); refusing to build/publish" >&2; exit 1; }
+          grep -v '^#' Scripts/source-manifest.txt | grep -v '^$' | LC_ALL=C sort > /tmp/manifest-files.txt
+          diff -u /tmp/expected-files.txt /tmp/manifest-files.txt \
+            || { echo "Scripts/source-manifest.txt differs from the 56-file whitelist in build.yml" >&2; exit 1; }
+          # No symlinks / special files in the tracked tree.
+          if find . -path ./.git -prune -o \( -type l -o \( ! -type f ! -type d \) \) -print | grep -q .; then
+            echo "Refusing tree with symlink/special files:" >&2
+            find . -path ./.git -prune -o \( -type l -o \( ! -type f ! -type d \) \) -print >&2
+            exit 1
+          fi
+          # Script exec bits must be recorded in git (100755), not just
+          # present in this checkout: a direct push that drops them
+          # breaks Scripts/package-source.sh for the next packager.
+          for s in Scripts/package-source.sh Scripts/validate-swift-syntax.sh; do
+            mode=$(git ls-files -s "$s" | awk '{print $1}')
+            test "$mode" = "100755" \
+              || { echo "$s git mode is $mode, expected 100755 (chmod +x and re-stage)" >&2; exit 1; }
+          done
+          # Structured validation (plistlib / .strings parser / exact
+          # privacy category<->reason pairing / project.yml + codemagic.yaml
+          # values / bilingual L10n completeness / icon PNG / action
+          # SHA pins). Replaces grep-substring checks, which passed on
+          # mis-paired reasons or keys mentioned only in comments.
+          # No test target exists (56-file manifest), so this plus the
+          # Release compile is the CI gate; it is not a runtime test.
+          sh Scripts/validate-swift-syntax.sh --structured .
+  # Release build: macos-26 only. This is the sole job publish needs, so
+  # an Intel-runner failure below can never block a good arm64 IPA.
+  # Toolchain is pinned (Xcode 26.4 / iOS 26.4 SDK, see below);
+  # macos-15 and macos-15-intel ship Xcode 16 and are intentionally
+  # excluded so the pinned toolchain is what actually compiles.
+  build:
+    name: Build unsigned IPA (macos-26)
+    needs: guard
+    if: needs.guard.outputs.proceed == 'true'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Static validation (structured metadata + Swift parse)
+        run: sh Scripts/validate-swift-syntax.sh
+      - name: Select pinned Xcode 26.4 and require iOS 26.4 SDK
+        run: |
+          set -euo pipefail
+          # Pinned to Xcode 26.4, matching codemagic.yaml (xcode: "26.4").
+          # Never "latest": when the runner image moves its default to
+          # Xcode 27 this step keeps selecting 26.4 while it is installed,
+          # and fails explicitly once 26.4 is removed instead of silently
+          # building/publishing with a different toolchain. Adopting a new
+          # Xcode means updating this step, codemagic.yaml, project.yml
+          # (xcodeVersion) and README.md together.
+          # GitHub's macos-26 image ships 26.4.1 as Xcode_26.4.1.app with
+          # Xcode_26.4.app as a symlink to it; accept either path, then
+          # verify the resolved version is exactly 26.4 or 26.4.1.
+          ls -d /Applications/Xcode*.app || true
+          XCODE_APP=""
+          for app in /Applications/Xcode_26.4.app /Applications/Xcode_26.4.1.app; do
+            if [ -d "$app" ]; then XCODE_APP="$app"; break; fi
+          done
+          if [ -z "$XCODE_APP" ]; then
+            echo "Xcode 26.4 is not installed on this runner image; refusing to fall back to another Xcode" >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          echo "Selected Xcode: $XCODE_APP ($(xcode-select -p))"
+          XCODE_VERSION=$(xcodebuild -version | head -1)
+          echo "$XCODE_VERSION"
+          case "$XCODE_VERSION" in
+            "Xcode 26.4"|"Xcode 26.4.1") ;;
+            *) echo "Pinned Xcode 26.4 required, got: $XCODE_VERSION" >&2; exit 1 ;;
+          esac
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK: $SDK"
+          case "$SDK" in
+            26.4|26.4.*) ;;
+            *) echo "iOS 26.4 SDK required (pinned Xcode 26.4), got $SDK" >&2; exit 1 ;;
+          esac
+      - name: Install pinned XcodeGen 2.49.1
+        run: |
+          set -euo pipefail
+          # Pinned official release zip, verified by SHA-256; never an
+          # unpinned `brew install xcodegen`, whose version drifts with
+          # the runner image / formula and can change resource
+          # classification of PrivacyInfo.xcprivacy and .lproj strings.
+          XCODEGEN_VERSION=2.49.1
+          XCODEGEN_SHA256=85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o /tmp/xcodegen.zip \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  /tmp/xcodegen.zip" | shasum -a 256 -c -
+          rm -rf /tmp/xcodegen-pinned && mkdir -p /tmp/xcodegen-pinned
+          ditto -x -k /tmp/xcodegen.zip /tmp/xcodegen-pinned
+          XCODEGEN_BIN=$(find /tmp/xcodegen-pinned -maxdepth 3 -type f -name xcodegen | head -1)
+          test -n "$XCODEGEN_BIN" || { echo "xcodegen binary not found in release zip" >&2; exit 1; }
+          chmod +x "$XCODEGEN_BIN"
+          "$XCODEGEN_BIN" --version
+          "$XCODEGEN_BIN" --version | grep -q "$XCODEGEN_VERSION" \
+            || { echo "XcodeGen version is not $XCODEGEN_VERSION" >&2; exit 1; }
+          echo "XCODEGEN_BIN=$XCODEGEN_BIN" >> "$GITHUB_ENV"
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          "$XCODEGEN_BIN" generate --spec project.yml
+          test -d MuseLauncher.xcodeproj
+          # Resource classification must survive generation, verified
+          # structurally (not substring grep): privacy manifest, asset
+          # catalog and the en.lproj/zh-Hans.lproj directory resources
+          # (or the InfoPlist.strings variant group XcodeGen derives
+          # from them) in Copy Bundle Resources, every Swift file in
+          # Sources, knownRegions exactly {en, zh-Hans} (pinned by
+          # project.yml postGenCommand), pinned settings.
+          sh Scripts/validate-swift-syntax.sh --pbx MuseLauncher.xcodeproj/project.pbxproj .
+      - name: Verify resolved build settings
+        run: |
+          set -euo pipefail
+          # Resolved values, not just project.yml declarations: catches
+          # a setting XcodeGen/Xcode silently dropped or overrode.
+          xcodebuild -project MuseLauncher.xcodeproj -scheme MuseLauncher \
+            -configuration Release -sdk iphoneos \
+            SOURCE_COMMIT="$GITHUB_SHA" -showBuildSettings > /tmp/build-settings.txt
+          sh Scripts/validate-swift-syntax.sh --build-settings /tmp/build-settings.txt
+      - name: Build unsigned Release app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project MuseLauncher.xcodeproj \
+            -scheme MuseLauncher \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            SOURCE_COMMIT="$GITHUB_SHA" \
+            build
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/MuseLauncher.app"
+          test -d "$APP_PATH"
+          rm -rf Payload MuseLauncher-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload MuseLauncher-unsigned.ipa
+          ls -lh MuseLauncher-unsigned.ipa
+      - name: Verify IPA
+        run: |
+          set -euo pipefail
+          # Deep structural IPA verification (single implementation in
+          # the validator, reused by publish + Codemagic): one .app,
+          # version/Bundle ID/min iOS, icon name + Assets.car, document
+          # types, parseable bilingual strings, exact privacy pairing,
+          # thin arm64 Mach-O with LC_BUILD_VERSION min iOS 17.0 (fat
+          # binaries rejected), no provisioning profile, and the
+          # MuseLauncherSourceCommit stamp must equal this commit --
+          # a same-version IPA from another commit cannot pass here.
+          sh Scripts/validate-swift-syntax.sh --ipa MuseLauncher-unsigned.ipa \
+            --expect-commit "$GITHUB_SHA"
+          ls -lh MuseLauncher-unsigned.ipa
+          shasum -a 256 MuseLauncher-unsigned.ipa | tee MuseLauncher-unsigned.ipa.sha256
+          echo "Built from commit: $GITHUB_SHA"
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Artifact name carries the full commit SHA so manual runs of
+          # the same version from different commits are distinguishable
+          # in the Actions UI; the IPA file name inside stays stable
+          # for AltStore / the Release asset.
+          name: MuseLauncher-unsigned-ipa-macos-26-${{ github.sha }}
+          path: |
+            MuseLauncher-unsigned.ipa
+            MuseLauncher-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 14
+  # Intel compile check only: proves the source also compiles on an Intel
+  # host, produces no artifact, and is deliberately NOT in publish's
+  # needs, so its failure (or runner shortage) cannot block publishing
+  # the macos-26 IPA. Keep its build steps in sync with `build` above.
+  build-intel:
+    name: Compile check (macos-26-intel, non-blocking)
+    needs: guard
+    if: needs.guard.outputs.proceed == 'true'
+    runs-on: macos-26-intel
+    # Truly non-blocking: without continue-on-error its failure
+    # still turned the whole run red, and with the old
+    # workflow-level concurrency its queue time blocked the
+    # next publish. Shorter timeout than the release build --
+    # it produces nothing anyone waits for.
+    continue-on-error: true
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select pinned Xcode 26.4 and require iOS 26.4 SDK
+        run: |
+          set -euo pipefail
+          # Pinned to Xcode 26.4, matching codemagic.yaml (xcode: "26.4").
+          # Never "latest": when the runner image moves its default to
+          # Xcode 27 this step keeps selecting 26.4 while it is installed,
+          # and fails explicitly once 26.4 is removed instead of silently
+          # building/publishing with a different toolchain. Adopting a new
+          # Xcode means updating this step, codemagic.yaml, project.yml
+          # (xcodeVersion) and README.md together.
+          # GitHub's macos-26 image ships 26.4.1 as Xcode_26.4.1.app with
+          # Xcode_26.4.app as a symlink to it; accept either path, then
+          # verify the resolved version is exactly 26.4 or 26.4.1.
+          ls -d /Applications/Xcode*.app || true
+          XCODE_APP=""
+          for app in /Applications/Xcode_26.4.app /Applications/Xcode_26.4.1.app; do
+            if [ -d "$app" ]; then XCODE_APP="$app"; break; fi
+          done
+          if [ -z "$XCODE_APP" ]; then
+            echo "Xcode 26.4 is not installed on this runner image; refusing to fall back to another Xcode" >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          echo "Selected Xcode: $XCODE_APP ($(xcode-select -p))"
+          XCODE_VERSION=$(xcodebuild -version | head -1)
+          echo "$XCODE_VERSION"
+          case "$XCODE_VERSION" in
+            "Xcode 26.4"|"Xcode 26.4.1") ;;
+            *) echo "Pinned Xcode 26.4 required, got: $XCODE_VERSION" >&2; exit 1 ;;
+          esac
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK: $SDK"
+          case "$SDK" in
+            26.4|26.4.*) ;;
+            *) echo "iOS 26.4 SDK required (pinned Xcode 26.4), got $SDK" >&2; exit 1 ;;
+          esac
+      - name: Install pinned XcodeGen 2.49.1
+        run: |
+          set -euo pipefail
+          # Pinned official release zip, verified by SHA-256; never an
+          # unpinned `brew install xcodegen`, whose version drifts with
+          # the runner image / formula and can change resource
+          # classification of PrivacyInfo.xcprivacy and .lproj strings.
+          XCODEGEN_VERSION=2.49.1
+          XCODEGEN_SHA256=85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o /tmp/xcodegen.zip \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  /tmp/xcodegen.zip" | shasum -a 256 -c -
+          rm -rf /tmp/xcodegen-pinned && mkdir -p /tmp/xcodegen-pinned
+          ditto -x -k /tmp/xcodegen.zip /tmp/xcodegen-pinned
+          XCODEGEN_BIN=$(find /tmp/xcodegen-pinned -maxdepth 3 -type f -name xcodegen | head -1)
+          test -n "$XCODEGEN_BIN" || { echo "xcodegen binary not found in release zip" >&2; exit 1; }
+          chmod +x "$XCODEGEN_BIN"
+          "$XCODEGEN_BIN" --version
+          "$XCODEGEN_BIN" --version | grep -q "$XCODEGEN_VERSION" \
+            || { echo "XcodeGen version is not $XCODEGEN_VERSION" >&2; exit 1; }
+          echo "XCODEGEN_BIN=$XCODEGEN_BIN" >> "$GITHUB_ENV"
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          "$XCODEGEN_BIN" generate --spec project.yml
+          test -d MuseLauncher.xcodeproj
+          # Resource classification must survive generation, verified
+          # structurally (not substring grep): privacy manifest, asset
+          # catalog and the en.lproj/zh-Hans.lproj directory resources
+          # (or the InfoPlist.strings variant group XcodeGen derives
+          # from them) in Copy Bundle Resources, every Swift file in
+          # Sources, knownRegions exactly {en, zh-Hans} (pinned by
+          # project.yml postGenCommand), pinned settings.
+          sh Scripts/validate-swift-syntax.sh --pbx MuseLauncher.xcodeproj/project.pbxproj .
+      - name: Build unsigned Release app (compile check)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project MuseLauncher.xcodeproj \
+            -scheme MuseLauncher \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            SOURCE_COMMIT="$GITHUB_SHA" \
+            build
+  # Single publisher: only this job touches the Release, and the IPA it
+  # uploads always comes from the macos-26 (arm64) build artifact above.
+  # The macos-26-intel job is a compile check only and is not needed here.
+  # Only the version tag v1.5.7 is published; no "latest" tag is created
+  # (GitHub's /releases/latest API still resolves to v1.5.7).
+  # The tag is bound to the exact commit this run built (github.sha):
+  # a new tag is created with --target $GITHUB_SHA, and an existing tag
+  # pointing at any other commit fails the job instead of silently
+  # clobbering that commit's release with this run's IPA. Re-running the
+  # same commit is the only idempotent overwrite path; moving the tag is
+  # a deliberate manual act. Publishing is main-only, so a manual dispatch
+  # from another branch/tag can build but can never publish.
+  publish:
+    name: Publish v1.5.7 release (macos-26 IPA)
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Serialize publishers only (see the workflow-level note):
+    # two runs may build in parallel, but their tag/release
+    # mutations below must never interleave. Do not cancel a
+    # publish that may already be uploading.
+    concurrency:
+      group: publish-unsigned-ipa-156-31
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      # Second-layer tree check at publish time (the guard job's hard-coded
+      # 56-file whitelist is the primary gate; publish needs build, which
+      # needs guard). persist-credentials stays off: publishing uses the
+      # GH_TOKEN env below, not a credential left in the tree.
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Re-verify tree before publishing
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$EXPECTED_SHA" ]; then
+            test "$EXPECTED_SHA" = "$GITHUB_SHA" \
+              || { echo "expected_sha $EXPECTED_SHA != publishing commit $GITHUB_SHA" >&2; exit 1; }
+          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test ! -e MuseLauncher-1.5.7-source.zip && test ! -e hidden
+          git ls-files | LC_ALL=C sort > /tmp/publish-tracked.txt
+          grep -v '^#' Scripts/source-manifest.txt | grep -v '^$' | LC_ALL=C sort > /tmp/publish-manifest.txt
+          diff -u /tmp/publish-manifest.txt /tmp/publish-tracked.txt \
+            || { echo "Tracked file set differs from manifest at publish time" >&2; exit 1; }
+          test "$(wc -l < /tmp/publish-tracked.txt | tr -d ' ')" = "56" \
+            || { echo "Tracked file count is not 56 at publish time" >&2; exit 1; }
+          sh Scripts/validate-swift-syntax.sh --structured .
+      - name: Download macos-26 IPA artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: MuseLauncher-unsigned-ipa-macos-26-${{ github.sha }}
+      - name: Publish to v1.5.7 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test -s MuseLauncher-unsigned.ipa
+          test -s MuseLauncher-unsigned.ipa.sha256
+          sha256sum -c MuseLauncher-unsigned.ipa.sha256
+          IPA_SHA256=$(awk '{print $1}' MuseLauncher-unsigned.ipa.sha256)
+          echo "IPA sha256: $IPA_SHA256"
+          # Verify the artifact being published, not just the one the
+          # mac job verified, with the same deep validator -- including
+          # the source-commit stamp equalling this run's commit.
+          sh Scripts/validate-swift-syntax.sh --ipa MuseLauncher-unsigned.ipa \
+            --expect-commit "$GITHUB_SHA"
+          echo "Publishing commit: $GITHUB_SHA"
+          # Resolve the existing tag, if any, to a commit
+          # (dereferencing annotated tags). Prints the commit SHA,
+          # or nothing when the tag does not exist. A non-404 API
+          # failure is fatal: treating a transient error as "no
+          # tag" would let the create path below attach this IPA
+          # to a tag that actually points elsewhere.
+          resolve_tag() {
+            local json type obj
+            if json=$(gh api "repos/$GH_REPO/git/ref/tags/v1.5.7" 2>/tmp/tag-err); then
+              type=$(printf '%s' "$json" | jq -r '.object.type')
+              obj=$(printf '%s' "$json" | jq -r '.object.sha')
+              if [ "$type" = "tag" ]; then
+                gh api "repos/$GH_REPO/git/tags/$obj" --jq '.object.sha'
+              else
+                printf '%s\n' "$obj"
+              fi
+            elif grep -q 'HTTP 404' /tmp/tag-err; then
+              printf '\n'
+            else
+              cat /tmp/tag-err >&2
+              return 1
+            fi
+          }
+          TAG_SHA=$(resolve_tag)
+          if [ -n "$TAG_SHA" ] && [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+            echo "Tag v1.5.7 points at $TAG_SHA, this run built $GITHUB_SHA;" >&2
+            echo "refusing to overwrite another commit's release. Move/delete" >&2
+            echo "the tag deliberately first if this commit should own v1.5.7." >&2
+            exit 1
+          fi
+          # Re-resolve immediately before mutating the release,
+          # unconditionally: the check above and the upload below
+          # are not atomic. The old code only re-checked when a
+          # tag already existed, so a tag created (pointing
+          # elsewhere) between the first check and
+          # `gh release create` was silently adopted -- create
+          # ignores --target when the tag already exists. Any
+          # change since the first resolve (appeared, moved or
+          # deleted) stops this publish; re-running is idempotent.
+          # (Publish-job concurrency serializes this workflow's
+          # publishers; this guards manual tag moves. A move in
+          # the remaining seconds during upload is caught by the
+          # post-condition check at the end, not prevented --
+          # gh has no compare-and-swap release upload.)
+          NOW_SHA=$(resolve_tag)
+          if [ "$NOW_SHA" != "$TAG_SHA" ]; then
+            echo "Tag v1.5.7 changed during publish ('$TAG_SHA' -> '$NOW_SHA'); refusing, re-run to publish" >&2
+            exit 1
+          fi
+          if gh release view v1.5.7 >/dev/null 2>&1; then
+            test -n "$TAG_SHA" || { echo "Release v1.5.7 exists but its tag does not; refusing" >&2; exit 1; }
+            # A draft/prerelease would not resolve as /releases/latest for
+            # the in-app update check; do not silently upload into one.
+            STATE=$(gh release view v1.5.7 --json isDraft,isPrerelease \
+              --jq '"\(.isDraft) \(.isPrerelease)"')
+            test "$STATE" = "false false" \
+              || { echo "Release v1.5.7 is draft/prerelease ($STATE); fix it manually" >&2; exit 1; }
+            gh release upload v1.5.7 MuseLauncher-unsigned.ipa MuseLauncher-unsigned.ipa.sha256 --clobber
+            # Rebind the notes to this commit + IPA hash: an existing
+            # release's notes otherwise keep naming the previous commit
+            # while the asset now comes from this one.
+            gh release edit v1.5.7 \
+              --title "MuseLauncher 1.5.7 (60)" \
+              --notes "Unsigned IPA for MuseLauncher 1.5.7 (60), built on macos-26 from commit $GITHUB_SHA. Bundle ID com.misskey24.muselauncher. Minimum iOS 17.0. IPA sha256: $IPA_SHA256 (see MuseLauncher-unsigned.ipa.sha256)."
+          else
+            test -z "$TAG_SHA" || { echo "Tag v1.5.7 exists without a release; refusing" >&2; exit 1; }
+            gh release create v1.5.7 MuseLauncher-unsigned.ipa MuseLauncher-unsigned.ipa.sha256 \
+              --target "$GITHUB_SHA" \
+              --title "MuseLauncher 1.5.7 (60)" \
+              --notes "Unsigned IPA for MuseLauncher 1.5.7 (60), built on macos-26 from commit $GITHUB_SHA. Bundle ID com.misskey24.muselauncher. Minimum iOS 17.0. IPA sha256: $IPA_SHA256 (see MuseLauncher-unsigned.ipa.sha256)."
+          fi
+          # Post-conditions: the tag still resolves to the built
+          # commit, and the published asset digest matches the IPA
+          # this run verified (when the API reports a digest).
+          FINAL_SHA=$(resolve_tag)
+          test "$FINAL_SHA" = "$GITHUB_SHA"
+          ASSET_DIGEST=$(gh api "repos/$GH_REPO/releases/tags/v1.5.7" \
+            --jq '.assets[] | select(.name == "MuseLauncher-unsigned.ipa") | .digest // ""')
+          echo "Published asset digest: ${ASSET_DIGEST:-<not reported>}"
+          if [ -n "$ASSET_DIGEST" ]; then
+            test "$ASSET_DIGEST" = "sha256:$IPA_SHA256" \
+              || { echo "Published IPA digest $ASSET_DIGEST != verified sha256:$IPA_SHA256" >&2; exit 1; }
+          fi
