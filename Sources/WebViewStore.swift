@@ -1060,9 +1060,9 @@ final class WebViewStore: ObservableObject {
             // Low Power Mode dropping the cap to 1 only took
             // effect on the NEXT page creation (57 P2): evict
             // down to the new cap the moment it engages.
-            lowPowerObserver = NotificationCenter.default
+            _ = ProcessInfo.processInfo.isLowPowerModeEnabled; lowPowerObserver = NotificationCenter.default
                 .addObserver(
-                    forName: ProcessInfo.powerStateDidChangeNotification,
+                    forName: Notification.Name.NSProcessInfoPowerStateDidChange,
                     object: nil, queue: .main
                 ) { [weak self] _ in
                     Task { @MainActor [weak self] in
