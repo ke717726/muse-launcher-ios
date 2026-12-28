@@ -88,19 +88,60 @@ struct GroupMentionParseResult: Equatable {
 enum GroupMentionParser {
     static let allKeywords = ["all", "everyone", "所有人", "全体", "全部"]
 
+    /// Mention scanning is capped to this many leading
+    /// characters: the composer re-parses on the main
+    /// thread, and a pasted mega-text with many "@"
+    /// froze typing. Deliberately NOT a text cap: the
+    /// editor does not truncate and the coordinator
+    /// does not refuse long drafts -- silently losing
+    /// or rejecting a long prompt is a worse regression
+    /// than the freeze. Text past the scan cap is kept
+    /// verbatim in the body (nothing typed is lost);
+    /// only @mentions starting beyond it are not
+    /// recognized, and mentions are addressed at the
+    /// top of a dispatch in practice.
+    static let mentionScanLimit = 20_000
+    /// At most this many "@" tokens are processed per
+    /// parse; further "@" text is kept verbatim in the
+    /// body. Bounds candidate matching on "@"-dense
+    /// pastes inside the text cap.
+    static let mentionTokenLimit = 200
+
     static func parse(text: String, members: [GroupMemberRef]) -> GroupMentionParseResult {
         // Candidate names longest-first so prefix names never shadow.
-        var candidates: [(name: String, memberID: UUID)] = []
+        // Lowercased form and owner sets are precomputed once:
+        // recomputing them per "@" (filter + lowercased over
+        // every candidate) made large inputs quadratic.
+        var candidates: [(name: String, lowercased: String, memberID: UUID)] = []
+        var ownersByName: [String: Set<UUID>] = [:]
         for member in members {
             for name in member.matchableNames {
-                candidates.append((name, member.id))
+                let lowercased = name.lowercased()
+                candidates.append((name, lowercased, member.id))
+                ownersByName[lowercased, default: []].insert(member.id)
             }
         }
         candidates.sort { $0.name.count > $1.name.count }
+        // First-character index (longest-first preserved
+        // within each bucket): a token only tries names
+        // that can possibly match it, instead of every
+        // candidate of every member.
+        var candidatesByFirstChar: [
+            Character: [(name: String, lowercased: String,
+                         memberID: UUID)]
+        ] = [:]
+        for candidate in candidates {
+            guard let first = candidate.lowercased.first
+            else { continue }
+            candidatesByFirstChar[first, default: []]
+                .append(candidate)
+        }
         let keywords = allKeywords.sorted { $0.count > $1.count }
 
         var result = GroupMentionParseResult()
         var seenTargets = Set<UUID>()
+        var seenUnresolved = Set<String>()
+        var mentionTokens = 0
         var body = ""
         var index = text.startIndex
         var previous: Character? = nil
@@ -111,7 +152,11 @@ enum GroupMentionParser {
             }
         }
 
-        while index < text.endIndex {
+        let scanEnd = text.index(
+            text.startIndex, offsetBy: mentionScanLimit,
+            limitedBy: text.endIndex
+        ) ?? text.endIndex
+        while index < scanEnd {
             let char = text[index]
             let next = text.index(after: index)
 
@@ -132,6 +177,14 @@ enum GroupMentionParser {
                 index = next
                 continue
             }
+            mentionTokens += 1
+            if mentionTokens > Self.mentionTokenLimit {
+                // Past the token cap: the rest of the
+                // scanned range is ordinary body text.
+                body.append(contentsOf: text[index..<scanEnd])
+                index = scanEnd
+                break
+            }
 
             let rest = text[next...]
 
@@ -139,7 +192,9 @@ enum GroupMentionParser {
             // shadowed on purpose; rename or use an alias to reach them.
             var matched = false
             for keyword in keywords {
-                if let end = matchEnd(of: keyword, in: rest) {
+                if let end = matchEnd(
+                    of: keyword, lowercased: keyword, in: rest
+                ) {
                     result.mentionsAll = true
                     for member in members { addTarget(member.id) }
                     body.append(" ")
@@ -151,21 +206,26 @@ enum GroupMentionParser {
             }
             if matched { continue }
 
-            for candidate in candidates {
-                if let end = matchEnd(of: candidate.name, in: rest) {
+            let firstChar = rest.first.flatMap {
+                String($0).lowercased().first
+            }
+            for candidate in firstChar.flatMap({
+                candidatesByFirstChar[$0]
+            }) ?? [] {
+                if let end = matchEnd(
+                    of: candidate.name,
+                    lowercased: candidate.lowercased, in: rest
+                ) {
                     // Same-name disambiguation (68 audit P3):
                     // a name shared by two members targets
                     // NEITHER -- silently picking the first
                     // sent the prompt to the wrong account.
                     // It is reported unresolved and kept in
                     // the body; chips insert a unique alias.
-                    let owners = Set(candidates.filter {
-                        $0.name.lowercased()
-                            == candidate.name.lowercased()
-                    }.map { $0.memberID })
+                    let owners = ownersByName[candidate.lowercased] ?? []
                     if owners.count > 1 {
-                        if !result.unresolvedMentions
-                            .contains(candidate.name) {
+                        if seenUnresolved
+                            .insert(candidate.name).inserted {
                             result.unresolvedMentions
                                 .append(candidate.name)
                         }
@@ -193,7 +253,7 @@ enum GroupMentionParser {
             }
             if tokenEnd > next {
                 let token = String(text[next..<tokenEnd])
-                if !result.unresolvedMentions.contains(token) {
+                if seenUnresolved.insert(token).inserted {
                     result.unresolvedMentions.append(token)
                 }
                 body.append("@")
@@ -206,6 +266,13 @@ enum GroupMentionParser {
                 index = next
             }
         }
+        // Past the scan cap: verbatim, mentions unrecognized
+        // (see mentionScanLimit). A match/token that started
+        // inside the cap may already have consumed past it;
+        // `index` is wherever scanning actually stopped.
+        if index < text.endIndex {
+            body.append(contentsOf: text[index...])
+        }
 
         result.bodyText = tidy(body)
         return result
@@ -215,11 +282,18 @@ enum GroupMentionParser {
     /// an acceptable following boundary, returns the index just past it.
     private static func matchEnd(
         of name: String,
+        lowercased: String,
         in rest: Substring
     ) -> String.Index? {
-        guard rest.count >= name.count else { return nil }
-        let end = rest.index(rest.startIndex, offsetBy: name.count)
-        guard rest[..<end].lowercased() == name.lowercased() else {
+        // Never `rest.count`: counting a Substring walks the
+        // whole remaining text, and this runs per candidate
+        // per "@" -- quadratic on large pastes. limitedBy
+        // walks at most name.count characters.
+        guard let end = rest.index(
+            rest.startIndex, offsetBy: name.count,
+            limitedBy: rest.endIndex
+        ) else { return nil }
+        guard rest[..<end].lowercased() == lowercased else {
             return nil
         }
         if end < rest.endIndex {
@@ -370,6 +444,13 @@ struct GroupPick: Equatable {
 ///   so a known 90% beats unknown, and unknown beats a known 5%.
 /// - Ties at the top score rotate round-robin among the tied accounts.
 struct GroupAccountSelector: Equatable {
+    /// Round-robin cursor in the CANDIDATES index domain (the
+    /// full member list), for every path: no-quota pick, quota
+    /// tie, ordered() rotation and noteUsed(). It used to mean
+    /// an eligible-list index in one path, a tied-list index in
+    /// another and a candidate index in noteUsed(), so mixing
+    /// paths (reviewer via ordered()+noteUsed, then a pick)
+    /// rotated from a meaningless position.
     private(set) var cursor: Int = 0
 
     /// Score assigned to accounts the provider knows nothing about.
@@ -387,8 +468,10 @@ struct GroupAccountSelector: Equatable {
             ($0, quota[$0]?.score)
         }
         if scored.allSatisfy({ $0.score == nil }) {
-            let picked = eligible[cursor % eligible.count]
-            cursor = (cursor + 1) % max(eligible.count, 1)
+            let picked = Self.rotatedFirst(
+                eligible, cursor: cursor, in: candidates
+            ) ?? eligible[0]
+            noteUsed(picked, in: candidates)
             return GroupPick(accountID: picked, reason: .roundRobin, score: nil)
         }
 
@@ -403,8 +486,11 @@ struct GroupAccountSelector: Equatable {
                 accountID: winner.id, reason: .quota, score: winner.known
             )
         }
-        let winner = tied[cursor % tied.count]
-        cursor = (cursor + 1) % max(tied.count, 1)
+        let winnerID = Self.rotatedFirst(
+            tied.map(\.id), cursor: cursor, in: candidates
+        ) ?? tied[0].id
+        let winner = tied.first { $0.id == winnerID } ?? tied[0]
+        noteUsed(winner.id, in: candidates)
         return GroupPick(
             accountID: winner.id,
             reason: .quotaTieRoundRobin,
@@ -425,7 +511,9 @@ struct GroupAccountSelector: Equatable {
         let eligible = Self.eligible(candidates, quota: quota, excluding: excluding)
         guard !eligible.isEmpty else { return [] }
         if eligible.allSatisfy({ quota[$0]?.score == nil }) {
-            let start = cursor % eligible.count
+            let start = Self.rotationStart(
+                eligible, cursor: cursor, in: candidates
+            )
             return Array(eligible[start...]) + Array(eligible[..<start])
         }
         return eligible.enumerated().sorted { lhs, rhs in
@@ -439,9 +527,35 @@ struct GroupAccountSelector: Equatable {
     /// Advance the round-robin cursor past an account chosen outside
     /// pick() (e.g. a reviewer taken from ordered()).
     mutating func noteUsed(_ accountID: UUID, in candidates: [UUID]) {
-        if let index = candidates.firstIndex(of: accountID) {
-            cursor = index + 1
+        if let index = candidates.firstIndex(of: accountID),
+           !candidates.isEmpty {
+            cursor = (index + 1) % candidates.count
         }
+    }
+
+    /// Index into `subset` (a candidate-order subsequence) where
+    /// rotation begins: the first member at/after the cursor in
+    /// candidate order, wrapping to the first member.
+    private static func rotationStart(
+        _ subset: [UUID], cursor: Int, in candidates: [UUID]
+    ) -> Int {
+        guard !subset.isEmpty, !candidates.isEmpty else { return 0 }
+        let start = ((cursor % candidates.count)
+            + candidates.count) % candidates.count
+        for (offset, id) in subset.enumerated() {
+            if let index = candidates.firstIndex(of: id),
+               index >= start {
+                return offset
+            }
+        }
+        return 0
+    }
+
+    private static func rotatedFirst(
+        _ subset: [UUID], cursor: Int, in candidates: [UUID]
+    ) -> UUID? {
+        guard !subset.isEmpty else { return nil }
+        return subset[rotationStart(subset, cursor: cursor, in: candidates)]
     }
 
     private static func eligible(
@@ -1297,12 +1411,36 @@ struct GroupMentionComposerView: View {
     @State private var isSubmitting: Bool = false
     @State private var notice: String?
 
+    /// Last parse, keyed by exact text + member refs (69
+    /// fake-dead fix): `body` re-renders for reasons that
+    /// change neither (quota badges, mode picker, keyboard),
+    /// and re-parsing a large draft on the main thread each
+    /// time hitched typing. Reference box in @State so
+    /// updating it during `body` publishes nothing.
+    private final class ParseCache {
+        var text: String?
+        var refs: [GroupMemberRef] = []
+        var result: GroupMentionParseResult?
+    }
+    @State private var parseCache = ParseCache()
+
     private var memberRefs: [GroupMemberRef] {
         members.map { GroupMemberRef(account: $0) }
     }
 
     private var parsed: GroupMentionParseResult {
-        GroupMentionParser.parse(text: text, members: memberRefs)
+        let refs = memberRefs
+        if parseCache.text == text, parseCache.refs == refs,
+           let cached = parseCache.result {
+            return cached
+        }
+        let result = GroupMentionParser.parse(
+            text: text, members: refs
+        )
+        parseCache.text = text
+        parseCache.refs = refs
+        parseCache.result = result
+        return result
     }
 
     var body: some View {
@@ -1310,6 +1448,18 @@ struct GroupMentionComposerView: View {
         let namesByID = Dictionary(
             members.map { ($0.id, $0.displayName) },
             uniquingKeysWith: { first, _ in first }
+        )
+        // Duplicate display names precomputed once per
+        // body (O(n)); the chip loop used to filter all
+        // members per member (O(n^2) per keystroke).
+        var nameCounts: [String: Int] = [:]
+        for account in members {
+            nameCounts[
+                account.displayName.lowercased(), default: 0
+            ] += 1
+        }
+        let duplicateNames = Set(
+            nameCounts.filter { $0.value > 1 }.keys
         )
         return VStack(alignment: .leading, spacing: 10) {
             GroupDispatchModePicker(mode: $mode, language: language)
@@ -1328,10 +1478,9 @@ struct GroupMentionComposerView: View {
                         // Same-name chips insert the unique
                         // alias (shareable/default name) so
                         // the parser can disambiguate (68 P3).
-                        let duplicate = members.filter {
-                            $0.displayName.lowercased()
-                                == account.displayName.lowercased()
-                        }.count > 1
+                        let duplicate = duplicateNames.contains(
+                            account.displayName.lowercased()
+                        )
                         let token = duplicate
                             ? account.shareableName
                             : account.displayName

@@ -728,19 +728,45 @@ enum CookieImportService {
                 hasSessionCookie: false, pendingSaved: true
             )
         }
+        // Fail-fast + total deadline (69 fake-dead fix): the
+        // first failed/timed-out write aborts the pass
+        // instead of paying up to 10s per remaining cookie
+        // against a wedged store while the import UI spins.
+        // The pending mirror below still runs, so a partial
+        // import keeps the same rollback/replay semantics as
+        // a read-back mismatch did before.
+        let deadline = Date().addingTimeInterval(
+            CredentialService.cookiePassDeadline
+        )
+        var injected = true
         for cookie in cookies {
-            await CookieService.setCookie(cookie, for: accountID)
-        }
-        let readBack = await CookieService.allCookies(for: accountID)
-        let verified = cookies.filter { expected in
-            readBack.contains {
-                $0.name == expected.name
-                    && $0.domain.lowercased()
-                        == expected.domain.lowercased()
-                    && $0.path == expected.path
-                    && $0.value == expected.value
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.2,
+                  await CookieService.setCookie(
+                      cookie, for: accountID,
+                      timeout: remaining
+                  )
+            else {
+                injected = false
+                break
             }
-        }.count
+        }
+        var verified = 0
+        if injected, deadline.timeIntervalSinceNow > 0.2 {
+            let readBack = await CookieService.allCookies(
+                for: accountID,
+                timeout: deadline.timeIntervalSinceNow
+            )
+            verified = cookies.filter { expected in
+                readBack.contains {
+                    $0.name == expected.name
+                        && $0.domain.lowercased()
+                            == expected.domain.lowercased()
+                        && $0.path == expected.path
+                        && $0.value == expected.value
+                }
+            }.count
+        }
 
         var pendingSaved = true
         if carriesSessionName {
@@ -1183,6 +1209,14 @@ final class DraftBoxStore: ObservableObject {
     nonisolated(unsafe) private static var decodeCache:
         [String: (data: Data, drafts: [LocalDraft],
                   blocked: Bool)] = [:]
+
+    /// Memory-warning shed (H4): pure cache, re-decoded
+    /// from UserDefaults on next reload.
+    nonisolated static func shedDecodeCache() {
+        decodeCacheLock.lock()
+        decodeCache = [:]
+        decodeCacheLock.unlock()
+    }
 
     @Published private(set) var drafts: [LocalDraft] = []
     @Published private(set) var saveError: String?
@@ -1713,6 +1747,14 @@ final class BookmarkStore: ObservableObject {
     nonisolated(unsafe) private static var decodeCache:
         (data: Data, bookmarks: [Bookmark], blocked: Bool)?
 
+    /// Memory-warning shed (H4): pure cache, re-decoded
+    /// from UserDefaults on next reload.
+    nonisolated static func shedDecodeCache() {
+        decodeCacheLock.lock()
+        decodeCache = nil
+        decodeCacheLock.unlock()
+    }
+
     @Published private(set) var bookmarks: [Bookmark] = []
     @Published private(set) var saveError: String?
     private var loadBlocked = false
@@ -1966,7 +2008,6 @@ final class BookmarkStore: ObservableObject {
 
     /// Account-deletion hook: drop that account's own bookmarks
     /// (global ones stay).
-    @MainActor
     @discardableResult
     static func removeAll(accountID: UUID) -> Bool {
         let store = BookmarkStore()
@@ -2140,7 +2181,7 @@ struct BookmarkListView: View {
             }
             .searchable(
                 text: $searchText,
-                prompt: fdText("fd_bookmark_search", language)
+                prompt: Text(fdText("fd_bookmark_search", language))
             )
             .navigationTitle(fdText("fd_bookmarks_title", language))
             .navigationBarTitleDisplayMode(.inline)

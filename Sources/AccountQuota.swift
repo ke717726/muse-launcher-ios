@@ -280,6 +280,33 @@ enum AccountQuotaProbe {
         var before = t.match(/([\d,]+(?:\.\d+)?\s*[kKmM]?)\s*(?:credits?\s*)?(?:remaining|left|available|剩余|可用)/i);
         if (before) { set(bucket, 'Remaining', num(before[1]), 'dom'); }
       }
+      // Bounded head text (H3): textContent materialises
+      // a node's WHOLE subtree string -- an element with
+      // <=3 children can still wrap a huge subtree, and
+      // the old scan paid that full aggregation before
+      // the length check discarded it. Walk child nodes
+      // with node/char caps instead; over-cap elements
+      // are skipped and their leaves are scanned on
+      // their own iterations. Never innerText (layout).
+      function boundedText(el) {
+        var outText = '';
+        var stack = [el];
+        var visited = 0;
+        while (stack.length > 0) {
+          var node = stack.pop();
+          if (++visited > 40) { return null; }
+          if (node.nodeType === 3) {
+            outText += node.nodeValue || '';
+            if (outText.length > 512) { return null; }
+            continue;
+          }
+          var kids = node.childNodes;
+          for (var k = kids.length - 1; k >= 0; k--) {
+            stack.push(kids[k]);
+          }
+        }
+        return outText;
+      }
       try {
         var els = document.querySelectorAll('body *');
         var scanned = 0;
@@ -292,12 +319,9 @@ enum AccountQuotaProbe {
               out.extraRemaining !== null && out.planName) { break; }
           var el = els[i];
           if (el.children && el.children.length > 3) { continue; }
-          // textContent, never innerText: innerText forces a
-          // synchronous layout per element, and this scan runs
-          // on the page the user is looking at.
-          var rawText = el.textContent || '';
-          textBudget -= Math.min(rawText.length, 4096);
-          if (rawText.length > 4096) { continue; }
+          var rawText = boundedText(el);
+          if (rawText === null) { continue; }
+          textBudget -= rawText.length;
           var text = rawText.replace(/\s+/g, ' ').trim();
           if (!text || text.length > 160) { continue; }
           scanned++;

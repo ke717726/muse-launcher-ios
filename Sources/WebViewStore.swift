@@ -36,6 +36,12 @@ final class NavigationStateStore: ObservableObject {
     let progressModel = NavigationProgressModel()
     @Published private(set) var snapshots: [UUID: UIImage] = [:]
     private var snapshotOrder: [UUID] = []
+    /// F-10: bumped by clearSnapshots (memory warning). A
+    /// takeSnapshot started before the clear captures the
+    /// epoch and its completion discards the bitmap if the
+    /// epoch moved, instead of writing a fresh ~400pt image
+    /// back into the store the warning just emptied.
+    private(set) var snapshotEpoch = 0
     /// At most 3 last-frame images (~400pt wide each); the
     /// oldest is dropped on insert. Memory warning clears all.
     static let maxSnapshots = 3
@@ -69,6 +75,7 @@ final class NavigationStateStore: ObservableObject {
     }
 
     func clearSnapshots() {
+        snapshotEpoch += 1
         if !snapshots.isEmpty { snapshots = [:] }
         snapshotOrder = []
     }
@@ -166,16 +173,12 @@ extension WKWebView {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let box = EvaluationTimeoutBox(continuation)
-                holder.setBox(box)
-                evaluateJavaScript(script) { result, error in
-                    MainActor.assumeIsolated {
-                        if let error {
-                            box.resume(throwing: error)
-                        } else {
-                            box.resume(returning: result)
-                        }
-                    }
-                }
+                // Assign + schedule the timeout BEFORE anything
+                // that can resume the box (holder cancellation,
+                // a synchronous completion): resuming first left
+                // timeoutWorkItem nil to cancel, then the late
+                // assignment scheduled a dead timer retaining
+                // the box until it fired.
                 let work = DispatchWorkItem {
                     MainActor.assumeIsolated {
                         box.resume(
@@ -188,6 +191,16 @@ extension WKWebView {
                     deadline: .now() + max(0.1, timeout),
                     execute: work
                 )
+                holder.setBox(box)
+                evaluateJavaScript(script) { result, error in
+                    MainActor.assumeIsolated {
+                        if let error {
+                            box.resume(throwing: error)
+                        } else {
+                            box.resume(returning: result)
+                        }
+                    }
+                }
             }
         } onCancel: {
             Task { @MainActor in holder.cancel() }
@@ -204,6 +217,20 @@ extension WKWebView {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let box = EvaluationTimeoutBox(continuation)
+                // Timeout assigned + scheduled before the call
+                // can complete (see evaluateJavaScript above).
+                let work = DispatchWorkItem {
+                    MainActor.assumeIsolated {
+                        box.resume(
+                            throwing: EvaluationTimeoutError()
+                        )
+                    }
+                }
+                box.timeoutWorkItem = work
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + max(0.1, timeout),
+                    execute: work
+                )
                 holder.setBox(box)
                 callAsyncJavaScript(
                     script, arguments: [:], in: nil, in: .page,
@@ -217,18 +244,6 @@ extension WKWebView {
                             }
                         }
                     }
-                )
-                let work = DispatchWorkItem {
-                    MainActor.assumeIsolated {
-                        box.resume(
-                            throwing: EvaluationTimeoutError()
-                        )
-                    }
-                }
-                box.timeoutWorkItem = work
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + max(0.1, timeout),
-                    execute: work
                 )
             }
         } onCancel: {
@@ -261,6 +276,22 @@ final class WebViewStore: ObservableObject {
     /// P2-2: task-board probe push sink, wired by ContentView.
     var onTaskBoardEvent: ((UUID, String) -> Void)?
     @Published private(set) var terminatedAccountIDs: Set<UUID> = []
+
+    /// Write only on real change: @Published fires
+    /// objectWillChange even for a no-op Set insert /
+    /// remove, and repeat onTerminated callbacks during
+    /// a failing recovery re-rendered every observer.
+    private func markTerminated(_ id: UUID) {
+        if !terminatedAccountIDs.contains(id) {
+            terminatedAccountIDs.insert(id)
+        }
+    }
+
+    private func clearTerminated(_ id: UUID) {
+        if terminatedAccountIDs.contains(id) {
+            terminatedAccountIDs.remove(id)
+        }
+    }
     /// Why an account's first load was withheld (pending-cookie
     /// cleanup / store migration). Set in makeWebView, cleared
     /// once a load is actually issued; the UI overlays the
@@ -368,6 +399,17 @@ final class WebViewStore: ObservableObject {
     /// mapping, delete a store, or apply pending cookies for a
     /// deleted account.
     private var storeMigrationGenerations: [UUID: Int] = [:]
+    /// Per-account workflow-send lease (69 audit P1-1):
+    /// WorkflowEngine and WorkGroup dispatch share
+    /// workflowSend, and two sends on one account used to
+    /// interleave fill/click on the same composer (the
+    /// second fill overwrote the first prompt, or a click
+    /// submitted the other caller's text). The lease is
+    /// held for the whole fill->click->verify call and
+    /// released by defer on every exit (sent, cancelled,
+    /// timeout); a waiter polls the send gate so cancel/
+    /// pause still win while queued.
+    private var workflowSendLeases: [UUID: UUID] = [:]
     /// Last explicit use per account (persisted), feeding the
     /// adaptive prewarm order across launches.
     private var lastUsedAt: [UUID: Date] = [:]
@@ -555,7 +597,10 @@ final class WebViewStore: ObservableObject {
               webView.bounds.width > 0,
               webView.bounds.height > 0 else { return }
         let configuration = WKSnapshotConfiguration()
-        configuration.snapshotWidth = 400
+        configuration.snapshotWidth = NSNumber(value: 400)
+        // F-10: epoch at capture start; a memory warning
+        // during the async snapshot invalidates the result.
+        let epoch = navigationStore.snapshotEpoch
         webView.takeSnapshot(with: configuration) {
             [weak self] image, _ in
             guard let image else { return }
@@ -564,7 +609,10 @@ final class WebViewStore: ObservableObject {
                 // from an in-flight capture (forgetAccount
                 // removed it synchronously; this completion
                 // lands after). Live or resumable pages only.
+                // F-10: nor may a capture started before a
+                // memory warning refill the cleared store.
                 guard let self,
+                      self.navigationStore.snapshotEpoch == epoch,
                       self.webViews[accountID] != nil
                         || self.resumeURLs[accountID] != nil
                 else { return }
@@ -1027,7 +1075,7 @@ final class WebViewStore: ObservableObject {
             resumeURLs[account.id] = target
             return
         }
-        terminatedAccountIDs.remove(account.id)
+        clearTerminated(account.id)
         delegates[account.id]?.beginManualRecovery()
         if let webView = webViews[account.id] {
             if webView.url != nil { webView.reload() }
@@ -1060,9 +1108,11 @@ final class WebViewStore: ObservableObject {
             // Low Power Mode dropping the cap to 1 only took
             // effect on the NEXT page creation (57 P2): evict
             // down to the new cap the moment it engages.
-            _ = ProcessInfo.processInfo.isLowPowerModeEnabled; lowPowerObserver = NotificationCenter.default
+            _ = ProcessInfo.processInfo.isLowPowerModeEnabled
+            lowPowerObserver = NotificationCenter.default
                 .addObserver(
-                    forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+                    forName: Notification.Name
+                        .NSProcessInfoPowerStateDidChange,
                     object: nil, queue: .main
                 ) { [weak self] _ in
                     Task { @MainActor [weak self] in
@@ -1114,10 +1164,26 @@ final class WebViewStore: ObservableObject {
                     // abandon it first under memory pressure.
                     self.cancelHiddenMeta(reason: "memory-warning")
                     self.navigationStore.clearSnapshots()
+                    // Own decode caches (H4): draft/bookmark
+                    // payloads up to 8MB/2MB decoded copies
+                    // are pure cache (byte-equality keyed,
+                    // re-decoded on next reload) -- shed them
+                    // under pressure instead of holding them
+                    // for the process lifetime.
+                    DraftBoxStore.shedDecodeCache()
+                    BookmarkStore.shedDecodeCache()
                     // Shed every non-selected web view under pressure.
+                    // F-10: captureLastFrame false -- capturing
+                    // here re-allocated the very bitmaps
+                    // clearSnapshots just freed, at peak
+                    // pressure, and the async completion wrote
+                    // them back (resumeURLs is set, so its
+                    // liveness check passed).
                     for id in Array(self.webViews.keys) where id != self.selectedAccountID {
                         if let url = self.webViews[id]?.url { self.resumeURLs[id] = url }
-                        self.removeWebView(for: id)
+                        self.removeWebView(
+                            for: id, captureLastFrame: false
+                        )
                         self.recentAccountIDs.removeAll { $0 == id }
                     }
                 }
@@ -1229,7 +1295,7 @@ final class WebViewStore: ObservableObject {
                 }
             }
         )
-        delegate.onTerminated = { [weak self] id in Task { @MainActor in self?.terminatedAccountIDs.insert(id) } }
+        delegate.onTerminated = { [weak self] id in Task { @MainActor in self?.markTerminated(id) } }
         delegate.onTaskBoardEvent = { [weak self] id, json in
             Task { @MainActor in
                 self?.onTaskBoardEvent?(id, json)
@@ -1519,7 +1585,6 @@ final class WebViewStore: ObservableObject {
     /// cancelling -- the caller decides that) when the cap
     /// passes. The abandoned task's late completion is
     /// dropped by the resume-once box.
-    @MainActor
     private static func awaitAbandoning(
         _ task: Task<Void, Never>, timeout: TimeInterval
     ) async {
@@ -1534,12 +1599,11 @@ final class WebViewStore: ObservableObject {
                 guard !box.resumed else { return }
                 box.resumed = true
                 box.work?.cancel()
+                box.work = nil
                 continuation.resume()
             }
-            Task { @MainActor in
-                await task.value
-                resumeOnce()
-            }
+            // Timeout assigned + scheduled before the task can
+            // complete and resume (see EvaluationTimeoutBox).
             let work = DispatchWorkItem {
                 MainActor.assumeIsolated { resumeOnce() }
             }
@@ -1547,6 +1611,10 @@ final class WebViewStore: ObservableObject {
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + timeout, execute: work
             )
+            Task { @MainActor in
+                await task.value
+                resumeOnce()
+            }
         }
     }
 
@@ -1574,13 +1642,11 @@ final class WebViewStore: ObservableObject {
                 guard !box.resumed else { return }
                 box.resumed = true
                 box.work?.cancel()
+                box.work = nil
                 continuation.resume()
             }
-            dataStore.removeData(
-                ofTypes: types, modifiedSince: .distantPast
-            ) {
-                MainActor.assumeIsolated { resumeOnce() }
-            }
+            // Timeout assigned + scheduled before removeData
+            // can complete and resume (see EvaluationTimeoutBox).
             let work = DispatchWorkItem {
                 MainActor.assumeIsolated { resumeOnce() }
             }
@@ -1588,6 +1654,11 @@ final class WebViewStore: ObservableObject {
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 10, execute: work
             )
+            dataStore.removeData(
+                ofTypes: types, modifiedSince: .distantPast
+            ) {
+                MainActor.assumeIsolated { resumeOnce() }
+            }
         }
     }
 
@@ -1702,28 +1773,57 @@ final class WebViewStore: ObservableObject {
           return true;
         })()
         """
-        webView.evaluateJavaScript(closeOverlay) { [weak self, weak webView] result, _ in
+        // Timed evaluations: the plain callback form never
+        // fires on a wedged WebContent process, so the back
+        // button silently did nothing. A timeout/throw at
+        // either step falls through to historyBack (native
+        // goBack when available) instead of trapping the
+        // user on the dead page.
+        Task { @MainActor [weak self, weak webView] in
             guard let self, let webView,
-                  self.webViews[accountID] === webView else { return }
-            if (result as? Bool) == true {
-                // Overlay dismissal is async in React; verify it
-                // actually closed. If Escape was ignored, fall
-                // through to history instead of trapping the user.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak webView] in
-                    guard let self, let webView,
-                          self.webViews[accountID] === webView else { return }
-                    webView.evaluateJavaScript(Self.overlayStillOpenScript) { [weak self, weak webView] again, _ in
-                        guard let self, let webView,
-                              self.webViews[accountID] === webView else { return }
-                        // Still open after Escape: do not trap
-                        // the user; history is the last resort.
-                        // Closed: this press is fully consumed.
-                        if (again as? Bool) == true {
-                            self.historyBack(webView)
-                        }
-                    }
-                }
-            } else {
+                  self.webViews[accountID] === webView else {
+                return
+            }
+            var closedOverlay = false
+            do {
+                closedOverlay = (try await webView
+                    .evaluateJavaScript(
+                        closeOverlay, timeout: 2.0
+                    ) as? Bool) == true
+            } catch {
+                closedOverlay = false
+            }
+            guard self.webViews[accountID] === webView else {
+                return
+            }
+            guard closedOverlay else {
+                self.historyBack(webView)
+                return
+            }
+            // Overlay dismissal is async in React; verify it
+            // actually closed. If Escape was ignored, fall
+            // through to history instead of trapping the user.
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard self.webViews[accountID] === webView else {
+                return
+            }
+            var stillOpen = true
+            do {
+                stillOpen = (try await webView
+                    .evaluateJavaScript(
+                        Self.overlayStillOpenScript,
+                        timeout: 1.5
+                    ) as? Bool) == true
+            } catch {
+                stillOpen = true
+            }
+            guard self.webViews[accountID] === webView else {
+                return
+            }
+            // Still open after Escape (or unverifiable): do
+            // not trap the user; history is the last resort.
+            // Closed: this press is fully consumed.
+            if stillOpen {
                 self.historyBack(webView)
             }
         }
@@ -1742,13 +1842,17 @@ final class WebViewStore: ObservableObject {
 
     func removeWebView(
         for accountID: UUID,
-        hiddenMetaCancelReason: String = "source-removed"
+        hiddenMetaCancelReason: String = "source-removed",
+        captureLastFrame: Bool = true
     ) {
         // P1-2: last frame before teardown (eviction/rebuild/
         // background shed); async completion stores it even
         // though the page is gone by then. P0-2: an unfinished
         // makeWebView interval ends here, not never.
-        captureSnapshot(for: accountID)
+        // F-10: the memory-warning shed passes false.
+        if captureLastFrame {
+            captureSnapshot(for: accountID)
+        }
         AppMetrics.end(
             "MakeWebViewToDidFinish",
             key: "makeWebView:\(accountID.uuidString)"
@@ -1815,7 +1919,7 @@ final class WebViewStore: ObservableObject {
             webView.removeFromSuperview()
         }
         delegates.removeValue(forKey: accountID)
-        terminatedAccountIDs.remove(accountID)
+        clearTerminated(accountID)
         navigationStates.removeValue(forKey: accountID)
         if accountID == selectedAccountID {
             publishSelectedNavigationState()
@@ -1928,7 +2032,7 @@ final class WebViewStore: ObservableObject {
             "MakeWebViewToDidFinish",
             key: "makeWebView:\(accountID.uuidString)"
         )
-        terminatedAccountIDs.remove(accountID)
+        clearTerminated(accountID)
         // No theme re-injection here: the atDocumentEnd user
         // script already applied it to this document, and
         // applyThemeToAll replaces that script (not just the
@@ -2593,8 +2697,14 @@ final class WebViewStore: ObservableObject {
                 // "notfound" may just mean the upload control has not
                 // rendered yet; chunks stay in the page for the retry
                 // unless a navigation cleared them (then re-send).
+                // A decoded-and-cached File (H2) also counts
+                // as alive: assemble clears the base64 chunks
+                // once the File exists, and the retry must
+                // re-deliver that File, not re-send the file.
                 let alive = try? await webView.evaluateJavaScript(
-                    "window.__museFeedChunks ? window.__museFeedChunks.length : -1",
+                    "window.__museFeedFile ? 1 : "
+                        + "(window.__museFeedChunks"
+                        + " ? window.__museFeedChunks.length : -1)",
                     timeout: 5
                 )
                 if (alive as? NSNumber)?.intValue ?? -1 <= 0 {
@@ -2877,6 +2987,31 @@ final class WebViewStore: ObservableObject {
         sendGate: @MainActor () async -> Bool = { true }
     ) async -> WorkflowSendOutcome {
         guard await sendGate() else { return .cancelled }
+        // Per-account lease (see workflowSendLeases): queue
+        // behind any in-flight send on this account instead
+        // of interleaving fill/click with it. Bounded wait:
+        // a holder wedged past the budget (its own loops are
+        // all capped well under this) fails this caller as
+        // definitively not-sent -- nothing was filled or
+        // clicked by us -- rather than parking forever.
+        let leaseToken = UUID()
+        let leaseDeadline = Date().addingTimeInterval(180)
+        while let holder = workflowSendLeases[accountID],
+              holder != leaseToken {
+            if Task.isCancelled { return .cancelled }
+            guard Date() < leaseDeadline else {
+                return .composerNotFound
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard await sendGate() else { return .cancelled }
+        }
+        workflowSendLeases[accountID] = leaseToken
+        defer {
+            if workflowSendLeases[accountID] == leaseToken {
+                workflowSendLeases.removeValue(forKey: accountID)
+            }
+        }
+        guard await sendGate() else { return .cancelled }
         guard let webView = webViews[accountID] else { return .notActivated }
         guard let host = webView.url?.host, URLPolicy.isMuseHost(host) else {
             return .notMusePage
@@ -2965,7 +3100,10 @@ final class WebViewStore: ObservableObject {
             guard await sendGate() else { return .cancelled }
             guard stillBoundPage() else { return .notMusePage }
             let raw = try? await webView.evaluateJavaScript(
-                InjectedScripts.workflowFillScript(text: text),
+                InjectedScripts.workflowFillScript(
+                    text: text,
+                    boundPath: boundURL?.path ?? ""
+                ),
                 timeout: 15
             )
             // Gate after the fill await before acting on its
@@ -5242,19 +5380,116 @@ final class WebViewStore: ObservableObject {
 
     /// Masks emails (first char + domain), phone-like digit
     /// runs (last 2 digits), and long id path segments.
+    /// Email masking via "@"-window prefilter: running
+    /// the email regex over the whole report backtracks
+    /// quadratically on long alphanumeric runs. Only a
+    /// +-128-char window around each "@" (at most 3000
+    /// windows) is regexed, and a match must contain
+    /// that "@".
+    nonisolated static func maskEmails(
+        in text: String
+    ) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern:
+                #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#
+        ) else { return text }
+        let source = text as NSString
+        let length = source.length
+        let localChars = NSCharacterSet(
+            charactersIn:
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                + "abcdefghijklmnopqrstuvwxyz"
+                + "0123456789._%+-"
+        )
+        var ranges: [NSRange] = []
+        var cursor = 0
+        var windows = 0
+        while cursor < length && windows < 3000 {
+            let found = source.range(
+                of: "@", options: [],
+                range: NSRange(
+                    location: cursor, length: length - cursor
+                )
+            )
+            if found.location == NSNotFound { break }
+            windows += 1
+            let at = found.location
+            cursor = at + 1
+            let start = max(0, at - 128)
+            let end = min(length, at + 129)
+            let window = source.substring(
+                with: NSRange(
+                    location: start, length: end - start
+                )
+            )
+            let matches = regex.matches(
+                in: window,
+                range: NSRange(
+                    location: 0,
+                    length: (window as NSString).length
+                )
+            )
+            guard let hit = matches.first(where: {
+                $0.range.location <= at - start
+                    && at - start < NSMaxRange($0.range)
+            }) else { continue }
+            var range = NSRange(
+                location: start + hit.range.location,
+                length: hit.range.length
+            )
+            // A local part longer than the window would
+            // leave its prefix unmasked: extend left over
+            // the local-part run (bounded) so the whole
+            // address is masked, not just its tail.
+            var extended = 0
+            while range.location > 0 && extended < 4096 {
+                let prev = source.character(
+                    at: range.location - 1
+                )
+                guard localChars.characterIsMember(prev)
+                else { break }
+                range.location -= 1
+                range.length += 1
+                extended += 1
+            }
+            if let last = ranges.last,
+               NSIntersectionRange(last, range).length > 0 {
+                continue
+            }
+            ranges.append(range)
+        }
+        guard !ranges.isEmpty else { return text }
+        var output = ""
+        var lastEnd = 0
+        for range in ranges {
+            output += source.substring(
+                with: NSRange(
+                    location: lastEnd,
+                    length: range.location - lastEnd
+                )
+            )
+            let match = source.substring(with: range)
+            if let at = match.firstIndex(of: "@") {
+                let first = match.first.map(String.init) ?? "*"
+                output += "\(first)***\(match[at...])"
+            } else {
+                output += "***"
+            }
+            lastEnd = NSMaxRange(range)
+        }
+        output += source.substring(
+            with: NSRange(
+                location: lastEnd, length: length - lastEnd
+            )
+        )
+        return output
+    }
+
     nonisolated static func maskDiagnosticText(
         _ text: String
     ) -> String {
-        var result = text
+        var result = Self.maskEmails(in: text)
         let patterns: [(String, (String) -> String)] = [
-            (#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#,
-             { match in
-                 guard let at = match.firstIndex(of: "@") else {
-                     return "***"
-                 }
-                 let first = match.first.map(String.init) ?? "*"
-                 return "\(first)***\(match[at...])"
-             }),
             (#"\+?\d[\d \-]{6,}\d"#,
              { match in
                  let digits = match.filter(\.isNumber)

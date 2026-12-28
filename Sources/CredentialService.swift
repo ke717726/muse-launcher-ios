@@ -120,18 +120,16 @@ enum CredentialService {
             // total, each value <=16384 chars. Keep the session
             // cookie first so capping can never drop the login
             // state the export exists to carry.
-            archiveCookies = archiveCookies.filter { cookie in
-                cookie.name.count <= 256 && cookie.value.count <= 16384
-                    && cookie.path.count <= 2048
-                    && cookie.path.hasPrefix("/") && !cookie.path.contains(";")
-                    && !cookie.value.unicodeScalars.contains {
-                        CharacterSet.controlCharacters.contains($0)
-                    }
-                    && cookie.name.allSatisfy {
-                        $0.isASCII && ($0.isLetter || $0.isNumber
-                            || "!#$%&'*+-.^_`|~".contains($0))
-                    }
-            }
+            // Reuse the import-side validator (69 audit
+            // P2-12): the old inline filter was weaker than
+            // isValidArchiveCookie (no value-";" / path-space
+            // / SameSite=None-needs-Secure checks), so export
+            // could produce an archive its own importer
+            // rejected. One口径 both directions; the count
+            // check below still turns any drop into an error.
+            archiveCookies = archiveCookies.filter(
+                isValidArchiveCookie
+            )
             // Truncation is an error, never silent (68 P2):
             // a cookie dropped by the importer-cap filter
             // would produce an archive missing data the user
@@ -316,7 +314,11 @@ enum CredentialService {
                   CharacterSet.controlCharacters.contains($0)
                       || $0 == " "
               }),
-              ["Strict", "Lax", "None"].contains(cookie.sameSite)
+              ["Strict", "Lax", "None"].contains(cookie.sameSite),
+              // SameSite=None without Secure is rejected by
+              // browsers (and would silently drop on import
+              // while restore reported success).
+              cookie.sameSite != "None" || cookie.isSecure
         else { return false }
         return true
     }
@@ -331,6 +333,102 @@ enum CredentialService {
     @MainActor
     private static var pendingChains:
         [UUID: (token: UUID, task: Task<Bool, Never>)] = [:]
+
+    /// Total budget for one restore / applyPending / import
+    /// injection pass. Each setCookie / allCookies caps
+    /// at 10s inside CookieService, but a wedged store
+    /// made a 1000-cookie loop park for hours at 10s
+    /// apiece while the UI spun. Callers pass only the
+    /// time remaining to each step and abort the pass on
+    /// the first failed write, so the pass itself --
+    /// not just the gaps between steps -- is bounded.
+    nonisolated static let cookiePassDeadline: TimeInterval = 30
+    /// Cap for one detached Keychain read/write/delete. A
+    /// stalled Keychain must not park the per-account chain
+    /// (and every later restore/apply/clear queued on it)
+    /// forever; the abandoned operation may still land, and
+    /// every caller treats the timeout exactly like the
+    /// failure it already handles (pending kept / not saved).
+    nonisolated static let keychainDeadline: TimeInterval = 15
+
+    /// Resume-once race box for `withDeadline`, mirroring
+    /// CookieService.TimeoutBox.
+    @MainActor
+    private final class DeadlineBox<T> {
+        private var resumed = false
+        private let continuation: CheckedContinuation<T, Never>
+        var work: DispatchWorkItem?
+        init(_ continuation: CheckedContinuation<T, Never>) {
+            self.continuation = continuation
+        }
+        func resume(_ value: T) {
+            guard !resumed else { return }
+            resumed = true
+            work?.cancel()
+            work = nil
+            continuation.resume(returning: value)
+        }
+    }
+
+    /// Runs `work`, returning `fallback` if it has not
+    /// finished within `seconds`. The work itself is not
+    /// cancelled (a detached Keychain call cannot be); it is
+    /// abandoned and its late result discarded.
+    @MainActor
+    static func withDeadline<T>(
+        _ seconds: TimeInterval,
+        fallback: T,
+        _ work: @escaping @MainActor () async -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            let box = DeadlineBox(continuation)
+            let timer = DispatchWorkItem {
+                MainActor.assumeIsolated { box.resume(fallback) }
+            }
+            box.work = timer
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + max(0, seconds), execute: timer
+            )
+            Task { @MainActor in
+                box.resume(await work())
+            }
+        }
+    }
+
+    /// Per-account serial queue for the DETACHED Keychain
+    /// operations themselves (69 audit P1-3). The pending
+    /// chain serializes callers, but a caller abandoned by
+    /// keychainDeadline released the chain while its
+    /// detached save was still in flight: a later
+    /// clearPendingCookies delete could land first and the
+    /// abandoned save then resurrected the deleted
+    /// account's session copy. Running every detached
+    /// save/delete/load for an account on one serial queue
+    /// preserves enqueue order for the operations
+    /// themselves, however long a stalled Keychain takes;
+    /// caller deadlines still abandon the WAIT, never the
+    /// ordering. Saves additionally re-check the tombstone
+    /// inside the queue, immediately before writing, so a
+    /// save enqueued before deletion but executed after
+    /// the delete still cannot resurrect the copy.
+    private nonisolated static let keychainQueueLock = NSLock()
+    nonisolated(unsafe) private static var keychainQueues:
+        [UUID: DispatchQueue] = [:]
+
+    nonisolated static func keychainSerial<T>(
+        accountID: UUID, _ work: () -> T
+    ) -> T {
+        keychainQueueLock.lock()
+        let queue = keychainQueues[accountID] ?? {
+            let created = DispatchQueue(
+                label: "ml.keychain.\(accountID.uuidString)"
+            )
+            keychainQueues[accountID] = created
+            return created
+        }()
+        keychainQueueLock.unlock()
+        return queue.sync(execute: work)
+    }
 
     @MainActor
     private static func enqueuePending(
@@ -366,25 +464,37 @@ enum CredentialService {
             // must never be (re)written to the Keychain.
             guard !CookieService.isAccountDeleted(accountID)
             else { return false }
-            return await Task.detached(priority: .userInitiated) {
-                () -> Bool in
-                guard let sessionCookies,
-                      !sessionCookies.isEmpty else {
-                    let deleted = KeychainHelper.delete(
-                        account: accountID.uuidString
-                    )
-                    if deleted { markPendingAbsent(accountID) }
-                    return deleted
-                }
-                guard let data = try? JSONEncoder()
-                    .encode(sessionCookies) else {
-                    return false
-                }
-                markPendingPresent(accountID)
-                return KeychainHelper.save(
-                    data, account: accountID.uuidString
-                )
-            }.value
+            return await withDeadline(
+                keychainDeadline, fallback: false
+            ) {
+                await Task.detached(priority: .userInitiated) {
+                    () -> Bool in
+                    keychainSerial(accountID: accountID) {
+                        guard let sessionCookies,
+                              !sessionCookies.isEmpty else {
+                            let deleted = KeychainHelper.delete(
+                                account: accountID.uuidString
+                            )
+                            if deleted {
+                                markPendingAbsent(accountID)
+                            }
+                            return deleted
+                        }
+                        // Tombstone re-check inside the
+                        // serial queue (P1-3).
+                        guard !CookieService
+                            .isAccountDeletedAnyThread(accountID),
+                              let data = try? JSONEncoder()
+                                .encode(sessionCookies) else {
+                            return false
+                        }
+                        markPendingPresent(accountID)
+                        return KeychainHelper.save(
+                            data, account: accountID.uuidString
+                        )
+                    }
+                }.value
+            }
         }
     }
 
@@ -440,22 +550,47 @@ enum CredentialService {
             return false
         }
 
+        // Fail-fast + total deadline (69 fake-dead fix): the
+        // first failed/timed-out write (or an unconstructible
+        // cookie, previously skipped silently) aborts the
+        // injection pass instead of paying up to 10s per
+        // remaining cookie against a wedged store. Aborting
+        // still falls through to the pending save below, so
+        // the rollback semantics are unchanged: restore
+        // reports false and applyPendingCookies can replay
+        // the session copy on first open.
+        let deadline = Date().addingTimeInterval(cookiePassDeadline)
+        var injected = true
         for archiveCookie in usable {
-            if let cookie = httpCookie(from: archiveCookie) {
-                await CookieService.setCookie(cookie, for: accountID)
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.2,
+                  let cookie = httpCookie(from: archiveCookie),
+                  await CookieService.setCookie(
+                      cookie, for: accountID,
+                      timeout: remaining
+                  )
+            else {
+                injected = false
+                break
             }
         }
 
-        let readBack = await CookieService.allCookies(for: accountID)
-        let verified = CookieService.hasUsableSessionCookie(readBack)
-            && usable.allSatisfy { expected in
-                readBack.contains {
-                    $0.name == expected.name
-                        && $0.domain.lowercased() == expected.domain.lowercased()
-                        && $0.path == expected.path
-                        && $0.value == expected.value
+        var verified = false
+        if injected, deadline.timeIntervalSinceNow > 0.2 {
+            let readBack = await CookieService.allCookies(
+                for: accountID,
+                timeout: deadline.timeIntervalSinceNow
+            )
+            verified = CookieService.hasUsableSessionCookie(readBack)
+                && usable.allSatisfy { expected in
+                    readBack.contains {
+                        $0.name == expected.name
+                            && $0.domain.lowercased() == expected.domain.lowercased()
+                            && $0.path == expected.path
+                            && $0.value == expected.value
+                    }
                 }
-            }
+        }
 
         // Pending copy: session cookies only (persistent ones
         // already survive in the data store; keeping a second
@@ -471,30 +606,45 @@ enum CredentialService {
             return false
         }
         // Keychain writes can stall; keep them off the main
-        // actor (the cookie-store work above must stay on it).
-        let pendingSaved = await Task.detached(
-            priority: .userInitiated
-        ) { () -> Bool in
-            if sessionCookies.isEmpty {
-                // No session cookie to replay: drop any stale
-                // pending copy from an earlier import instead of
-                // letting it resurrect a superseded login on
-                // first open.
-                let deleted = KeychainHelper.delete(
-                    account: accountID.uuidString
+        // actor (the cookie-store work above must stay on it)
+        // and cap the wait so a stalled Keychain cannot park
+        // the chain. Timeout reads as a failed save, exactly
+        // like the existing save-failure path.
+        let pendingSaved = await withDeadline(
+            keychainDeadline, fallback: false
+        ) {
+            await Task.detached(
+                priority: .userInitiated
+            ) { () -> Bool in
+              keychainSerial(accountID: accountID) {
+                if sessionCookies.isEmpty {
+                    // No session cookie to replay: drop any stale
+                    // pending copy from an earlier import instead of
+                    // letting it resurrect a superseded login on
+                    // first open.
+                    let deleted = KeychainHelper.delete(
+                        account: accountID.uuidString
+                    )
+                    if deleted { markPendingAbsent(accountID) }
+                    return deleted
+                }
+                // Tombstone re-check inside the serial
+                // queue (P1-3): deletion landing while this
+                // save waited (or after its caller timed
+                // out) must not resurrect the copy.
+                guard !CookieService
+                    .isAccountDeletedAnyThread(accountID),
+                      let pendingData = try? JSONEncoder()
+                        .encode(sessionCookies) else {
+                    return false
+                }
+                markPendingPresent(accountID)
+                return KeychainHelper.save(
+                    pendingData, account: accountID.uuidString
                 )
-                if deleted { markPendingAbsent(accountID) }
-                return deleted
-            }
-            guard let pendingData = try? JSONEncoder()
-                .encode(sessionCookies) else {
-                return false
-            }
-            markPendingPresent(accountID)
-            return KeychainHelper.save(
-                pendingData, account: accountID.uuidString
-            )
-        }.value
+              }
+            }.value
+        }
         guard pendingSaved else { return false }
         return verified
     }
@@ -561,40 +711,54 @@ enum CredentialService {
         guard !CookieService.isAccountDeleted(accountID) else {
             return false
         }
+        // Total deadline for the whole replay (69 fake-dead
+        // fix): first navigation waits on this, so a wedged
+        // store/Keychain must surface as a bounded failure
+        // (pending kept, caller stays blocked, retry on
+        // rebuild) instead of parking the page swap forever.
+        let deadline = Date().addingTimeInterval(cookiePassDeadline)
         // Keychain read + decode off the main actor: this runs
         // on every account's first navigation, and a slow
         // Keychain used to hitch the page swap. Only the
-        // cookie-store work below needs the main actor.
+        // cookie-store work below needs the main actor. The
+        // wait is capped; a timeout is `.unreadable`, never
+        // `.absent`, so pending is kept.
         enum PendingLoad {
             case absent
             case unreadable
             case decoded([CredentialArchive.ArchiveCookie])
         }
-        let load = await Task.detached(priority: .userInitiated) {
-            () -> PendingLoad in
-            // loadDetailed, not load: a Keychain read FAILURE
-            // (locked device, transient error) is not proof
-            // no pending copy exists. The old load() collapsed
-            // both to nil, so a failed read reported "absent",
-            // navigation proceeded, and the pending login was
-            // silently never replayed.
-            switch KeychainHelper.loadDetailed(
-                account: accountID.uuidString
-            ) {
-            case .notFound:
-                return .absent
-            case .failed:
-                return .unreadable
-            case .found(let data):
-                guard let decoded = try? JSONDecoder().decode(
-                    [CredentialArchive.ArchiveCookie].self,
-                    from: data
-                ) else {
+        let load = await withDeadline(
+            keychainDeadline, fallback: PendingLoad.unreadable
+        ) {
+            await Task.detached(priority: .userInitiated) {
+                () -> PendingLoad in
+              keychainSerial(accountID: accountID) { () -> PendingLoad in
+                // loadDetailed, not load: a Keychain read FAILURE
+                // (locked device, transient error) is not proof
+                // no pending copy exists. The old load() collapsed
+                // both to nil, so a failed read reported "absent",
+                // navigation proceeded, and the pending login was
+                // silently never replayed.
+                switch KeychainHelper.loadDetailed(
+                    account: accountID.uuidString
+                ) {
+                case .notFound:
+                    return .absent
+                case .failed:
                     return .unreadable
+                case .found(let data):
+                    guard let decoded = try? JSONDecoder().decode(
+                        [CredentialArchive.ArchiveCookie].self,
+                        from: data
+                    ) else {
+                        return .unreadable
+                    }
+                    return .decoded(decoded)
                 }
-                return .decoded(decoded)
-            }
-        }.value
+              }
+            }.value
+        }
         let decoded: [CredentialArchive.ArchiveCookie]
         switch load {
         case .absent:
@@ -640,7 +804,10 @@ enum CredentialService {
             // already-usable session in the store is the one
             // proof that makes the pending copy redundant;
             // without it, keep pending and stay blocked.
-            let existing = await CookieService.allCookies(for: accountID)
+            let existing = await CookieService.allCookies(
+                for: accountID,
+                timeout: deadline.timeIntervalSinceNow
+            )
             guard CookieService.hasUsableSessionCookie(existing) else {
                 return false
             }
@@ -684,7 +851,13 @@ enum CredentialService {
         // NOT treated as proof — pending is injected below and
         // verified, so a different/stale login never causes the
         // imported copy to be discarded unapplied.
-        let existing = await CookieService.allCookies(for: accountID)
+        guard deadline.timeIntervalSinceNow > 0.2 else {
+            return false
+        }
+        let existing = await CookieService.allCookies(
+            for: accountID,
+            timeout: deadline.timeIntervalSinceNow
+        )
         if isVerified(in: existing) {
             return await deletePendingOffMain(accountID: accountID)
         }
@@ -701,10 +874,29 @@ enum CredentialService {
             }
             httpCookies.append(cookie)
         }
+        // Fail-fast + deadline (69 fake-dead fix): first
+        // failed/timed-out write aborts the replay with
+        // pending kept, instead of paying 10s per remaining
+        // cookie against a wedged store while first
+        // navigation waits.
         for cookie in httpCookies {
-            await CookieService.setCookie(cookie, for: accountID)
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.2,
+                  await CookieService.setCookie(
+                      cookie, for: accountID,
+                      timeout: remaining
+                  )
+            else {
+                return false
+            }
         }
-        let readBack = await CookieService.allCookies(for: accountID)
+        guard deadline.timeIntervalSinceNow > 0.2 else {
+            return false
+        }
+        let readBack = await CookieService.allCookies(
+            for: accountID,
+            timeout: deadline.timeIntervalSinceNow
+        )
         guard isVerified(in: readBack) else {
             // Injection did not land (store dropped/rejected a
             // cookie): keep pending for the retry rebuild.
@@ -717,29 +909,39 @@ enum CredentialService {
         return await deletePendingOffMain(accountID: accountID)
     }
 
+    @MainActor
     private static func deletePendingOffMain(
         accountID: UUID
     ) async -> Bool {
-        await Task.detached(priority: .userInitiated) {
-            // Delete, then re-check: SecItemDelete reporting
-            // success (or not-found) is not proof the item is
-            // gone if a racing writer re-added it; only a
-            // verified notFound lets the caller proceed as if
-            // no pending session copy remains. A read failure
-            // is likewise not proof of absence.
-            guard KeychainHelper.delete(
-                account: accountID.uuidString
-            ) else {
+        // Capped wait (69 fake-dead fix): a stalled Keychain
+        // delete must not park the pending chain forever.
+        // Timeout = failed delete; pending is treated as
+        // kept and the retry re-verifies. If the abandoned
+        // delete lands late, the retry sees `.absent`.
+        await withDeadline(keychainDeadline, fallback: false) {
+            await Task.detached(priority: .userInitiated) {
+              keychainSerial(accountID: accountID) {
+                // Delete, then re-check: SecItemDelete reporting
+                // success (or not-found) is not proof the item is
+                // gone if a racing writer re-added it; only a
+                // verified notFound lets the caller proceed as if
+                // no pending session copy remains. A read failure
+                // is likewise not proof of absence.
+                guard KeychainHelper.delete(
+                    account: accountID.uuidString
+                ) else {
+                    return false
+                }
+                if case .notFound = KeychainHelper.loadDetailed(
+                    account: accountID.uuidString
+                ) {
+                    markPendingAbsent(accountID)
+                    return true
+                }
                 return false
-            }
-            if case .notFound = KeychainHelper.loadDetailed(
-                account: accountID.uuidString
-            ) {
-                markPendingAbsent(accountID)
-                return true
-            }
-            return false
-        }.value
+              }
+            }.value
+        }
     }
 
     /// Returns false when the pending copy could not be removed

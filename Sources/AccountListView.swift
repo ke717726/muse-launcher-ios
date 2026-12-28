@@ -157,11 +157,34 @@ struct AccountListView: View {
                             .onMove { offsets, destination in
                                 // Reordering is only meaningful on the full list.
                                 guard !isSearching else { return }
+                                // Offsets index the rendered snapshot;
+                                // a store change since render must not
+                                // turn them into an out-of-range move
+                                // (moveAccounts re-validates too).
+                                let count = filteredSnapshot.accounts.count
+                                guard !offsets.isEmpty,
+                                      offsets.allSatisfy({ $0 >= 0 && $0 < count }),
+                                      destination >= 0, destination <= count
+                                else { return }
                                 store.moveAccounts(fromOffsets: offsets, toOffset: destination)
                             }
                             .onDelete { offsets in
-                                for index in offsets {
-                                    deletingAccount = filteredSnapshot.accounts[index]
+                                // Bounds-check against the rendered
+                                // snapshot, and handle every offset:
+                                // the old loop overwrote
+                                // deletingAccount, so a multi-offset
+                                // delete only ever confirmed the last.
+                                let targets = offsets.compactMap { index in
+                                    filteredSnapshot.accounts.indices
+                                        .contains(index)
+                                        ? filteredSnapshot.accounts[index]
+                                        : nil
+                                }
+                                if targets.count == 1 {
+                                    deletingAccount = targets[0]
+                                } else if targets.count > 1 {
+                                    selectedIDs = Set(targets.map(\.id))
+                                    showingDeleteSelected = true
                                 }
                             }
                         }
@@ -171,7 +194,7 @@ struct AccountListView: View {
             }
             .navigationTitle(store.t("account_list"))
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: store.t("search_accounts"))
+            .searchable(text: $query, prompt: Text(store.t("search_accounts")))
             .onChange(of: query) { _, newValue in
                 searchDebounceTask?.cancel()
                 searchDebounceTask = Task { @MainActor in

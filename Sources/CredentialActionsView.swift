@@ -21,6 +21,25 @@ import UIKit
 /// P1-3). Fail-closed: no passcode or
 /// biometrics set up = no export.
 enum DeviceOwnerAuth {
+    /// Resume-once box: the evaluatePolicy reply arrives on
+    /// an arbitrary queue and races the timeout below, so
+    /// the lock (not actor isolation) guards `resumed`.
+    private final class ResumeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private let continuation: CheckedContinuation<Bool, Never>
+        init(_ continuation: CheckedContinuation<Bool, Never>) {
+            self.continuation = continuation
+        }
+        func resume(_ value: Bool) {
+            lock.lock()
+            let first = !resumed
+            resumed = true
+            lock.unlock()
+            if first { continuation.resume(returning: value) }
+        }
+    }
+
     @MainActor
     static func authenticate(reason: String) async -> Bool {
         let context = LAContext()
@@ -28,12 +47,30 @@ enum DeviceOwnerAuth {
         guard context.canEvaluatePolicy(
             .deviceOwnerAuthentication, error: &error
         ) else { return false }
+        // Timeout + invalidate (69 fake-dead fix): a lost
+        // evaluatePolicy reply used to park the export flow
+        // (isWorking) forever. 60s leaves room for passcode
+        // entry; on timeout the context is invalidated so
+        // the system prompt is dismissed, not left orphaned
+        // over a flow that already reported failure. The
+        // context is single-use, so invalidate on the reply
+        // path too.
         return await withCheckedContinuation { continuation in
+            let box = ResumeBox(continuation)
+            let timer = DispatchWorkItem {
+                context.invalidate()
+                box.resume(false)
+            }
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 60, execute: timer
+            )
             context.evaluatePolicy(
                 .deviceOwnerAuthentication,
                 localizedReason: reason
             ) { success, _ in
-                continuation.resume(returning: success)
+                timer.cancel()
+                context.invalidate()
+                box.resume(success)
             }
         }
     }
@@ -488,7 +525,8 @@ struct CredentialActionsView: View {
     private func presentAfterPickerDismissal(_ action: @escaping () -> Void) {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 450_000_000)
-            guard activeSheet == nil, !showingResult else { return }
+            guard !Task.isCancelled,
+                  activeSheet == nil, !showingResult else { return }
             action()
         }
     }
@@ -655,9 +693,19 @@ struct CredentialActionsView: View {
                     return
                 }
                 var needRelogin: [String] = []
+                // Overall import deadline (69 fake-dead fix):
+                // each restore is bounded on its own, but a
+                // wedged store still cost one timeout per
+                // account across a large import. Past the
+                // deadline the remaining accounts are created
+                // but reported as needing re-login, exactly
+                // like a failed restore.
+                let importDeadline = Date().addingTimeInterval(90)
                 for (account, item) in zip(created, imported) {
                     let restored: Bool
-                    if item.archive.cookiesCaptured, !item.archive.cookies.isEmpty {
+                    if Date() >= importDeadline {
+                        restored = false
+                    } else if item.archive.cookiesCaptured, !item.archive.cookies.isEmpty {
                         restored = await CredentialService.restoreCookies(
                             item.archive.cookies,
                             for: account.id

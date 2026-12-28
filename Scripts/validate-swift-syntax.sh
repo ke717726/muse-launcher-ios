@@ -342,6 +342,7 @@ def check_project_yml(root):
         ("TARGETED_DEVICE_FAMILY", "1"), ("SWIFT_VERSION", "5.0"),
         ("GENERATE_INFOPLIST_FILE", "YES"),
         ("SWIFT_STRICT_CONCURRENCY", "targeted"),
+        ("CODE_SIGNING_ALLOWED", "NO"),
         ("BUNDLE_LOADER", "$(TEST_HOST)"),
     ]:
         expect_scalar(s, tbase + (key,), want, "project.yml")

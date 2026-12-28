@@ -7,7 +7,7 @@ import SwiftUI
 struct MuseLauncherApp: App {
     @StateObject private var accountStore: AccountStore
     @StateObject private var webViewStore: WebViewStore
-    private let initialSkeletonAccountID: UUID?
+    private let initialSnapshot: AccountListSnapshot?
 
     init() {
         AppMetrics.beginColdStart()
@@ -36,14 +36,18 @@ struct MuseLauncherApp: App {
             // AccountStore loads deferred (1.5.8 (69)): the
             // skeleton account comes from the bounded
             // cold-start snapshot, not the placeholder store.
+            // F-04: this is the ONLY synchronous cold-start
+            // snapshot read; the whole snapshot is handed to
+            // ContentView, whose init used to re-read the
+            // same <=512KB file on the main thread.
             return (
                 accountStore, WebViewStore(),
-                ColdStartCache.load()?.selectedAccountID
+                ColdStartCache.load()
             )
         }
         _accountStore = StateObject(wrappedValue: stores.0)
         _webViewStore = StateObject(wrappedValue: stores.1)
-        initialSkeletonAccountID = stores.2
+        initialSnapshot = stores.2
     }
 
     var body: some Scene {
@@ -51,7 +55,7 @@ struct MuseLauncherApp: App {
             ContentView(
                 accountStore: accountStore,
                 webViewStore: webViewStore,
-                initialSkeletonAccountID: initialSkeletonAccountID
+                initialSnapshot: initialSnapshot
             )
             .onAppear { AppMetrics.endColdStart() }
         }

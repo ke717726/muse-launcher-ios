@@ -87,15 +87,36 @@ enum CookieService {
     /// the mapping was already cleared by the deletion.
     @MainActor
     private static var deletedAccountIDs: Set<UUID> = []
+    /// Lock-guarded mirror of the tombstone set for
+    /// off-main readers (69 audit P1-3): a detached
+    /// Keychain save abandoned by its deadline re-checks
+    /// the tombstone inside the per-account serial queue
+    /// right before writing, on a background thread where
+    /// the MainActor set cannot be read. Written only by
+    /// markAccountDeleted, under the lock.
+    private nonisolated static let deletedMirrorLock = NSLock()
+    nonisolated(unsafe) private static var deletedMirror: Set<UUID> = []
 
     @MainActor
     static func markAccountDeleted(_ accountID: UUID) {
         deletedAccountIDs.insert(accountID)
+        deletedMirrorLock.lock()
+        deletedMirror.insert(accountID)
+        deletedMirrorLock.unlock()
     }
 
     @MainActor
     static func isAccountDeleted(_ accountID: UUID) -> Bool {
         deletedAccountIDs.contains(accountID)
+    }
+
+    /// Any-thread tombstone read (see deletedMirror).
+    nonisolated static func isAccountDeletedAnyThread(
+        _ accountID: UUID
+    ) -> Bool {
+        deletedMirrorLock.lock()
+        defer { deletedMirrorLock.unlock() }
+        return deletedMirror.contains(accountID)
     }
 
     /// Live account ids, registered by AccountStore on load
@@ -272,12 +293,35 @@ enum CookieService {
     /// session away from the legacy store that still holds it.
     /// Callers treat nil as unreadable/refused, exactly like a
     /// timeout or a deleted account.
+    /// F-09: the migration WAIT is bounded by the caller's
+    /// remaining `timeout`. It used to be unbounded from the
+    /// caller's side: the migration's copyCookies has its
+    /// own 30s budget and queues on copyChainTail behind
+    /// other copies/removals, so a caller with a 30s total
+    /// budget (import/restore) could park 45s+ before its
+    /// own timed store operation even started. Timing out
+    /// here does not cancel the migration task -- it keeps
+    /// running, clears the mapping on success, and the next
+    /// access resolves normally; this call simply reports
+    /// unreadable/refused, preserving the pending semantics.
+    /// With no legacy mapping the migration returns
+    /// immediately and the race costs one task hop.
     @MainActor
     private static func resolvedIdentifier(
-        for accountID: UUID
+        for accountID: UUID, timeout: TimeInterval
     ) async -> UUID? {
-        guard await migrateLegacyStoreIfNeeded(for: accountID)
-        else { return nil }
+        let migrated = await withTimeout(
+            max(0.2, timeout), fallback: false
+        ) { box in
+            Task { @MainActor in
+                box.resume(
+                    await migrateLegacyStoreIfNeeded(
+                        for: accountID
+                    )
+                )
+            }
+        }
+        guard migrated else { return nil }
         return accountID
     }
 
@@ -310,7 +354,10 @@ enum CookieService {
     ) async -> T {
         await withCheckedContinuation { continuation in
             let box = TimeoutBox(continuation)
-            body(box)
+            // Assign + schedule the timeout BEFORE body can
+            // resume the box synchronously: resuming first left
+            // work nil to cancel, then the late assignment
+            // scheduled a dead timer retaining the box.
             let work = DispatchWorkItem {
                 MainActor.assumeIsolated { box.resume(fallback) }
             }
@@ -318,6 +365,7 @@ enum CookieService {
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + timeout, execute: work
             )
+            body(box)
         }
     }
 
@@ -326,12 +374,15 @@ enum CookieService {
     /// must never confuse with an unreadable one.
     @MainActor
     static func allCookiesIfReadable(
-        inStore identifier: UUID
+        inStore identifier: UUID,
+        timeout: TimeInterval = 10
     ) async -> [HTTPCookie]? {
         let store = WKWebsiteDataStore(
             forIdentifier: identifier
         ).httpCookieStore
-        return await withTimeout(10, fallback: nil) { box in
+        return await withTimeout(
+            min(10, max(0.2, timeout)), fallback: nil
+        ) { box in
             store.getAllCookies { cookies in
                 MainActor.assumeIsolated {
                     box.resume(cookies as [HTTPCookie]?)
@@ -341,8 +392,13 @@ enum CookieService {
     }
 
     @MainActor
-    static func allCookies(inStore identifier: UUID) async -> [HTTPCookie] {
-        await allCookiesIfReadable(inStore: identifier) ?? []
+    static func allCookies(
+        inStore identifier: UUID,
+        timeout: TimeInterval = 10
+    ) async -> [HTTPCookie] {
+        await allCookiesIfReadable(
+            inStore: identifier, timeout: timeout
+        ) ?? []
     }
 
     /// Serial chain for every cookie copy / store removal.
@@ -412,11 +468,18 @@ enum CookieService {
             if let accountID, deletedAccountIDs.contains(accountID) {
                 return false
             }
+            // 30 s total for read + every write + read-back:
+            // per-cookie 10 s caps alone let a wedged store
+            // park the serial chain for 10 s x N cookies,
+            // blocking every later migration/deletion.
+            // Each step gets only the time remaining.
+            let deadline = Date().addingTimeInterval(30)
             // Timeout (nil) is a failed read, never an empty
             // source: treating it as empty would clear the
             // mapping and delete the only session copy.
             guard let rawCookies = await allCookiesIfReadable(
-                inStore: oldID
+                inStore: oldID,
+                timeout: deadline.timeIntervalSinceNow
             ) else {
                 return false
             }
@@ -473,8 +536,10 @@ enum CookieService {
                    deletedAccountIDs.contains(accountID) {
                     return false
                 }
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining > 0.2 else { return false }
                 let written = await withTimeout(
-                    10, fallback: false
+                    min(10, remaining), fallback: false
                 ) { box in
                     store.setCookie(cookie) {
                         MainActor.assumeIsolated {
@@ -503,9 +568,11 @@ enum CookieService {
                     value: cookie.value
                 )
             }
-            guard let readBackCookies = await allCookiesIfReadable(
-                inStore: newID
-            ) else {
+            let readRemaining = deadline.timeIntervalSinceNow
+            guard readRemaining > 0.2,
+                  let readBackCookies = await allCookiesIfReadable(
+                    inStore: newID, timeout: readRemaining
+                  ) else {
                 return false
             }
             let readBack = Set(
@@ -541,12 +608,26 @@ enum CookieService {
     /// copyChainTail). True when every store was removed.
     @MainActor
     static func removeStoresAfterPendingCopies(
-        identifiers: [UUID]
+        identifiers: [UUID],
+        deadline: Date? = nil
     ) async -> Bool {
         await enqueueSerialized {
             for identifier in identifiers {
+                // Shared caller deadline: 15 s per store
+                // summed past the deletion cleanup budget,
+                // and a chain wait that already consumed it
+                // must fail fast instead of starting fresh.
+                let timeout: TimeInterval
+                if let deadline {
+                    let remaining =
+                        deadline.timeIntervalSinceNow
+                    guard remaining > 0 else { return false }
+                    timeout = min(15, remaining)
+                } else {
+                    timeout = 15
+                }
                 let removed = await withTimeout(
-                    15, fallback: false
+                    timeout, fallback: false
                 ) { box in
                     WKWebsiteDataStore.remove(
                         forIdentifier: identifier
@@ -570,7 +651,8 @@ enum CookieService {
     /// identity gates on a merely wedged WebContent process.
     @MainActor
     static func allCookiesIfReadable(
-        for accountID: UUID
+        for accountID: UUID,
+        timeout: TimeInterval = 10
     ) async -> [HTTPCookie]? {
         // Deleted accounts refuse reads: touching their store
         // again would recreate a persistent store for a ghost
@@ -578,17 +660,32 @@ enum CookieService {
         guard !deletedAccountIDs.contains(accountID) else {
             return nil
         }
+        // F-09: one shared deadline -- the migration wait
+        // and the store read split the caller's budget
+        // instead of each getting a fresh `timeout`.
+        let deadline = Date().addingTimeInterval(
+            max(0.2, timeout)
+        )
         guard let identifier = await resolvedIdentifier(
-            for: accountID
+            for: accountID,
+            timeout: deadline.timeIntervalSinceNow
         ), !deletedAccountIDs.contains(accountID) else {
             return nil
         }
-        return await allCookiesIfReadable(inStore: identifier)
+        return await allCookiesIfReadable(
+            inStore: identifier,
+            timeout: deadline.timeIntervalSinceNow
+        )
     }
 
     @MainActor
-    static func allCookies(for accountID: UUID) async -> [HTTPCookie] {
-        await allCookiesIfReadable(for: accountID) ?? []
+    static func allCookies(
+        for accountID: UUID,
+        timeout: TimeInterval = 10
+    ) async -> [HTTPCookie] {
+        await allCookiesIfReadable(
+            for: accountID, timeout: timeout
+        ) ?? []
     }
 
     /// Writes one cookie; false when the account is deleted,
@@ -599,20 +696,29 @@ enum CookieService {
     @MainActor
     @discardableResult
     static func setCookie(
-        _ cookie: HTTPCookie, for accountID: UUID
+        _ cookie: HTTPCookie, for accountID: UUID,
+        timeout: TimeInterval = 10
     ) async -> Bool {
         guard !deletedAccountIDs.contains(accountID) else {
             return false
         }
+        // F-09: shared deadline, as in allCookiesIfReadable.
+        let deadline = Date().addingTimeInterval(
+            max(0.2, timeout)
+        )
         guard let identifier = await resolvedIdentifier(
-            for: accountID
+            for: accountID,
+            timeout: deadline.timeIntervalSinceNow
         ), !deletedAccountIDs.contains(accountID) else {
             return false
         }
         let store = WKWebsiteDataStore(
             forIdentifier: identifier
         ).httpCookieStore
-        return await withTimeout(10, fallback: false) { box in
+        return await withTimeout(
+            min(10, max(0.2, deadline.timeIntervalSinceNow)),
+            fallback: false
+        ) { box in
             store.setCookie(cookie) {
                 MainActor.assumeIsolated { box.resume(true) }
             }
@@ -800,22 +906,35 @@ enum CookieService {
             "preferred_username", "username", "user_name", "login",
             "account", "identifier", "sub",
         ]
-        var budget = 20000
-        var stack: [(value: Any, depth: Int)] = [(root, 0)]
+        // Same bounds as the JS walkJSON: budget deducted
+        // on push (8000), depth 10, 200 keys/children per
+        // container, 2000 stack entries. Pop-side budget
+        // let one huge container push unbounded entries.
+        var budget = 8000
+        var stack: [(value: Any, depth: Int)] = []
+        func push(_ value: Any, _ depth: Int) {
+            guard budget > 0, stack.count < 2000 else {
+                return
+            }
+            budget -= 1
+            stack.append((value, depth))
+        }
+        push(root, 0)
         // Collect candidate dictionaries first so key priority applies
         // across nesting levels instead of pure DFS order.
         var dictionaries: [[String: Any]] = []
-        while let item = stack.popLast(), budget > 0 {
-            budget -= 1
-            guard item.depth <= 12 else { continue }
+        while let item = stack.popLast() {
+            guard item.depth <= 10 else { continue }
             if let dict = item.value as? [String: Any] {
                 dictionaries.append(dict)
-                for child in dict.values where child is [String: Any] || child is [Any] {
-                    stack.append((child, item.depth + 1))
+                for child in dict.values.prefix(200)
+                where child is [String: Any] || child is [Any] {
+                    push(child, item.depth + 1)
                 }
             } else if let array = item.value as? [Any] {
-                for child in array where child is [String: Any] || child is [Any] {
-                    stack.append((child, item.depth + 1))
+                for child in array.prefix(200)
+                where child is [String: Any] || child is [Any] {
+                    push(child, item.depth + 1)
                 }
             }
         }
@@ -839,6 +958,10 @@ enum CookieService {
     }
 
     static func cleanedEmail(_ raw: String) -> String? {
+        // Pre-check before trimming a huge value.
+        guard raw.count >= 5, raw.count <= 300 else {
+            return nil
+        }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.count >= 5, text.count <= 128,
               text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
@@ -888,6 +1011,9 @@ enum CookieService {
     }
 
     static func cleanedPhone(_ raw: String) -> String? {
+        guard raw.count >= 7, raw.count <= 64 else {
+            return nil
+        }
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         text = text.filter { !$0.isWhitespace && !"().-".contains($0) }
         guard !text.isEmpty, text.count <= 16 else { return nil }

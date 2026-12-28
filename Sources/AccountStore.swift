@@ -49,6 +49,49 @@ private final class AccountCommitGenerationBox:
     }
 }
 
+/// One `WKWebsiteDataStore.remove` raced against a timeout
+/// (69 fake-dead fix). The async-throws remove has no cap: a
+/// wedged WebContent process parked the delete-account
+/// cleanup task -- background task and store retain included
+/// -- forever, and each of the 7 retries could do the same.
+/// Resume-once box mirrors CookieService.TimeoutBox; the
+/// abandoned remove may still land late, which only helps.
+@MainActor
+private final class DataStoreRemoveBox {
+    private var resumed = false
+    private let continuation: CheckedContinuation<Bool, Never>
+    var work: DispatchWorkItem?
+    init(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+    func resume(_ value: Bool) {
+        guard !resumed else { return }
+        resumed = true
+        work?.cancel()
+        work = nil
+        continuation.resume(returning: value)
+    }
+}
+
+@MainActor
+private func removeDataStore(
+    identifier: UUID, timeout: TimeInterval
+) async -> Bool {
+    await withCheckedContinuation { continuation in
+        let box = DataStoreRemoveBox(continuation)
+        let timer = DispatchWorkItem {
+            MainActor.assumeIsolated { box.resume(false) }
+        }
+        box.work = timer
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + max(0, timeout), execute: timer
+        )
+        WKWebsiteDataStore.remove(forIdentifier: identifier) { error in
+            MainActor.assumeIsolated { box.resume(error == nil) }
+        }
+    }
+}
+
 /// Avatar-image refresh signal, split out of AccountStore
 /// (1.5.8 (69)): an async avatar decode landing used to bump a
 /// @Published on the store, so every store observer -- the
@@ -82,6 +125,10 @@ final class AccountStore: ObservableObject {
     /// data, and the UI shows the cold-start skeleton
     /// instead of the empty state.
     @Published private(set) var isLoaded = false
+    /// F-06: beginInitialLoadIfNeeded has queued the one
+    /// deferred load. Separate from isLoaded so repeated
+    /// onAppear calls cannot queue it twice.
+    private var initialLoadStarted = false
     let avatarRefresh = AvatarRefreshSignal()
     let loginStateSignal = LoginStateSignal()
     @Published private(set) var accounts: [Account] = [] {
@@ -155,11 +202,10 @@ final class AccountStore: ObservableObject {
     private var missingAvatarFiles: Set<String> = []
     /// Large avatars decoding off the main thread right now.
     private var avatarLoadsInFlight: Set<String> = []
-    /// Bumped (debounced, via avatarRefresh) when an async
-    /// avatar load lands, so tiles showing the letter
-    /// placeholder re-render with the image. The bump
-    /// publishes only on the narrow signal.
-    var avatarCacheVersion: Int { avatarRefresh.version }
+    /// Debounce flag for the avatarRefresh bump when an
+    /// async avatar load lands, so tiles showing the
+    /// letter placeholder re-render with the image. The
+    /// bump publishes only on the narrow signal.
     private var avatarVersionBumpScheduled: Bool = false
     /// refreshLoginStates coalescing: one cookie sweep at a
     /// time; a call landing mid-sweep queues exactly one
@@ -276,10 +322,15 @@ final class AccountStore: ObservableObject {
         // accounts.json (size-capped, happy path main file
         // only) no longer blocks App init / first frame.
         // The first frame is the cold-start skeleton fed by
-        // the bounded snapshot; ~50ms later (first frame
-        // painted) finishInitialLoad() runs the exact load
-        // this init used to run synchronously. Until
-        // isLoaded flips, the empty placeholder is fenced:
+        // the bounded snapshot. F-06: the load is triggered
+        // by the root view's onAppear
+        // (beginInitialLoadIfNeeded), not by a 50ms timer in
+        // this init guessing the first frame had painted --
+        // the timer could fire before the skeleton ever
+        // rendered (slow first frame) and put the parse back
+        // in competition with it, or needlessly delay the
+        // load on a fast one. Until isLoaded flips, the
+        // empty placeholder is fenced:
         // prepareCommit/flushAutoCommit/selectAccount/
         // scheduleColdStartSnapshot/refreshLoginStates all
         // refuse, so no commit, selection mirror or snapshot
@@ -287,9 +338,23 @@ final class AccountStore: ObservableObject {
         // placeholder state (the gate the 68 audit required
         // before moving this load). mergedThreads still
         // decodes deferred off-main as before.
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 50_000_000)
-            self?.finishInitialLoad()
+    }
+
+    /// F-06: queue the deferred initial load exactly once,
+    /// on the next main-queue turn after the root view
+    /// appears, so the skeleton's first frame commits
+    /// before finishInitialLoad's synchronous parse runs
+    /// (F-07: the parse itself is still main-thread; moving
+    /// it off-main is deliberately left for an Xcode-
+    /// equipped round, see README). Idempotent: later
+    /// onAppear calls (sheet, foreground) are no-ops.
+    func beginInitialLoadIfNeeded() {
+        guard !initialLoadStarted, !isLoaded else { return }
+        initialLoadStarted = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.finishInitialLoad()
+            }
         }
     }
 
@@ -2158,6 +2223,14 @@ final class AccountStore: ObservableObject {
     }
 
     private var coldSnapshotWorkItem: DispatchWorkItem?
+    /// Bumped on every schedule (P2-10): a detached save
+    /// already running when a newer snapshot is scheduled
+    /// cannot be cancelled by cancelling the work item,
+    /// and its atomic write could land AFTER the newer
+    /// save, resurrecting stale accounts at cold start.
+    /// The generation is checked inside ColdStartCache's
+    /// serial queue, so only the latest generation writes.
+    private var coldSnapshotGeneration = 0
 
     /// B1: persist the account-list snapshot for cold start /
     /// App Intents. Never synchronous in commit: snapshot
@@ -2176,13 +2249,18 @@ final class AccountStore: ObservableObject {
         guard isLoaded else { return }
         let capturedAccounts = snapshotAccounts ?? accounts
         let capturedSelectedID = selectedID ?? selectedAccountID
+        coldSnapshotGeneration += 1
+        let generation = coldSnapshotGeneration
         coldSnapshotWorkItem?.cancel()
         let work = DispatchWorkItem {
             Task.detached(priority: .utility) {
-                ColdStartCache.save(snapshot: AccountListSnapshot(
-                    accounts: capturedAccounts,
-                    selectedAccountID: capturedSelectedID
-                ))
+                ColdStartCache.save(
+                    snapshot: AccountListSnapshot(
+                        accounts: capturedAccounts,
+                        selectedAccountID: capturedSelectedID
+                    ),
+                    generation: generation
+                )
             }
         }
         coldSnapshotWorkItem = work
@@ -2408,7 +2486,10 @@ final class AccountStore: ObservableObject {
         var candidate = accounts
         candidate.append(account)
         guard commit(accounts: candidate, selectedID: account.id, nextSeq: min(nextSeq + 1, Self.maxSeq)) else {
-            if let fileName = account.avatarImageFileName {
+            if let fileName = account.avatarImageFileName,
+               !accounts.contains(where: {
+                   $0.avatarImageFileName == fileName
+               }) {
                 deleteAvatarImage(fileName: fileName)
             }
             return nil
@@ -2480,7 +2561,17 @@ final class AccountStore: ObservableObject {
         candidate[index] = account
 
         guard commit(accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq) else {
-            if let newFileName {
+            // Avatar names are content-addressed per
+            // account (P2-11): re-picking the same image
+            // yields the file the account already
+            // references, and deleting it on commit
+            // failure would break the still-current
+            // avatar. Only delete a file no live account
+            // references.
+            if let newFileName,
+               !accounts.contains(where: {
+                   $0.avatarImageFileName == newFileName
+               }) {
                 deleteAvatarImage(fileName: newFileName)
             }
             return false
@@ -2538,103 +2629,164 @@ final class AccountStore: ObservableObject {
         CookieService.markAccountDeleted(id)
         loginStates.removeValue(forKey: id)
         loginStateProbeTokens.removeValue(forKey: id)
-        // Surface credential-cleanup failures instead of silently
-        // leaving session cookies in the Keychain for a deleted
-        // account. Compat: the legacy proxy-password item an
-        // older build may have stored for this account is
-        // cleared too.
-        // Pending-cookie clear joins CredentialService's
-        // per-account chain (async), so it cannot be undone by
-        // an in-flight restore/apply re-saving the copy; a
-        // failure surfaces when the chained clear lands.
-        Task { @MainActor [weak self] in
-            let pendingCleared = await CredentialService
-                .clearPendingCookies(for: id)
-            if !pendingCleared, let self, self.saveError == nil {
-                self.saveError = self.t("save_failed")
-            }
-        }
-        let legacyCleared = KeychainHelper.delete(
-            account: id.uuidString,
-            service: KeychainHelper.legacyProxyPasswordService
-        )
-        if !legacyCleared {
-            saveError = t("save_failed")
-        }
+        // Surface credential-cleanup failures instead of
+        // silently leaving session cookies in the Keychain
+        // for a deleted account. Compat: the legacy
+        // proxy-password item an older build may have
+        // stored for this account is cleared too -- off
+        // the main thread with a 15 s cap, never a
+        // synchronous SecItemDelete in deleteAccount.
         if let fileName = removed.avatarImageFileName {
             deleteAvatarImage(fileName: fileName)
         }
-        // Delete the persistent data store immediately, retrying
-        // while WebKit still holds it (SwiftUI may not have
-        // dropped the web view yet -- that release race is what
-        // the old fixed 500 ms delay papered over, and killing
-        // the app inside that window left the deleted account's
-        // cookies/site data on disk forever). First attempt now,
-        // then short retries; a background task keeps the cleanup
-        // alive if the user backgrounds the app mid-retry.
-        // Explicit @MainActor: WKWebsiteDataStore.remove(forIdentifier:)
-        // must not run on a background executor.
-        Task { @MainActor in
-            var backgroundTask = UIApplication.shared.beginBackgroundTask(
-                withName: "delete-account-data-store"
-            )
+        // One unified cleanup under a shared 15 s
+        // deadline: pending-cookie clear (per-account
+        // chain, so an in-flight restore/apply cannot
+        // resurrect the copy), legacy Keychain delete,
+        // and data-store removal (first attempt on
+        // CookieService's serial copy chain, then direct
+        // retries while WebKit still holds the store --
+        // that release race is what the old fixed 500 ms
+        // delay papered over). The three run concurrently
+        // so one wedged leg cannot starve the others;
+        // an outer 15 s race guarantees saveError lands
+        // and the background task ends even if a chain
+        // wait outlives the deadline (the inner work may
+        // still finish -- the tombstone makes continuing
+        // safe, and the residual-data warning already
+        // shown is not retracted).
+        let liveIDs = Set(candidate.map(\.id))
+        let saveFailedMessage = t("save_failed")
+        let residualMessage = (languageMode == .system
+            ? Self.systemLanguage : languageMode) == .zh
+            ? "账号已删除，但其网页数据清理失败，残留数据可能仍在设备上。"
+            : "The account was deleted, but its web data could not be removed and may remain on this device."
+        Task { @MainActor [weak self] in
+            var backgroundTask = UIApplication.shared
+                .beginBackgroundTask(
+                    withName: "delete-account-data-store"
+                )
             defer {
                 if backgroundTask != .invalid {
-                    UIApplication.shared.endBackgroundTask(backgroundTask)
+                    UIApplication.shared.endBackgroundTask(
+                        backgroundTask
+                    )
                     backgroundTask = .invalid
                 }
             }
-            // Compat: an account an older build left on a
-            // rotated store identifier has data in both stores;
-            // remove both, then the legacy mapping and cache
-            // record.
-            let rawLegacyID = CookieService.legacyIdentifier(for: id)
-            // A legacy mapping pointing at another LIVE
-            // account's id is corrupt: that store is the other
-            // account's session. Refuse to delete it; only the
-            // bogus mapping is cleared (68 audit P1-1).
-            let legacyID = rawLegacyID.flatMap { legacy in
-                legacy != id && accounts.contains(where: {
-                    $0.id == legacy
-                }) ? nil : legacy
-            }
-            CookieService.clearLegacyIdentifier(for: id)
-            UserDefaults.standard.removeObject(
-                forKey: "ml.networkCacheClearedFingerprint.\(id.uuidString)"
-            )
-            // First attempt runs on CookieService's serial copy
-            // chain: a migration copy enqueued before the
-            // deletion finishes/aborts (tombstone) before the
-            // stores are removed, and one enqueued after sees
-            // the tombstone and writes nothing. Retries can go
-            // direct -- the tombstone already fences new copies.
-            var removed = await CookieService
-                .removeStoresAfterPendingCopies(
-                    identifiers: legacyID.map {
-                        $0 != id ? [id, $0] : [id]
-                    } ?? [id]
-                )
-            for attempt in 0..<7 where !removed {
-                do {
-                    try await WKWebsiteDataStore.remove(forIdentifier: id)
-                    if let legacyID, legacyID != id {
-                        try await WKWebsiteDataStore.remove(
-                            forIdentifier: legacyID
-                        )
+            let cleanupDeadline = Date()
+                .addingTimeInterval(15)
+            // Outer race at deadline + 1 s grace: legs
+            // bounded by the 15 s deadline get to report
+            // their real result instead of racing the
+            // fallback at the same instant and showing a
+            // false residual-data warning.
+            let finished = await CredentialService
+                .withDeadline(16, fallback: false) {
+                    // Compat: an account an older build
+                    // left on a rotated store identifier
+                    // has data in both stores; remove
+                    // both, then the legacy mapping and
+                    // cache record.
+                    let rawLegacyID = CookieService
+                        .legacyIdentifier(for: id)
+                    // A legacy mapping pointing at
+                    // another LIVE account's id is
+                    // corrupt: that store is the other
+                    // account's session. Refuse to delete
+                    // it; only the bogus mapping is
+                    // cleared (68 audit P1-1).
+                    let legacyID = rawLegacyID.flatMap {
+                        legacy in
+                        legacy != id
+                            && liveIDs.contains(legacy)
+                            ? nil : legacy
                     }
-                    removed = true
-                } catch {
-                    if attempt < 6 {
-                        try? await Task.sleep(nanoseconds: 250_000_000)
+                    CookieService.clearLegacyIdentifier(
+                        for: id
+                    )
+                    UserDefaults.standard.removeObject(
+                        forKey: "ml.networkCacheClearedFingerprint.\(id.uuidString)"
+                    )
+                    let pendingTask = Task { @MainActor in
+                        await CredentialService
+                            .clearPendingCookies(for: id)
                     }
+                    let legacyTask = Task { @MainActor in
+                        await CredentialService.withDeadline(
+                            CredentialService.keychainDeadline,
+                            fallback: false
+                        ) {
+                            await Task.detached(
+                                priority: .userInitiated
+                            ) {
+                                KeychainHelper.delete(
+                                    account: id.uuidString,
+                                    service: KeychainHelper
+                                        .legacyProxyPasswordService
+                                )
+                            }.value
+                        }
+                    }
+                    let storesTask = Task { @MainActor in
+                        var removed = await CookieService
+                            .removeStoresAfterPendingCopies(
+                                identifiers: legacyID.map {
+                                    $0 != id ? [id, $0] : [id]
+                                } ?? [id],
+                                deadline: cleanupDeadline
+                            )
+                        for attempt in 0..<7 where !removed {
+                            let remaining = cleanupDeadline
+                                .timeIntervalSinceNow
+                            guard remaining > 0 else { break }
+                            removed = await removeDataStore(
+                                identifier: id,
+                                timeout: remaining
+                            )
+                            if removed, let legacyID,
+                               legacyID != id {
+                                let legacyRemaining =
+                                    cleanupDeadline
+                                        .timeIntervalSinceNow
+                                removed = legacyRemaining > 0
+                                    && await removeDataStore(
+                                        identifier: legacyID,
+                                        timeout: legacyRemaining
+                                    )
+                            }
+                            if !removed, attempt < 6 {
+                                let pause = min(
+                                    0.25,
+                                    cleanupDeadline
+                                        .timeIntervalSinceNow
+                                )
+                                guard pause > 0 else { break }
+                                try? await Task.sleep(
+                                    nanoseconds: UInt64(
+                                        pause * 1_000_000_000
+                                    )
+                                )
+                            }
+                        }
+                        return removed
+                    }
+                    let pendingCleared = await pendingTask.value
+                    let legacyCleared = await legacyTask.value
+                    let storesRemoved = await storesTask.value
+                    if let self, self.saveError == nil {
+                        if !storesRemoved {
+                            self.saveError = residualMessage
+                        } else if !pendingCleared
+                                    || !legacyCleared {
+                            self.saveError = saveFailedMessage
+                        }
+                    }
+                    return pendingCleared && legacyCleared
+                        && storesRemoved
                 }
-            }
-            if !removed, saveError == nil {
-                let isChinese = (languageMode == .system
-                    ? Self.systemLanguage : languageMode) == .zh
-                saveError = isChinese
-                    ? "账号已删除，但其网页数据清理失败，残留数据可能仍在设备上。"
-                    : "The account was deleted, but its web data could not be removed and may remain on this device."
+            if !finished, let self, self.saveError == nil {
+                self.saveError = residualMessage
             }
         }
         return true
@@ -2642,6 +2794,15 @@ final class AccountStore: ObservableObject {
 
     @discardableResult
     func moveAccounts(fromOffsets: IndexSet, toOffset: Int) -> Bool {
+        // Array.move traps on out-of-range offsets/destination;
+        // the view's offsets index a rendered snapshot that a
+        // concurrent delete/import may have shrunk since.
+        guard !fromOffsets.isEmpty,
+              fromOffsets.allSatisfy({
+                  $0 >= 0 && $0 < accounts.count
+              }),
+              toOffset >= 0, toOffset <= accounts.count
+        else { return false }
         var candidate = accounts
         candidate.move(fromOffsets: fromOffsets, toOffset: toOffset)
         return commit(
@@ -3016,7 +3177,16 @@ final class AccountStore: ObservableObject {
         pageNotFound: Bool,
         currentURLString: String?
     ) {
-        guard workGroups.contains(where: { $0.id == groupID }) else { return }
+        // Account must exist and be a member of this
+        // group (P2-15): a stale scan for a removed
+        // member / deleted account must not record
+        // threads under a group it no longer belongs to.
+        guard accounts.contains(where: { $0.id == account.id }),
+              let group = workGroups.first(where: {
+                  $0.id == groupID
+              }),
+              group.memberIDs.contains(account.id)
+        else { return }
         ensureMergedThreadsDecoded()
         var candidate = mergedThreads
         let now = Date()
@@ -3030,6 +3200,12 @@ final class AccountStore: ObservableObject {
                 urlString: normalized
             )
             if let index = candidate.firstIndex(where: { $0.id == recordID }) {
+                // Never silently transfer a record from
+                // another group (P2-15): the same account+
+                // URL sighted via a second group keeps its
+                // original group registration.
+                guard candidate[index].groupID == groupID
+                else { continue }
                 var updated = candidate[index]
                 updated.groupID = groupID
                 updated.accountName = account.shareableName
@@ -3069,7 +3245,8 @@ final class AccountStore: ObservableObject {
                 accountID: account.id,
                 urlString: normalized
             )
-            if let index = candidate.firstIndex(where: { $0.id == recordID }) {
+            if let index = candidate.firstIndex(where: { $0.id == recordID }),
+               candidate[index].groupID == groupID {
                 candidate[index].invalidReason = .threadMissing
             }
         }
@@ -3494,7 +3671,7 @@ final class AccountStore: ObservableObject {
     ///
     /// Cache misses decode off the main thread and return nil
     /// for now (letter placeholder); the tile re-renders when
-    /// avatarCacheVersion bumps. No file IO in the body path
+    /// the avatarRefresh signal bumps. No file IO in the body path
     /// at all: the old small-file synchronous stat+read+decode
     /// ran inside view bodies per tile, and cold-start
     /// predecode covers the launch flash for known avatars.

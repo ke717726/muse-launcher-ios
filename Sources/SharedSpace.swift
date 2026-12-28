@@ -306,7 +306,12 @@ final class SharedSpaceStore: ObservableObject {
             var loadedEntries: [UUID: [SharedFileEntry]] = [:]
             var loadedDegraded: Set<UUID> = []
             var loadedEnabled = true
-            let indexBlocked = index == nil && (FileManager.default.fileExists(atPath: indexURL.path) || FileManager.default.fileExists(atPath: indexURL.appendingPathExtension("bak").path))
+            // var, not let (P2-14): a load that TRUNCATES
+            // (over-cap spaces, duplicate ids, deduped
+            // bound accounts) must also block index
+            // persist -- otherwise the next index write
+            // permanently drops what truncation hid.
+            var indexBlocked = index == nil && (FileManager.default.fileExists(atPath: indexURL.path) || FileManager.default.fileExists(atPath: indexURL.appendingPathExtension("bak").path))
             if let index {
                 loadedEnabled = index.enabled
                 // Duplicate space IDs (corrupt/tampered index)
@@ -315,17 +320,24 @@ final class SharedSpaceStore: ObservableObject {
                 // first, drop later duplicates. Bound
                 // accounts dedupe the same way.
                 var seenSpaceIDs: Set<UUID> = []
+                let dedupedSpaces = index.spaces.filter {
+                    seenSpaceIDs.insert($0.id).inserted
+                }
+                if dedupedSpaces.count != index.spaces.count
+                    || dedupedSpaces.count > Self.maxSpaces {
+                    indexBlocked = true
+                }
                 loadedSpaces = Array(
-                    index.spaces
-                        .filter {
-                            seenSpaceIDs.insert($0.id).inserted
-                        }
-                        .prefix(Self.maxSpaces)
+                    dedupedSpaces.prefix(Self.maxSpaces)
                 ).map { space in
                     var space = space
                     var seenBound: Set<UUID> = []
+                    let boundBefore = space.boundAccounts.count
                     space.boundAccounts = space.boundAccounts
                         .filter { seenBound.insert($0.id).inserted }
+                    if space.boundAccounts.count != boundBefore {
+                        indexBlocked = true
+                    }
                     return space
                 }
                 for space in loadedSpaces {
@@ -349,8 +361,7 @@ final class SharedSpaceStore: ObservableObject {
                         // the first of each.
                         var seenEntryIDs: Set<UUID> = []
                         var seenStoredNames: Set<String> = []
-                        loadedEntries[space.id] = Array(
-                            manifest.entries
+                        let filteredEntries = manifest.entries
                                 .filter {
                                     // storedFileName is a bare
                                     // file name (57 P2): a
@@ -373,6 +384,21 @@ final class SharedSpaceStore: ObservableObject {
                                                 .lowercased()
                                         ).inserted
                                 }
+                        // Truncation/dedupe on load marks the
+                        // space degraded (P2-14): manifest
+                        // persist is refused for degraded
+                        // spaces, so the hidden entries are
+                        // not permanently dropped by the
+                        // next write; the original manifest
+                        // stays on disk untouched.
+                        if filteredEntries.count
+                            != manifest.entries.count
+                            || filteredEntries.count
+                                > Self.maxEntriesPerSpace {
+                            loadedDegraded.insert(space.id)
+                        }
+                        loadedEntries[space.id] = Array(
+                            filteredEntries
                                 .prefix(Self.maxEntriesPerSpace)
                         ).map { entry in
                             var entry = entry

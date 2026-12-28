@@ -122,6 +122,16 @@ struct AccountListSnapshot: Codable, Equatable {
 /// cold-start path and inside an App Intent query.
 enum ColdStartCache {
     private static let maxSnapshotBytes = 512 * 1024
+    /// Serial write queue + latest-generation fence
+    /// (P2-10): concurrent detached saves used to race
+    /// their atomic writes, so an older snapshot could
+    /// land last. Writes now run one at a time and a
+    /// save whose generation is no longer the latest
+    /// seen is dropped inside the queue.
+    private static let saveQueue = DispatchQueue(
+        label: "ml.coldstart.save"
+    )
+    nonisolated(unsafe) private static var latestGeneration = 0
 
     static var cacheDirectory: URL? {
         guard let support = FileManager.default.urls(
@@ -149,22 +159,36 @@ enum ColdStartCache {
     /// small entries is sub-ms to a few ms, and the write is
     /// atomic (tmp + rename via .atomic).
     @discardableResult
-    static func save(snapshot: AccountListSnapshot) -> Bool {
-        guard let directory = cacheDirectory, let url = snapshotURL else {
-            return false
-        }
-        do {
-            try FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true
-            )
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            let data = try encoder.encode(snapshot)
-            guard data.count <= maxSnapshotBytes else { return false }
-            try data.write(to: url, options: [.atomic])
-            return true
-        } catch {
-            return false
+    static func save(
+        snapshot: AccountListSnapshot, generation: Int = 0
+    ) -> Bool {
+        saveQueue.sync {
+            if generation > 0 {
+                guard generation >= latestGeneration else {
+                    return false
+                }
+                latestGeneration = generation
+            }
+            guard let directory = cacheDirectory,
+                  let url = snapshotURL else {
+                return false
+            }
+            do {
+                try FileManager.default.createDirectory(
+                    at: directory,
+                    withIntermediateDirectories: true
+                )
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let data = try encoder.encode(snapshot)
+                guard data.count <= maxSnapshotBytes else {
+                    return false
+                }
+                try data.write(to: url, options: [.atomic])
+                return true
+            } catch {
+                return false
+            }
         }
     }
 
@@ -824,7 +848,7 @@ enum ContentRuleLists {
     /// web view is created. Safe to call repeatedly.
     @MainActor
     static func prewarm() {
-        Task { @MainActor in
+        Task {
             if FeatureFlags.domainLockEnabled {
                 _ = try? await ContentRuleListCache.shared.ruleList(
                     identifier: domainLockIdentifier,
@@ -1048,7 +1072,14 @@ final class ContentRuleListCache {
     static let shared = ContentRuleListCache()
 
     private var cache: [String: WKContentRuleList] = [:]
-    private var inFlight: [String: Task<WKContentRuleList, Error>] = [:]
+    /// Token per in-flight compile plus a generation bumped by
+    /// removeAll(): a compile that started before a clear must
+    /// neither refill the cache after it nor evict a newer
+    /// registration for the same identifier when it lands.
+    private var inFlight: [
+        String: (token: UUID, task: Task<WKContentRuleList, Error>)
+    ] = [:]
+    private var generation = 0
 
     func cached(identifier: String) -> WKContentRuleList? {
         cache[identifier]
@@ -1058,52 +1089,133 @@ final class ContentRuleListCache {
         identifier: String, json: String
     ) async throws -> WKContentRuleList {
         if let cached = cache[identifier] { return cached }
-        if let task = inFlight[identifier] {
-            return try await task.value
+        if let entry = inFlight[identifier] {
+            let token = entry.token
+            let gen = generation
+            do {
+                let list = try await entry.task.value
+                if gen == generation,
+                   inFlight[identifier]?.token == token {
+                    cache[identifier] = list
+                    inFlight[identifier] = nil
+                }
+                return list
+            } catch {
+                if inFlight[identifier]?.token == token {
+                    inFlight[identifier] = nil
+                }
+                throw error
+            }
         }
-        let task = Task<WKContentRuleList, Error> { @MainActor in
+        let token = UUID()
+        let gen = generation
+        let task = Task<WKContentRuleList, Error> {
             guard let store = WKContentRuleListStore.default() else { throw ContentRuleListError.lookupFailed }
-            if let existing = try? await Self.lookUp(
-                   store: store, identifier: identifier
-               ) {
-                return existing
+            // One shared 10 s budget for lookup + compile:
+            // 10 s each let a slow lookup plus a slow
+            // compile park every joiner for 20 s.
+            let deadline = Date().addingTimeInterval(
+                Self.ruleListTimeout
+            )
+            do {
+                return try await Self.lookUp(
+                    store: store, identifier: identifier,
+                    timeout: max(
+                        0.1, deadline.timeIntervalSinceNow
+                    )
+                )
+            } catch ContentRuleListError.timedOut {
+                // A wedged store must not queue a compile
+                // behind the hung lookup for a second timeout
+                // window; fail now so ruleList() clears the
+                // in-flight entry and the next call retries
+                // against a (hopefully) recovered store.
+                throw ContentRuleListError.timedOut
+            } catch {
+                // Not compiled yet (the normal first-launch
+                // path): fall through to compile below.
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.05 else {
+                throw ContentRuleListError.timedOut
             }
             return try await Self.compile(
-                store: store, identifier: identifier, json: json
+                store: store, identifier: identifier,
+                json: json, timeout: remaining
             )
         }
-        inFlight[identifier] = task
+        inFlight[identifier] = (token: token, task: task)
         do {
             let list = try await task.value
-            cache[identifier] = list
-            inFlight[identifier] = nil
+            // Only the still-registered compile of the current
+            // generation may refill the cache; a stale landing
+            // (removeAll ran, or a newer compile registered)
+            // returns its list to its caller and touches nothing.
+            if gen == generation,
+               inFlight[identifier]?.token == token {
+                cache[identifier] = list
+                inFlight[identifier] = nil
+            }
             return list
         } catch {
-            inFlight[identifier] = nil
+            if inFlight[identifier]?.token == token {
+                inFlight[identifier] = nil
+            }
             throw error
         }
     }
 
     func removeAll() {
+        generation += 1
         cache.removeAll()
-        // In-flight compilations finish into the void; their
-        // results are simply not cached by the awaiting caller
-        // path above if it has already resumed. WebKit's on-disk
-        // store is left alone: identifiers are content-addressed.
+        // In-flight compilations are not cancelled (WebKit's
+        // compile cannot be recalled and awaiters still get
+        // their list), but the generation bump + token check
+        // in ruleList() fence their landing: no cache refill
+        // after the clear, and no evicting a registration made
+        // after it. WebKit's on-disk store is left alone:
+        // identifiers are content-addressed.
         inFlight.removeAll()
     }
 
-    private static func lookUp(
-        store: WKContentRuleListStore, identifier: String
+    /// Hard bound shared by the lookUp + compile
+    /// round-trips of one ruleList call. Neither
+    /// WebKit callback is guaranteed: a wedged rule-list
+    /// store otherwise parked this task (and every joiner
+    /// awaiting the same in-flight entry) forever, so the
+    /// in-flight slot never cleared and no later apply could
+    /// ever retry -- the lists silently never installed for
+    /// the process lifetime. On timeout the task throws,
+    /// ruleList() clears the in-flight entry, and the next
+    /// call starts fresh; a late WebKit callback is dropped
+    /// by the resume-once box (a compile that lands late
+    /// still reaches WebKit's on-disk store, so the retry's
+    /// lookup finds it).
+    private static let ruleListTimeout: TimeInterval = 10
+
+    private static func withTimeout(
+        _ timeout: TimeInterval,
+        _ start: (RuleListContinuationBox) -> Void
     ) async throws -> WKContentRuleList {
         try await withCheckedThrowingContinuation { continuation in
+            let box = RuleListContinuationBox(continuation)
+            box.armTimeout(after: max(0.1, timeout))
+            start(box)
+        }
+    }
+
+    private static func lookUp(
+        store: WKContentRuleListStore, identifier: String,
+        timeout: TimeInterval
+    ) async throws -> WKContentRuleList {
+        try await withTimeout(timeout) { box in
             store.lookUpContentRuleList(
                 forIdentifier: identifier
             ) { list, error in
                 if let list {
-                    continuation.resume(returning: list)
+                    box.resume(returning: list)
                 } else {
-                    continuation.resume(throwing: error
+                    box.resume(throwing: error
                         ?? ContentRuleListError.lookupFailed)
                 }
             }
@@ -1111,17 +1223,18 @@ final class ContentRuleListCache {
     }
 
     private static func compile(
-        store: WKContentRuleListStore, identifier: String, json: String
+        store: WKContentRuleListStore, identifier: String,
+        json: String, timeout: TimeInterval
     ) async throws -> WKContentRuleList {
-        try await withCheckedThrowingContinuation { continuation in
+        try await withTimeout(timeout) { box in
             store.compileContentRuleList(
                 forIdentifier: identifier,
                 encodedContentRuleList: json
             ) { list, error in
                 if let list {
-                    continuation.resume(returning: list)
+                    box.resume(returning: list)
                 } else {
-                    continuation.resume(throwing: error
+                    box.resume(throwing: error
                         ?? ContentRuleListError.compileFailed)
                 }
             }
@@ -1129,9 +1242,69 @@ final class ContentRuleListCache {
     }
 }
 
+/// Resume-once bridge between a WebKit completion handler
+/// (thread not guaranteed) and the 10 s timeout work item
+/// on the main queue: whichever fires first resumes the
+/// continuation, the loser is dropped. Lock-protected
+/// because the two can race on different threads.
+private final class RuleListContinuationBox:
+    @unchecked Sendable
+{
+    private let lock = NSLock()
+    private var continuation:
+        CheckedContinuation<WKContentRuleList, Error>?
+    private var timeoutWorkItem: DispatchWorkItem?
+
+    init(
+        _ continuation:
+            CheckedContinuation<WKContentRuleList, Error>
+    ) {
+        self.continuation = continuation
+    }
+
+    /// Arm before starting the WebKit call, so no
+    /// completion can resume the box before the timeout
+    /// exists to cancel.
+    func armTimeout(after timeout: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            self?.resume(
+                throwing: ContentRuleListError.timedOut
+            )
+        }
+        lock.lock()
+        timeoutWorkItem = work
+        lock.unlock()
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + timeout,
+            execute: work
+        )
+    }
+
+    func resume(returning list: WKContentRuleList) {
+        take()?.resume(returning: list)
+    }
+
+    func resume(throwing error: Error) {
+        take()?.resume(throwing: error)
+    }
+
+    private func take()
+        -> CheckedContinuation<WKContentRuleList, Error>?
+    {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let pending = continuation else { return nil }
+        continuation = nil
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        return pending
+    }
+}
+
 enum ContentRuleListError: Error {
     case lookupFailed
     case compileFailed
+    case timedOut
 }
 
 // MARK: - B3/C4 Settings section
@@ -1286,12 +1459,27 @@ actor RequestGovernor {
         cost: Double = 1,
         operation: @Sendable () async throws -> T
     ) async throws -> T {
-        try await acquireTokens(key: key, cost: cost)
-        try await acquireSlot()
+        let spend = try await acquireTokens(key: key, cost: cost)
+        var slotAcquired = false
         do {
+            try await acquireSlot()
+            slotAcquired = true
             // Cancelled while queued: do not start the operation
             // just because the slot was granted first.
             try Task.checkCancellation()
+        } catch {
+            if slotAcquired { releaseSlot() }
+            // Cancelled before the operation ever started (queued
+            // for a slot, or granted-then-cancelled): the tokens
+            // bought nothing, so refund them instead of throttling
+            // the next real request. Once the operation starts its
+            // cost stands, cancelled mid-flight or not.
+            if error is CancellationError || Task.isCancelled {
+                refundTokens(key: key, amount: spend)
+            }
+            throw error
+        }
+        do {
             let value = try await operation()
             releaseSlot()
             return value
@@ -1299,6 +1487,18 @@ actor RequestGovernor {
             releaseSlot()
             throw error
         }
+    }
+
+    /// Return tokens spent by a run cancelled before it started.
+    /// Capped at bucket capacity; a bucket evicted/recreated in
+    /// the meantime starts full anyway, so a missing bucket is
+    /// a no-op rather than a fresh full-plus-refund bucket.
+    private func refundTokens(key: String, amount: Double) {
+        guard amount > 0, var bucket = buckets[key] else { return }
+        bucket.tokens = min(
+            configuration.bucketCapacity, bucket.tokens + amount
+        )
+        buckets[key] = bucket
     }
 
     /// Run with exponential-backoff retry. Delay before attempt
@@ -1395,7 +1595,11 @@ actor RequestGovernor {
 
     // MARK: Token bucket
 
-    private func acquireTokens(key: String, cost: Double) async throws {
+    /// Spends tokens, returning the normalised amount actually
+    /// spent so a pre-start cancellation can refund exactly it.
+    private func acquireTokens(
+        key: String, cost: Double
+    ) async throws -> Double {
         let spend = cost.isFinite
             ? min(max(cost, 0.01), configuration.bucketCapacity)
             : 1
@@ -1422,7 +1626,7 @@ actor RequestGovernor {
             if bucket.tokens >= spend {
                 bucket.tokens -= spend
                 store(bucket, forKey: key)
-                return
+                return spend
             }
             store(bucket, forKey: key)
             let deficit = spend - bucket.tokens

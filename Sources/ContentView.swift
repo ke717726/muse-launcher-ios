@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import WebKit
 
 /// Owns the auxiliary stores without publishing anything itself.
 /// ContentView used to @StateObject all three directly, so every
@@ -66,6 +65,10 @@ struct ContentView: View {
     @State private var deletingAccount: Account?
     @State private var showingCreateGroup = false
     @State private var openedGroupID: UUID?
+    /// Fences the delayed onOpenGroup presentation: a newer
+    /// open (or a dismiss/direct open) supersedes a pending one
+    /// instead of the stale asyncAfter reopening/retargeting.
+    @State private var openGroupGeneration = 0
     /// A8: accounts whose login prompt was dismissed this
     /// session (per account; cleared when login succeeds).
     @State private var loginPromptDismissedIDs: Set<UUID> = []
@@ -163,22 +166,24 @@ struct ContentView: View {
     init(
         accountStore: AccountStore,
         webViewStore: WebViewStore,
-        initialSkeletonAccountID: UUID? = nil
+        initialSnapshot: AccountListSnapshot? = nil
     ) {
         _accountStore = ObservedObject(wrappedValue: accountStore)
         _webViewStore = ObservedObject(wrappedValue: webViewStore)
         // Arm the skeleton before the first frame (56 P2-16):
         // onAppear arming could flash one dynamic frame. The
-        // id is computed by the App (stores are @MainActor;
-        // this init must not touch them). Pending-open may
-        // retarget in onAppear's armColdSkeleton.
+        // snapshot is read once by the App (F-04: this init
+        // must not re-read it from disk on the main thread,
+        // and must not touch the @MainActor stores).
+        // Pending-open may retarget in handleAppear's
+        // armColdSkeleton.
         _coldSkeletonAccountID = State(
-            initialValue: initialSkeletonAccountID
+            initialValue: initialSnapshot?.selectedAccountID
         )
         // Bounded (<=512KB) snapshot, designed for the
         // first frame: the skeleton below renders real
         // account tiles while AccountStore loads deferred.
-        _coldSnapshot = State(initialValue: ColdStartCache.load())
+        _coldSnapshot = State(initialValue: initialSnapshot)
     }
 
     private var selectedAccount: Account? {
@@ -218,7 +223,11 @@ struct ContentView: View {
                     onSelect: { selectAccount($0) },
                     onDelete: { deleteAccount($0) },
                     onOpenGroup: { group in
+                        openGroupGeneration += 1
+                        let generation = openGroupGeneration
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            guard generation == openGroupGeneration
+                            else { return }
                             openedGroupID = group.id
                         }
                     },
@@ -299,12 +308,27 @@ struct ContentView: View {
 
     private func withLifecycle<V: View>(_ view: V) -> some View {
         view
-            .onAppear { handleAppear() }
+            .onAppear {
+                // F-06: the root view appearing (first frame
+                // committed) is the deferred-load trigger,
+                // replacing AccountStore.init's 50ms timer
+                // guess. Idempotent; the load itself runs on
+                // the next main-queue turn.
+                accountStore.beginInitialLoadIfNeeded()
+                handleAppear()
+            }
             .onReceive(
                 NotificationCenter.default.publisher(
                     for: PendingAccountOpen.notification
                 )
             ) { _ in
+                // F-01: never destructively consume a pending
+                // open before the store loads (accounts is
+                // still the empty placeholder, so the target
+                // lookup would drop it). handleAppear, re-run
+                // by the isLoaded onChange below, consumes it
+                // once real state exists.
+                guard accountStore.isLoaded else { return }
                 consumePendingAccountOpen()
             }
             // Deferred store load landed: run the one-time
@@ -333,7 +357,13 @@ struct ContentView: View {
             .onChange(of: webViewStore.terminatedAccountIDs) { _, _ in
                 updateColdSkeleton()
             }
-            .task {
+            // F-05: keyed on isLoaded so the sweep restarts
+            // when the deferred load lands; a plain .task
+            // started over the skeleton ran into
+            // refreshLoginStates' isLoaded fence and never
+            // retried, leaving login dots stale.
+            .task(id: accountStore.isLoaded) {
+                guard accountStore.isLoaded else { return }
                 await refreshLoginStatesAfterFirstLoad()
             }
             .onChange(of: accountStore.selectedAccountID) { _, newID in
@@ -500,8 +530,8 @@ struct ContentView: View {
             // backing off to 30s then 45s idle.
             var idleCycles = 0
             while !Task.isCancelled {
-                // Low Power Mode: floor the poll at the idle
-                // 24s cadence even while tasks run.
+                // Low Power Mode: floor the poll at 45s
+                // even while tasks run.
                 let interval: UInt64 =
                     ProcessInfo.processInfo.isLowPowerModeEnabled
                     ? 45_000_000_000
@@ -530,7 +560,11 @@ struct ContentView: View {
 
     @MainActor
     private func refreshLoginStatesAfterFirstLoad() async {
-
+            // F-05: entry fence (the .task(id:) above also
+            // gates); refreshLoginStates itself refuses
+            // pre-load, and a sweep that ran empty here was
+            // never retried.
+            guard accountStore.isLoaded else { return }
             // Let the first web view finish creating/loading before
             // touching per-account cookie stores for login dots.
             // 1.5.7 (55): a fixed 2s still landed mid-first-load
@@ -548,6 +582,8 @@ struct ContentView: View {
                 waited += 1
                 if Task.isCancelled { return }
             }
+            guard !Task.isCancelled, accountStore.isLoaded
+            else { return }
             accountStore.refreshLoginStates()
         
     }
@@ -932,7 +968,10 @@ struct ContentView: View {
                     accountStore.workGroups.first { $0.id == id }
                 }
             },
-            set: { openedGroupID = $0?.id }
+            set: {
+                openGroupGeneration += 1
+                openedGroupID = $0?.id
+            }
         )
     }
 
@@ -1421,6 +1460,7 @@ struct ContentView: View {
             accountStore.selectedAccountID ?? UUID()
         )
         return Button {
+            openGroupGeneration += 1
             openedGroupID = group.id
         } label: {
             HStack(spacing: containsSelected ? 8 : 0) {
@@ -1610,7 +1650,13 @@ struct ContentView: View {
         let board = taskBoard
         let accounts = accountStore
         webViewStore.onTaskBoardEvent = { accountID, json in
-            guard let account = accounts.accounts.first(
+            // F-11: a push already queued in WebKit (or from
+            // a probe whose stop was deferred for the
+            // keyboard) can land after the board is switched
+            // off; it must not write snapshots/history for a
+            // feature the user disabled.
+            guard accounts.taskBoardEnabled,
+                  let account = accounts.accounts.first(
                 where: { $0.id == accountID }
             ) else { return }
             board.ingestPushed(
@@ -1942,6 +1988,13 @@ struct ContentView: View {
     private static let workflowStatusScript = """
     (function () {
       try {
+        // Lightweight status-only read (800 ms cached
+        // in-page); the full snapshot is only a fallback
+        // for a probe installed by an older script.
+        if (typeof window.__mlTaskProbeStatus === "function") {
+          var s = window.__mlTaskProbeStatus();
+          return s ? String(s) : "unknown";
+        }
         if (typeof window.__mlTaskProbeSnapshot === "function") {
           var probe = JSON.parse(window.__mlTaskProbeSnapshot());
           return probe && probe.status
@@ -2320,7 +2373,13 @@ struct ContentView: View {
     }
 
     private func consumePendingAccountOpen() {
-        guard let account = pendingAccountOpenTarget() else {
+        // F-01: PendingAccountOpen.consume() is read-and-
+        // delete; before the deferred load lands the account
+        // lookup cannot succeed and the deep link would be
+        // lost. Leave it pending: handleAppear consumes it
+        // when isLoaded flips.
+        guard accountStore.isLoaded,
+              let account = pendingAccountOpenTarget() else {
             return
         }
         selectAccount(account)
@@ -2333,7 +2392,13 @@ struct ContentView: View {
     /// the clipboard with a notice when there is no account
     /// or the composer would not take the text.
     private func consumePendingShare() {
-        guard let share = PendingShareInbox.consume() else {
+        // F-01: same read-and-delete fence as the pending
+        // open: pre-load selectedAccount is nil, so a share
+        // consumed over the skeleton would be misrouted to
+        // the clipboard instead of the composer.
+        // handleAppear consumes it once loaded.
+        guard accountStore.isLoaded,
+              let share = PendingShareInbox.consume() else {
             return
         }
         let text = share.composerText

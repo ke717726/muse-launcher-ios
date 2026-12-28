@@ -48,6 +48,13 @@ final class TaskBoardStore: ObservableObject {
 
     private var previousStatuses: [UUID: AccountTaskStatus] = [:]
     private var refreshInFlight = false
+    /// F-08: per-account push version. ingestPushed bumps
+    /// it; refresh snapshots it at entry and lets any
+    /// account pushed during the poll keep the pushed
+    /// snapshot instead of being overwritten by the older
+    /// probe result (and records no history from that stale
+    /// probe -- the push already recorded its transition).
+    private var ingestVersions: [UUID: Int] = [:]
 
     var badgeStatus: AccountTaskStatus? {
         let statuses = snapshots.values.map(\.status)
@@ -74,6 +81,15 @@ final class TaskBoardStore: ObservableObject {
         // into the @Published dictionary per account fired an
         // objectWillChange (and a ContentView/badge re-render)
         // for every account on every poll.
+        // F-08: push versions at entry. A push landing while
+        // this refresh probes (its snapshot is newer than any
+        // probe started before it) wins at the merge below;
+        // acceptedVersions tracks the newest push version
+        // already reflected in nextSnapshots so the merge
+        // only re-applies accounts pushed after their probe
+        // (or never probed this cycle).
+        let versionsAtStart = ingestVersions
+        var acceptedVersions = versionsAtStart
         var nextSnapshots = snapshots
         var newHistoryItems: [TaskBoardHistoryItem] = []
         for account in accounts {
@@ -103,6 +119,16 @@ final class TaskBoardStore: ObservableObject {
                 if nextSnapshots[account.id] != idle {
                     nextSnapshots[account.id] = idle
                 }
+                // F-08: a push that landed during an earlier
+                // account's probe is not reflected in the
+                // dormant snapshot built from nextSnapshots;
+                // leave acceptedVersions behind so the final
+                // merge restores the pushed snapshot.
+                if ingestVersions[account.id]
+                    == versionsAtStart[account.id] {
+                    acceptedVersions[account.id] =
+                        ingestVersions[account.id]
+                }
                 continue
             }
             // Re-check inside the loop: the keyboard can rise
@@ -122,6 +148,19 @@ final class TaskBoardStore: ObservableObject {
                 webView: webView, account: account,
                 allowDuringKeyboard: showSpinner
             )
+            // F-08: a push landed while this probe was in
+            // flight; it is newer than the probe result.
+            // Discard the probe wholesale -- applying it
+            // would regress the snapshot, and recording its
+            // transition would overwrite previousStatuses
+            // with the stale status and manufacture duplicate
+            // history. The final merge keeps the push.
+            guard ingestVersions[account.id]
+                    == versionsAtStart[account.id] else {
+                continue
+            }
+            acceptedVersions[account.id] =
+                ingestVersions[account.id]
             if let item = recordTransition(snapshot) {
                 newHistoryItems.append(item)
             }
@@ -133,8 +172,23 @@ final class TaskBoardStore: ObservableObject {
             } else { nextSnapshots[account.id] = snapshot }
         }
         let liveIDs = Set(accounts.map(\.id))
+        // F-08 final merge: any account pushed after the
+        // version this refresh accepted (pushed during a
+        // later account's probe, while dormant-marked, or
+        // never reached before the keyboard break) keeps
+        // its live pushed snapshot. Only live accounts with
+        // a current snapshot merge, so a push for an account
+        // deleted mid-refresh is not resurrected.
+        for id in liveIDs {
+            guard ingestVersions[id] != acceptedVersions[id]
+            else { continue }
+            if let pushed = snapshots[id] {
+                nextSnapshots[id] = pushed
+            }
+        }
         nextSnapshots = nextSnapshots.filter { liveIDs.contains($0.key) }
         previousStatuses = previousStatuses.filter { liveIDs.contains($0.key) }
+        ingestVersions = ingestVersions.filter { liveIDs.contains($0.key) }
         var changed = false
         if nextSnapshots != snapshots {
             snapshots = nextSnapshots
@@ -164,6 +218,10 @@ final class TaskBoardStore: ObservableObject {
               let status = AccountTaskStatus(
                   rawValue: object["status"] as? String ?? ""
               ) else { return }
+        // F-08: every accepted push is newer than any probe
+        // a concurrent refresh started before it, even if
+        // the snapshot content ends up unchanged.
+        ingestVersions[accountID, default: 0] += 1
         let snapshot = AccountTaskSnapshot(
             accountID: accountID,
             accountName: accountName,

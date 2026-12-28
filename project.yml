@@ -108,6 +108,7 @@ targets:
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
         SWIFT_STRICT_CONCURRENCY: targeted
+        CODE_SIGNING_ALLOWED: NO
         # Explicit host/loader (XcodeGen also derives these for a
         # unit-test target depending on an app; pinning them keeps
         # a generator change from silently unhosting the tests).

@@ -153,11 +153,34 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     private weak var webView: WKWebView?
     private weak var refreshControl: UIRefreshControl?
     private var terminationCount = 0
-    private var lastTerminationAt = Date.distantPast
+    /// Start of the current termination counting window,
+    /// anchored at the FIRST termination in the window and
+    /// never slid forward by later ones. The old sliding
+    /// "60 s since the last termination" reset let a page
+    /// that crashed, recovered, and crashed again just over
+    /// a minute later auto-reload forever without ever
+    /// reaching the overlay; a fixed window from the first
+    /// termination caps auto-reloads per window instead.
+    private var terminationWindowStartedAt: Date?
     /// True between a WebContent termination (or manual recovery)
     /// and the next finish/failure, so failures during recovery
     /// re-show the recovery overlay instead of a black page.
     private var awaitingRecovery = false
+    /// Bounds awaitingRecovery: a recovery reload that
+    /// never commits (wedged WebContent, load that never
+    /// answers) otherwise left a black page with no
+    /// overlay and no way out but killing the app. Armed
+    /// when the recovery load is initiated (automatic
+    /// reload or manual recovery), cancelled by didCommit
+    /// / finish / recovery failure / detach; on expiry
+    /// the overlay shows (a late finish still clears it
+    /// via WebViewStore.handlePageFinished).
+    private var recoveryWatchdogWorkItem: DispatchWorkItem?
+    /// Pending backoff reload; cancelled and replaced on
+    /// every repeat termination so reloads are
+    /// single-flight (two terminations 0.4 s apart used
+    /// to schedule two reloads 0.5 s and 1 s out).
+    private var recoveryWorkItem: DispatchWorkItem?
     /// Last non-nil main-frame URL seen on the main thread.
     /// `webView.url` can be nil after a WebContent process
     /// termination; falling back to this keeps recovery on
@@ -278,7 +301,26 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         var lastCompletedUnitCount: Int64 = 0
         var watchdogWorkItem: DispatchWorkItem?
         var timedOut = false
+        /// Set once we cancel this download ourselves (size
+        /// cap, concurrency cap, stall watchdog) or refuse it
+        /// a destination: the stall watchdog must not then
+        /// re-cancel it and overwrite the real reason with
+        /// timedOut, and the terminal cleanup below is armed
+        /// exactly once.
+        var cancelRequested = false
+        /// Fires 30 s after our cancellation if WebKit never
+        /// delivers didFail/didFinish: force-runs the normal
+        /// failure path so the concurrency slot, destination
+        /// reservation and self-retain are released instead
+        /// of being held for the process lifetime (the 240 s
+        /// retain watchdog re-armed forever while an entry
+        /// stayed in activeDownloads).
+        var terminalCleanupWorkItem: DispatchWorkItem?
     }
+    /// Grace period for WebKit to report a cancellation we
+    /// initiated before the entry is force-cleaned.
+    private static let downloadCancelCleanupTimeout:
+        TimeInterval = 30
     /// No received-byte progress for this long = stalled.
     /// Adaptive (67) for slow cellular links: before the
     /// first byte the server may still be generating the
@@ -293,6 +335,20 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// Retained until finish/failure so the download and its
     /// chosen destination outlive the navigation that spawned it.
     private var activeDownloads: [ObjectIdentifier: ActiveDownload] = [:]
+    /// Downloads the 30 s terminal cleanup already
+    /// force-failed, kept (strongly, capped) so a late
+    /// WebKit callback for the same object is recognised
+    /// and ignored instead of alerting twice or being
+    /// re-adopted with a fresh destination. Strong
+    /// retention also prevents address reuse from making a
+    /// later, unrelated download alias a tombstone.
+    private var forceCleanedDownloads:
+        [ObjectIdentifier: WKDownload] = [:]
+
+    private func isForceCleaned(_ download: WKDownload) -> Bool {
+        forceCleanedDownloads[ObjectIdentifier(download)]
+            === download
+    }
     /// Blob transfers in flight OR finished external blobs
     /// awaiting the user's download confirmation.
     /// WKDownloads are tracked separately in
@@ -426,6 +482,16 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     }
     private var downloadConfirmQueue: [DownloadConfirmRequest] = []
     private var activeDownloadConfirm: ActiveDownloadConfirm?
+    /// F-03: set when the page is torn down (detach/deinit).
+    /// A confirmation enqueued after teardown -- including
+    /// one whose DispatchQueue.main.async hop in
+    /// confirmNonMuseDownload lands after detach -- is
+    /// refused immediately instead of presenting an alert
+    /// for a destroyed page or parking its decision handler
+    /// until the 60s timeout. The delegate is never
+    /// re-attached after detach (removeWebView discards it),
+    /// so this latch never needs clearing.
+    private var downloadConfirmsAborted = false
     /// Queued + active confirmations cap: a page firing
     /// drive-by downloads must not queue unbounded alerts
     /// (each retains its temp file / decision handler).
@@ -580,6 +646,13 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             completion(confirmed)
         }
         DispatchQueue.main.async { [self] in
+            // F-03: teardown may have beaten this hop; the
+            // abort sweep could not see a request that had
+            // not queued yet.
+            guard !downloadConfirmsAborted else {
+                wrappedCompletion(false)
+                return
+            }
             let pending = downloadConfirmQueue.count
                 + (activeDownloadConfirm == nil ? 0 : 1)
             guard pending
@@ -750,6 +823,46 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         pumpDownloadConfirmQueue()
     }
 
+    /// F-03: resolve every pending confirmation exactly
+    /// once when the page is destroyed (switch/rebuild,
+    /// eviction, memory-warning shed, background release,
+    /// account deletion). Without this, the active and
+    /// queued completions never fired: WKDownload decision
+    /// handlers hung, the DownloadConfirmWait metric
+    /// interval leaked, temp blob files and the delegate
+    /// self-retain (the queue's completions capture self)
+    /// were held until the 60s timeout -- and the presented
+    /// alert's buttons, capturing [weak self], silently
+    /// dropped the user's tap. State is cleared BEFORE any
+    /// completion runs, so a completion that releases the
+    /// last retain (deinit re-entering here) or re-enters
+    /// the queue sees an empty, latched queue and each
+    /// request still resolves exactly once. Refusal is
+    /// silent (no busy alert): the page is gone, and the
+    /// gate path short-circuits on `confirmed == false`
+    /// without consuming rate-limit budget.
+    /// `dismissAlerts` is false from deinit, which must not
+    /// touch UIKit.
+    private func abortPendingDownloadConfirms(
+        dismissAlerts: Bool
+    ) {
+        downloadConfirmsAborted = true
+        let active = activeDownloadConfirm
+        let queued = downloadConfirmQueue
+        activeDownloadConfirm = nil
+        downloadConfirmQueue = []
+        active?.timeoutWorkItem?.cancel()
+        if dismissAlerts {
+            active?.alert?.dismiss(animated: true)
+        }
+        if let active {
+            active.request.completion(false)
+        }
+        for request in queued {
+            request.completion(false)
+        }
+    }
+
     /// Unified non-Muse download gate (68 audit P2): every
     /// server-download path -- navigation action, navigation
     /// response, http-upgrade startDownload, popup
@@ -786,9 +899,31 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     deinit {
+        // F-03 backstop (detach is the usual path; the
+        // queue's completions retain self, so reaching
+        // deinit with requests pending means that cycle was
+        // already broken elsewhere). No UIKit from deinit.
+        abortPendingDownloadConfirms(dismissAlerts: false)
         observations.forEach { $0.invalidate() }
+        pendingPublish?.cancel()
+        recoveryWorkItem?.cancel()
+        recoveryWatchdogWorkItem?.cancel()
+        downloadRetainTimeoutWorkItem?.cancel()
         for download in activeDownloads.values {
             download.progressObservation?.invalidate()
+            download.watchdogWorkItem?.cancel()
+            download.terminalCleanupWorkItem?.cancel()
+            // Partial file + process-wide destination
+            // reservation must not outlive the delegate
+            // (release is lock-guarded, safe off-main).
+            if let destination = download.destinationURL {
+                DownloadFileStore.releaseReservedDestination(
+                    destination
+                )
+                try? FileManager.default.removeItem(
+                    at: destination
+                )
+            }
         }
         // Close/delete behind any queued chunk writes, never
         // concurrently with them.
@@ -842,15 +977,24 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// delegate can outlive teardown while a download
     /// self-retains it), and a pending recovery reload must
     /// not navigate a page that is being destroyed (the
-    /// backoff closure re-checks awaitingRecovery). Download
-    /// state is deliberately untouched: an in-flight transfer
-    /// still finishes through its self-retain.
+    /// backoff closure re-checks awaitingRecovery). An
+    /// in-flight transfer still finishes through its
+    /// self-retain, but a not-yet-answered download
+    /// confirmation is refused now (F-03): its alert
+    /// belongs to the destroyed page.
     func detach() {
+        abortPendingDownloadConfirms(dismissAlerts: true)
         pendingPublish?.cancel()
         pendingPublish = nil
         observations.forEach { $0.invalidate() }
         observations = []
         awaitingRecovery = false
+        // The page is being destroyed: a watchdog firing
+        // afterwards would re-insert this account into the
+        // store's terminated set for a web view that no
+        // longer exists, and a pending backoff reload
+        // must not navigate it.
+        cancelRecoveryWork()
     }
 
     @objc private func handleRefresh(_ sender: UIRefreshControl) {
@@ -1228,16 +1372,29 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // bound is native instead: at most
             // maxConcurrentServerDownloads in flight, the
             // 512 MB cap, and the 60 s stall watchdog.
-            let pageHost = webView.url?.host ?? response.url?.host
+            // Gate host is the stricter of source page and
+            // download target (69 audit P2-9): a Muse page
+            // attachment-redirecting to an external host
+            // (or an external page pointing at muse.ai)
+            // must not inherit the Muse exemption from
+            // whichever side happens to be Muse. Main-frame
+            // attachments confirm too -- a server-driven
+            // attachment navigation is not proof of a user
+            // gesture (script/redirect can drive it); the
+            // gate still exempts Muse->Muse outright.
+            let sourceHost = webView.url?.host
+            let targetHost = response.url?.host
+            let pageHost = URLPolicy.isMuseHost(sourceHost)
+                && URLPolicy.isMuseHost(targetHost)
+                ? sourceHost
+                : (URLPolicy.isMuseHost(sourceHost)
+                    ? targetHost : sourceHost)
             if rejectIfServerDownloadsFull(host: pageHost) {
                 decisionHandler(.cancel)
             } else {
-                // Hidden-iframe drive-by from a non-Muse page
-                // confirms; main-frame attachment is gestured
-                // navigation. Both rate-limited (68 P2).
                 gateNonMuseDownload(
                     host: pageHost,
-                    needsConfirm: !navigationResponse.isForMainFrame
+                    needsConfirm: true
                 ) { allowed in
                     decisionHandler(allowed ? .download : .cancel)
                 }
@@ -1280,6 +1437,14 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     private func adopt(_ download: WKDownload) {
         download.delegate = self
+        // Force-cleaned after our cancel: a late didBecome /
+        // startDownload completion must not resurrect it
+        // into a fresh slot. Keep the delegate so the real
+        // terminal callback still lands and is ignored.
+        guard !isForceCleaned(download) else {
+            download.cancel { _ in }
+            return
+        }
         armDownloadSelfRetain()
         // Idempotent: startDownload's completion and a
         // didBecome can both reach here for one download;
@@ -1365,13 +1530,13 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                       !current.exceededSizeCap else { return }
                 current.exceededSizeCap = true
                 self.activeDownloads[ObjectIdentifier(download)] = current
-                download.cancel { _ in }
+                self.cancelDownload(download)
             }
         }
         activeDownloads[ObjectIdentifier(download)] = active
         scheduleDownloadWatchdog(for: download)
         if active.concurrencyRejected {
-            download.cancel { _ in }
+            cancelDownload(download)
         }
     }
 
@@ -1382,9 +1547,17 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     private func scheduleDownloadWatchdog(for download: WKDownload) {
         let key = ObjectIdentifier(download)
         activeDownloads[key]?.watchdogWorkItem?.cancel()
+        // Already cancelled by us: the 30 s terminal cleanup
+        // owns this entry now. Re-arming the stall watchdog
+        // (a late first-byte KVO fire does exactly that)
+        // would let it stamp timedOut over the real cancel
+        // reason before didFail reads the flags.
+        guard activeDownloads[key]?.cancelRequested != true
+        else { return }
         let work = DispatchWorkItem { [weak self, weak download] in
             guard let self, let download,
-                  var current = self.activeDownloads[key] else {
+                  var current = self.activeDownloads[key],
+                  !current.cancelRequested else {
                 return
             }
             let stalledFor = Date().timeIntervalSince(
@@ -1396,7 +1569,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             if stalledFor >= window {
                 current.timedOut = true
                 self.activeDownloads[key] = current
-                download.cancel { _ in }
+                self.cancelDownload(download)
             } else {
                 self.scheduleDownloadWatchdog(for: download)
             }
@@ -1420,6 +1593,86 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         )
     }
 
+    /// Cancel a download we decided to stop, arming the
+    /// terminal cleanup first: WKDownload.cancel's
+    /// completion (discarded here) and the delegate's
+    /// didFail are both WebKit-delivered, and a wedged
+    /// download process may deliver neither -- the entry
+    /// then held its concurrency slot, destination
+    /// reservation and the delegate self-retain forever.
+    private func cancelDownload(_ download: WKDownload) {
+        scheduleDownloadTerminalCleanup(for: download)
+        download.cancel { _ in }
+    }
+
+    /// Arm the 30 s terminal cleanup for a download whose
+    /// end we have already decided (our cancel, or a nil
+    /// destination in decideDestination, which cancels it
+    /// just the same). Idempotent: the first arming wins,
+    /// so a second cancel cannot push the deadline out.
+    /// If didFail/didFinish arrives in time it cancels this
+    /// work item and runs the normal terminal path; if not,
+    /// the work item runs that same path synthetically with
+    /// NSURLErrorCancelled, so slot / reservation / partial
+    /// file / self-retain release and the user-facing alert
+    /// (per the flags already stamped on the entry) happen
+    /// exactly as if WebKit had reported the cancellation.
+    /// A real terminal callback landing after the forced
+    /// cleanup finds no entry and is ignored (see
+    /// downloadDidFinish / didFail), so nothing alerts twice.
+    private func scheduleDownloadTerminalCleanup(
+        for download: WKDownload
+    ) {
+        let key = ObjectIdentifier(download)
+        guard var current = activeDownloads[key],
+              current.terminalCleanupWorkItem == nil else {
+            return
+        }
+        current.cancelRequested = true
+        // Strong self, weak download: the entry in
+        // activeDownloads retains the download until this
+        // fires, and the self-retain cycle through the
+        // stored work item is bounded by the same 30 s --
+        // the terminal callback cancels the work item, and
+        // the work item itself breaks the cycle by firing.
+        // A weak self could dealloc first (retain dropped
+        // while another download finished) and the cleanup
+        // -- the whole point -- would never run.
+        let work = DispatchWorkItem { [weak download] in
+            guard let download,
+                  self.activeDownloads[key] != nil else {
+                return
+            }
+            // Cap tombstones at 32; eviction order is
+            // arbitrary (Dictionary order), which is fine --
+            // an evicted tombstone's late callback just
+            // falls back to the generic path.
+            if self.forceCleanedDownloads.count >= 32,
+               let evicted = self.forceCleanedDownloads.keys
+                   .first(where: { $0 != key }) {
+                self.forceCleanedDownloads.removeValue(
+                    forKey: evicted
+                )
+            }
+            self.forceCleanedDownloads[key] = download
+            self.download(
+                download,
+                didFailWithError: NSError(
+                    domain: NSURLErrorDomain,
+                    code: NSURLErrorCancelled
+                ),
+                resumeData: nil
+            )
+        }
+        current.terminalCleanupWorkItem = work
+        activeDownloads[key] = current
+        DispatchQueue.main.asyncAfter(
+            deadline: .now()
+                + Self.downloadCancelCleanupTimeout,
+            execute: work
+        )
+    }
+
     private func releaseDownloadSelfRetainIfIdle() {
         if activeDownloads.isEmpty {
             downloadSelfRetain = nil
@@ -1436,6 +1689,12 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         suggestedFilename: String,
         completionHandler: @escaping (URL?) -> Void
     ) {
+        // Late destination request for a force-cleaned
+        // download: no destination, no resurrection.
+        guard !isForceCleaned(download) else {
+            completionHandler(nil)
+            return
+        }
         if activeDownloads[ObjectIdentifier(download)] == nil {
             adopt(download)
         }
@@ -1443,6 +1702,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // saved; didFail shows the busy message.
         if activeDownloads[ObjectIdentifier(download)]?
             .concurrencyRejected == true {
+            scheduleDownloadTerminalCleanup(for: download)
             completionHandler(nil)
             return
         }
@@ -1458,11 +1718,13 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
            http.statusCode >= 400 {
             activeDownloads[ObjectIdentifier(download)]?.httpStatusCode =
                 http.statusCode
+            scheduleDownloadTerminalCleanup(for: download)
             completionHandler(nil)
             return
         }
         if response.expectedContentLength > Self.maxServerDownloadSize {
             activeDownloads[ObjectIdentifier(download)]?.exceededSizeCap = true
+            scheduleDownloadTerminalCleanup(for: download)
             completionHandler(nil)
             return
         }
@@ -1481,6 +1743,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // didFail treats as a silent superseded download --
             // flag it so the user actually hears it failed.
             activeDownloads[ObjectIdentifier(download)]?.destinationFailed = true
+            scheduleDownloadTerminalCleanup(for: download)
         }
         completionHandler(destination)
     }
@@ -1489,8 +1752,21 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         let context = activeDownloads.removeValue(
             forKey: ObjectIdentifier(download)
         )
+        // No entry + tombstone: late callback for a
+        // download the 30 s terminal cleanup already
+        // force-failed. The user was already told; a second
+        // "missing file" alert would be a lie. (No entry and
+        // no tombstone keeps the old generic-alert path for
+        // a download that somehow finished unadopted.)
+        if context == nil, isForceCleaned(download) {
+            forceCleanedDownloads.removeValue(
+                forKey: ObjectIdentifier(download)
+            )
+            return
+        }
         context?.progressObservation?.invalidate()
         context?.watchdogWorkItem?.cancel()
+        context?.terminalCleanupWorkItem?.cancel()
         releaseDownloadSelfRetainIfIdle()
         if context?.concurrencyRejected == true {
             // Cancel raced a finish; it was still rejected
@@ -1536,8 +1812,20 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         let context = activeDownloads.removeValue(
             forKey: ObjectIdentifier(download)
         )
+        // No entry + tombstone: late callback for a
+        // download the 30 s terminal cleanup already
+        // force-failed through this very method (see
+        // downloadDidFinish). No tombstone keeps the old
+        // generic-alert path for an unadopted failure.
+        if context == nil, isForceCleaned(download) {
+            forceCleanedDownloads.removeValue(
+                forKey: ObjectIdentifier(download)
+            )
+            return
+        }
         context?.progressObservation?.invalidate()
         context?.watchdogWorkItem?.cancel()
+        context?.terminalCleanupWorkItem?.cancel()
         releaseDownloadSelfRetainIfIdle()
         var fileName = download.originalRequest?.url?.lastPathComponent ?? ""
         if let destination = context?.destinationURL {
@@ -1634,12 +1922,29 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // A committed main-frame navigation replaces the
+        // document that was streaming any unfinished blob
+        // transfer (P2-7): its chunks can never arrive
+        // from the old page, and the new page must not
+        // complete it. Abort now instead of holding the
+        // concurrency slot until the stale prune. A
+        // transfer already finished and awaiting external
+        // confirmation is not in blobTransfers and is
+        // unaffected.
+        for id in Array(blobTransfers.keys) {
+            abortBlobTransfer(id: id)
+        }
         hasCommittedNavigation = true
+        // Committed = WebContent is alive again; a slow
+        // finish after this is not a failed recovery.
+        recoveryWatchdogWorkItem?.cancel()
+        recoveryWatchdogWorkItem = nil
         publishState(from: webView)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         awaitingRecovery = false
+        cancelRecoveryWork()
         loadError = nil
         finishRefreshing(for: webView)
         onFinish(accountID, webView.url)
@@ -1681,15 +1986,53 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         guard awaitingRecovery,
               (error as NSError).code != NSURLErrorCancelled else { return }
         awaitingRecovery = false
+        cancelRecoveryWork()
         onTerminated?(accountID)
     }
 
+    /// Arm (or re-arm) the 12 s recovery watchdog. The
+    /// recovery load must reach didCommit within 12 s of
+    /// being initiated; expiry shows the manual-recovery
+    /// overlay instead of leaving a black page. The load
+    /// is not stopped -- if it finishes late,
+    /// handlePageFinished clears the overlay again.
+    private func armRecoveryWatchdog() {
+        recoveryWatchdogWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.awaitingRecovery else { return }
+            self.recoveryWatchdogWorkItem = nil
+            guard !self.hasCommittedNavigation else { return }
+            self.awaitingRecovery = false
+            self.onTerminated?(self.accountID)
+            if let webView = self.webView {
+                self.publishState(from: webView)
+            }
+        }
+        recoveryWatchdogWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 12, execute: work
+        )
+    }
+
+    private func cancelRecoveryWork() {
+        recoveryWorkItem?.cancel()
+        recoveryWorkItem = nil
+        recoveryWatchdogWorkItem?.cancel()
+        recoveryWatchdogWorkItem = nil
+    }
+
     /// Manual recovery from the overlay: a failure of this load
-    /// must bring the overlay back.
+    /// must bring the overlay back. Resets the fixed
+    /// window/count and any pending automatic reload;
+    /// the caller initiates the load right after, and
+    /// the watchdog bounds its didCommit.
     func beginManualRecovery() {
+        cancelRecoveryWork()
         awaitingRecovery = true
         terminationCount = 0
-        lastTerminationAt = .distantPast
+        terminationWindowStartedAt = nil
+        hasCommittedNavigation = false
+        armRecoveryWatchdog()
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -1700,38 +2043,60 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // already explains and offers retry via rebuild.
         guard !loadBlocked else {
             awaitingRecovery = false
+            cancelRecoveryWork()
             publishState(from: webView)
             return
         }
         let now = Date()
-        // Terminations far apart are independent incidents; a
-        // burst within a minute is a crash loop.
-        if now.timeIntervalSince(lastTerminationAt) > 60 {
-            terminationCount = 0
+        // Fixed 60 s window anchored at the first
+        // termination (see terminationWindowStartedAt):
+        // at most 3 automatic reloads per window,
+        // however the terminations are spaced inside it.
+        // Only a termination after the window has fully
+        // expired starts a new window; later terminations
+        // never slide the anchor forward, so a crash /
+        // recover / crash-again cycle cannot reset its own
+        // count and reload forever.
+        if let windowStartedAt = terminationWindowStartedAt,
+           now.timeIntervalSince(windowStartedAt) <= 60 {
+            terminationCount += 1
+        } else {
+            terminationWindowStartedAt = now
+            terminationCount = 1
         }
-        lastTerminationAt = now
-        terminationCount += 1
         awaitingRecovery = true
         guard terminationCount <= 3 else {
             // Exhausted: stop auto-reloading (battery) and show
             // the manual recovery overlay instead of a black page.
             awaitingRecovery = false
+            cancelRecoveryWork()
             onTerminated?(accountID)
             publishState(from: webView)
             return
         }
         // Backoff 0.5s / 1s / 2s; overlay stays hidden while an
-        // automatic reload is in flight.
+        // automatic reload is in flight. Single-flight: a
+        // repeat termination replaces the pending reload
+        // instead of stacking a second navigation.
+        recoveryWorkItem?.cancel()
+        // The previous attempt's watchdog must not fire
+        // during this backoff and kill the new reload;
+        // it is re-armed when the reload initiates.
+        recoveryWatchdogWorkItem?.cancel()
+        recoveryWatchdogWorkItem = nil
         let delay = 0.5 * pow(2.0, Double(terminationCount - 1))
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
+        let work = DispatchWorkItem { [weak self, weak webView] in
             guard let self, let webView, self.webView === webView,
                   self.awaitingRecovery else { return }
+            self.recoveryWorkItem = nil
             // Block may have been set during the backoff delay
             // (async cookie cleanup); re-check before navigating.
             guard !self.loadBlocked else {
                 self.awaitingRecovery = false
+                self.cancelRecoveryWork()
                 return
             }
+            self.hasCommittedNavigation = false
             if webView.url != nil {
                 webView.reload()
             } else if let fallback = self.lastKnownURL {
@@ -1739,7 +2104,15 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             } else {
                 webView.load(URLRequest(url: WebViewStore.homeURL))
             }
+            // Watchdog starts at load initiation, not at
+            // termination: the backoff must not eat the
+            // 12 s didCommit budget.
+            self.armRecoveryWatchdog()
         }
+        recoveryWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + delay, execute: work
+        )
         publishState(from: webView)
     }
 
@@ -1938,7 +2311,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             message: message, preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(
-            title: "OK", style: .default
+            title: t("ok"), style: .default
         ) { _ in complete() })
         presentJavaScriptPanel(alert, from: webView) { complete() }
     }
@@ -1960,10 +2333,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             message: message, preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(
-            title: "Cancel", style: .cancel
+            title: t("cancel"), style: .cancel
         ) { _ in complete(false) })
         alert.addAction(UIAlertAction(
-            title: "OK", style: .default
+            title: t("ok"), style: .default
         ) { _ in complete(true) })
         presentJavaScriptPanel(alert, from: webView) {
             complete(false)
@@ -1991,10 +2364,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             textField.text = defaultText
         }
         alert.addAction(UIAlertAction(
-            title: "Cancel", style: .cancel
+            title: t("cancel"), style: .cancel
         ) { _ in complete(nil) })
         alert.addAction(UIAlertAction(
-            title: "OK", style: .default
+            title: t("ok"), style: .default
         ) { _ in complete(alert.textFields?.first?.text) })
         presentJavaScriptPanel(alert, from: webView) {
             complete(nil)
@@ -2103,6 +2476,18 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             }
             return
         }
+        // chunk/end/error must come from the same frame
+        // host that began the transfer (69 audit P2-7):
+        // after a navigation the new page (or another
+        // origin) must not append to, finish, or abort a
+        // transfer it did not start. Mismatches are
+        // dropped silently, like unknown ids.
+        func frameMatchesTransfer() -> Bool {
+            guard let transfer = blobTransfers[transferID]
+            else { return false }
+            return transfer.sourceHost?.lowercased()
+                == frameURL.host?.lowercased()
+        }
         switch type {
         case "begin":
             beginBlobTransfer(
@@ -2111,10 +2496,15 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 sourceHost: frameURL.host
             )
         case "chunk":
-            appendBlobChunk(id: transferID, body: body)
+            if frameMatchesTransfer() {
+                appendBlobChunk(id: transferID, body: body)
+            }
         case "end":
-            finishBlobTransfer(id: transferID)
+            if frameMatchesTransfer() {
+                finishBlobTransfer(id: transferID)
+            }
         case "error":
+            guard frameMatchesTransfer() else { return }
             abortBlobTransfer(id: transferID)
             presentBlobErrorAlert(
                 code: body["code"] as? String,
@@ -2221,14 +2611,28 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             )
             return
         }
-        webView.evaluateJavaScript(
-            "window.__mlRetryFailedDownload"
-                + " ? window.__mlRetryFailedDownload() : false"
-        ) { [weak self] result, _ in
-            guard (result as? Bool) != true else { return }
-            self?.presentDownloadAlert(
-                title: self?.t("download_failed") ?? "",
-                message: self?.t("download_blob_failed") ?? ""
+        // Timed evaluation (WebViewStore's timeout
+        // extension): the plain callback form never fires
+        // on a wedged WebContent process, so tapping Retry
+        // did nothing at all -- no re-run, no failure alert.
+        // Timeout/throw lands in the same failure alert as
+        // a false result.
+        Task { @MainActor [weak self, weak webView] in
+            guard let self, let webView else { return }
+            var retried = false
+            do {
+                retried = (try await webView.evaluateJavaScript(
+                    "window.__mlRetryFailedDownload"
+                        + " ? window.__mlRetryFailedDownload() : false",
+                    timeout: 5
+                ) as? Bool) == true
+            } catch {
+                retried = false
+            }
+            guard !retried else { return }
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: t("download_blob_failed")
             )
         }
     }
@@ -2662,6 +3066,11 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             let summary = DownloadFileStore.downloadsSummary(
                 except: keptURL
             )
+            // The exact set the user is about to confirm
+            // (P2-8): execution deletes only these URLs,
+            // never whatever else landed in Downloads
+            // while the confirmation was up.
+            let confirmedURLs = summary.urls
             DispatchQueue.main.async { [self] in
                 guard summary.count > 0,
                       let presenter = downloadPresenter() else {
@@ -2698,16 +3107,22 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                     title: localized(zh: "删除", en: "Delete"),
                     style: .destructive
                 ) { [self] _ in
-                    performClearOlderDownloads(keeping: keptURL)
+                    performClearOlderDownloads(
+                        urls: confirmedURLs, keeping: keptURL
+                    )
                 })
                 presenter.present(alert, animated: true)
             }
         }
     }
 
-    private func performClearOlderDownloads(keeping keptURL: URL) {
+    private func performClearOlderDownloads(
+        urls: [URL], keeping keptURL: URL
+    ) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let removed = DownloadFileStore.clearDownloads(except: keptURL)
+            let removed = DownloadFileStore.clearDownloads(
+                urls: urls, except: keptURL
+            )
             presentDownloadAlert(
                 title: localized(zh: "清理完成", en: "Cleanup complete"),
                 message: localized(
@@ -3228,9 +3643,9 @@ enum DownloadFileStore {
     /// Count + total bytes clearDownloads would remove.
     static func downloadsSummary(
         except keptURL: URL
-    ) -> (count: Int, bytes: Int64) {
+    ) -> (count: Int, bytes: Int64, urls: [URL]) {
         guard let directory = downloadsDirectory() else {
-            return (0, 0)
+            return (0, 0, [])
         }
         reservationLock.lock()
         let reserved = reservedDestinations
@@ -3241,9 +3656,10 @@ enum DownloadFileStore {
                 includingPropertiesForKeys: [
                     .isRegularFileKey, .fileSizeKey,
                 ]
-            ) else { return (0, 0) }
+            ) else { return (0, 0, []) }
         var count = 0
         var bytes: Int64 = 0
+        var urls: [URL] = []
         for entry in entries
         where entry != keptURL && !reserved.contains(entry) {
             let values = try? entry.resourceValues(
@@ -3252,32 +3668,44 @@ enum DownloadFileStore {
             if values?.isRegularFile == true {
                 count += 1
                 bytes += Int64(values?.fileSize ?? 0)
+                urls.append(entry)
             }
         }
-        return (count, bytes)
+        return (count, bytes, urls)
     }
 
-    static func clearDownloads(except keptURL: URL) -> Int {
+    /// Deletes ONLY the confirmed URL set (P2-8), never a
+    /// fresh directory listing: a download that landed
+    /// while the confirmation alert was up is not part of
+    /// what the user approved. Reservation is re-checked
+    /// under the lock held across each delete, so a
+    /// destination reserved after the summary (in-flight
+    /// download reusing the name) is skipped, not deleted
+    /// mid-write.
+    static func clearDownloads(
+        urls: [URL], except keptURL: URL
+    ) -> Int {
         guard let directory = downloadsDirectory() else { return 0 }
-        reservationLock.lock()
-        let reserved = reservedDestinations
-        reservationLock.unlock()
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey]
-        ) else {
-            return 0
-        }
         var removed = 0
-        for entry in entries
-        where entry != keptURL && !reserved.contains(entry) {
-            let isRegular = (try? entry.resourceValues(
-                forKeys: [.isRegularFileKey]
-            ).isRegularFile) ?? false
-            if isRegular,
-               (try? FileManager.default.removeItem(at: entry)) != nil {
-                removed += 1
+        for entry in urls where entry != keptURL {
+            // Confirmed URLs come from our own listing;
+            // still refuse anything outside Downloads.
+            guard entry.deletingLastPathComponent().path
+                    == directory.path else { continue }
+            reservationLock.lock()
+            let isReserved = reservedDestinations.contains(entry)
+            var didRemove = false
+            if !isReserved {
+                let isRegular = (try? entry.resourceValues(
+                    forKeys: [.isRegularFileKey]
+                ).isRegularFile) ?? false
+                if isRegular {
+                    didRemove = (try? FileManager.default
+                        .removeItem(at: entry)) != nil
+                }
             }
+            reservationLock.unlock()
+            if didRemove { removed += 1 }
         }
         return removed
     }

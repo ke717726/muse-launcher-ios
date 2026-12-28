@@ -467,7 +467,7 @@ struct WorkflowDetailView: View {
             }
 
             if let attention = run.attention {
-                attentionSection(run: run, attention: attention)
+                attentionSection(attention: attention)
             }
 
             Section(store.t("workflow_dag")) {
@@ -630,7 +630,7 @@ struct WorkflowDetailView: View {
     // MARK: Attention panel
 
     @ViewBuilder
-    private func attentionSection(run: WorkflowRun, attention: WorkflowAttention) -> some View {
+    private func attentionSection(attention: WorkflowAttention) -> some View {
         Section(store.t("workflow_attention")) {
             Label(attention.message, systemImage: "exclamationmark.triangle.fill")
                 .foregroundColor(.orange)

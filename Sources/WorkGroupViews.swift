@@ -529,7 +529,6 @@ struct WorkGroupDetailView: View {
             Group {
                 if let currentGroup {
                     content(
-                        group: currentGroup,
                         members: currentMembers,
                         valid: valid,
                         invalid: invalid,
@@ -639,7 +638,6 @@ struct WorkGroupDetailView: View {
     }
 
     private func content(
-        group: WorkGroup,
         members: [Account],
         valid: [MergedThreadRecord],
         invalid: [InvalidThread],

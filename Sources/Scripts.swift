@@ -375,6 +375,26 @@ enum InjectedScripts {
       if (window.__mlMutationHub) return;
       var subs = [];
       var observer = null;
+      // 60 ms coalescing + 400-record cap: streaming
+      // replies deliver a mutation batch per token, and
+      // fanning every batch out synchronously kept all
+      // subscribers on the main thread for the whole
+      // reply. Subscribers are re-scans / keyword gates
+      // with their own >=350 ms debounce, so none of
+      // them depends on per-batch delivery; only the
+      // newest 400 records are retained.
+      var pending = [];
+      var flushTimer = null;
+      var MAX_PENDING = 400;
+      function flush() {
+        flushTimer = null;
+        var batch = pending;
+        pending = [];
+        var snapshot = subs.slice();
+        for (var i = 0; i < snapshot.length; i++) {
+          try { snapshot[i](batch); } catch (e) {}
+        }
+      }
       function ensureObserver() {
         if (observer || !document.documentElement) return;
         observer = new MutationObserver(function (records) {
@@ -382,9 +402,18 @@ enum InjectedScripts {
           // themselves (attachment repair must still see
           // records while hidden; header/auto-approve
           // check document.hidden in their handlers).
-          var snapshot = subs.slice();
-          for (var i = 0; i < snapshot.length; i++) {
-            try { snapshot[i](records); } catch (e) {}
+          if (!records || !records.length) return;
+          var incoming =
+            Array.prototype.slice.call(records);
+          if (incoming.length > MAX_PENDING) {
+            incoming = incoming.slice(-MAX_PENDING);
+          }
+          pending = pending.concat(incoming);
+          if (pending.length > MAX_PENDING) {
+            pending = pending.slice(-MAX_PENDING);
+          }
+          if (!flushTimer) {
+            flushTimer = setTimeout(flush, 60);
           }
         });
         observer.observe(document.documentElement, {
@@ -405,6 +434,11 @@ enum InjectedScripts {
               if (!subs.length && observer) {
                 observer.disconnect();
                 observer = null;
+                if (flushTimer) {
+                  clearTimeout(flushTimer);
+                  flushTimer = null;
+                }
+                pending = [];
               }
             }
           };
@@ -1208,8 +1242,9 @@ enum InjectedScripts {
     /// new-conversation route may rebind once to the created
     /// conversation URL instead of dropping the watch; a
     /// query-only URL change on the same conversation keeps
-    /// the watch. The scan pauses while hidden and
-    /// throttles while typing.
+    /// the watch. The tick interval is stopped while
+    /// hidden (restarted on visible) and throttles while
+    /// typing; norm/node text reads are head-bounded.
     /// Anti-duplicate rules, all enforced in the script:
     /// delivered messages are re-checked at the last moment
     /// before any retry and never resent; auto-retry only
@@ -1272,9 +1307,57 @@ enum InjectedScripts {
               || navigator.language || "").toLowerCase();
             return lang.indexOf("zh") === 0 ? ZH : EN;
           }
+          // Bounded head (69 freeze fix): norm used to run
+          // its whitespace regexes over the full textContent
+          // of huge message nodes on every tick. Only the
+          // first 16K chars are normalized; pending.norm,
+          // composer drafts and node text all go through
+          // the same cap, so equality/containment checks
+          // compare like with like.
           function norm(text) {
-            return (text || "").replace(/\\u00a0/g, " ")
+            var s = text || "";
+            if (s.length > 16384) s = s.slice(0, 16384);
+            return s.replace(/\\u00a0/g, " ")
               .replace(/\\s+/g, " ").trim();
+          }
+          // First `cap` chars of a node's text WITHOUT
+          // materialising its whole textContent: walk text
+          // nodes, at most 2000 of them.
+          function nodeTextHead(el, cap, maxNodes) {
+            if (!el) return "";
+            if (el.nodeType === 3) {
+              return (el.nodeValue || "").substring(0, cap);
+            }
+            var out = "";
+            var walker = document.createTreeWalker(
+              el, NodeFilter.SHOW_TEXT);
+            var visited = 0;
+            var limit = maxNodes || 2000;
+            var current;
+            while ((current = walker.nextNode()) !== null
+                   && visited < limit && out.length < cap) {
+              visited += 1;
+              out += (current.nodeValue || "")
+                .substring(0, cap - out.length);
+            }
+            return out;
+          }
+          // Text length counted up to `cap` (early exit once
+          // exceeded), no string materialised: assistant
+          // growth checks only need "longer than baseline".
+          function nodeTextLenCapped(el, cap) {
+            if (!el) return 0;
+            var total = 0;
+            var walker = document.createTreeWalker(
+              el, NodeFilter.SHOW_TEXT);
+            var visited = 0;
+            var current;
+            while ((current = walker.nextNode()) !== null
+                   && visited < 10000 && total <= cap) {
+              visited += 1;
+              total += (current.nodeValue || "").length;
+            }
+            return total;
           }
           function isVisible(el) {
             if (!el || !el.isConnected) return false;
@@ -1291,7 +1374,9 @@ enum InjectedScripts {
               text = (el.getAttribute
                 && el.getAttribute("title") || "").trim();
             }
-            if (!text) text = (el.textContent || "").trim();
+            if (!text) {
+              text = (el.textContent || "").slice(0, 256).trim();
+            }
             return text.replace(/\\s+/g, " ");
           }
           // allowDisabled (68 false-positive fix): during
@@ -1406,7 +1491,7 @@ enum InjectedScripts {
           // exact/prefix match alone read delivered
           // formatted messages as undelivered.
           function bareText(text) {
-            return norm((text || "")
+            return norm((text || "").slice(0, 16384)
               .replace(/\\[([^\\]]*)\\]\\([^)]*\\)/g, "$1")
               .replace(/[*_`~#>]/g, " ")
               .replace(/(^|\\s)[-+•]\\s+/g, "$1"));
@@ -1455,7 +1540,7 @@ enum InjectedScripts {
               var el = items[i];
               if (inComposerArea(el)) continue;
               if (!isNewNode(el)) continue;
-              if (textMatches(norm(el.textContent || ""))) {
+              if (textMatches(norm(nodeTextHead(el, 16384)))) {
                 found.push(el);
               }
             }
@@ -1538,7 +1623,14 @@ enum InjectedScripts {
               var buttonFloor = Math.max(0, buttons.length - 50);
               for (var k = buttons.length - 1;
                    k >= buttonFloor; k--) {
-                var text = (buttons[k].textContent || "")
+                // Bounded head (128 chars / 20 text
+                // nodes): a button wrapping a huge
+                // subtree must not materialise its
+                // whole text to test a <=24-char label.
+                // 128, not 48: an icon/whitespace prefix
+                // must not push "Stop" out of the head
+                // and lose activity evidence.
+                var text = nodeTextHead(buttons[k], 128, 20)
                   .replace(/\\s+/g, " ").trim();
                 if (text.length <= 24
                     && /^(stop|stop generating|stop response|停止|停止生成|停止回复)/i
@@ -1625,7 +1717,7 @@ enum InjectedScripts {
               nodes: nodes, keys: keys, last: last,
               lastKey: last ? nodeKey(last) : "",
               lastTextLen: last
-                ? norm(last.textContent || "").length : 0
+                ? nodeTextLenCapped(last, 262144) : 0
             };
           }
           function assistantEvidence() {
@@ -1646,14 +1738,15 @@ enum InjectedScripts {
               var isBase = key ? base.keys.has(key)
                 : base.nodes.has(el);
               if (!isBase) {
-                if (norm(el.textContent || "").length > 0) {
+                if (norm(nodeTextHead(el, 1024)).length > 0) {
                   return true;
                 }
                 continue;
               }
               if ((key && key === base.lastKey)
                   || el === base.last) {
-                if (norm(el.textContent || "").length
+                if (nodeTextLenCapped(
+                      el, base.lastTextLen + 21)
                     > base.lastTextLen + 20) return true;
               }
             }
@@ -1701,7 +1794,7 @@ enum InjectedScripts {
                     + '[data-message-item="true"]')) {
                 continue;
               }
-              var text = norm(nodes[i].textContent || "");
+              var text = norm(nodeTextHead(nodes[i], 4096));
               if (!text || text.length > 300) continue;
               if (!/(未确认送达|未送达|发送失败|未能发送|消息发送失败|not delivered|failed to send|message failed|couldn'?t send|could not send|send failed)/i
                     .test(text)) continue;
@@ -1944,11 +2037,28 @@ enum InjectedScripts {
               pending.composerCleared = true;
             }
           }
-          function startConfirmWatch() {
+          function startConfirmWatch(immediate) {
             if (!pending) return;
             if (pending.timer) clearInterval(pending.timer);
-            var deadline = Date.now() + CONFIRM_MS;
-            var tick = 0;
+            pending.timer = null;
+            // Hidden page: do not even arm the interval
+            // (69 freeze fix). The old watch kept waking
+            // every 700ms in a hidden page for its whole
+            // life -- a failed record never expired there.
+            // visibilitychange restarts it on visible.
+            if (document.visibilityState !== "visible") {
+              pending.tickParked = true;
+              return;
+            }
+            pending.tickParked = false;
+            // Deadline survives a hide/show park: restarting
+            // must not grant a fresh confirm window.
+            var deadline = pending.watchDeadline
+              || (Date.now() + CONFIRM_MS);
+            pending.watchDeadline = deadline;
+            // immediate (resume from hidden): first tick
+            // passes the every-fourth-tick throttles.
+            var tick = immediate ? 3 : 0;
             function tickBody() {
               if (!pending) return;
               tick++;
@@ -1976,19 +2086,17 @@ enum InjectedScripts {
                 }
                 return;
               }
-              // Hidden page: no DOM scans at all. The wall-clock
-              // deadline is re-evaluated on the first visible tick.
-              // Expired while hidden (66): a waiting record five
-              // minutes past its deadline is stale -- the send
-              // long since resolved one way or the other -- so
-              // clean it up instead of waking every 700ms in a
-              // hidden page forever. A failed record (button /
-              // parked auto-retry) is never expired here.
+              // Hidden page: stop the tick outright (69);
+              // visibilitychange restarts it on visible and
+              // expires a waiting record five minutes past
+              // its deadline there. A failed record (button
+              // / parked auto-retry) is never expired.
               if (document.visibilityState !== "visible") {
-                if (pending.state === "waiting"
-                    && Date.now() > deadline + 300000) {
-                  clearPending();
+                if (pending.timer) {
+                  clearInterval(pending.timer);
+                  pending.timer = null;
                 }
+                pending.tickParked = true;
                 return;
               }
               // Typing the next draft (or IME composition): scan at
@@ -2109,6 +2217,7 @@ enum InjectedScripts {
                   && Date.now() - pending.capturedAt
                      < 300000) {
                 deadline = Date.now() + 10000;
+                pending.watchDeadline = deadline;
               }
               if (Date.now() > deadline) {
                 // Timeout is NOT failure (68 false-positive
@@ -2322,6 +2431,8 @@ enum InjectedScripts {
               record.emptiedAt = 0;
               record.restoredSince = 0;
               record.failedAt = 0;
+              record.watchDeadline = 0;
+              record.tickParked = false;
               record.activityWentOff = false;
               record.rebound = false;
               record.provisional = isProvisionalURL(record.url);
@@ -2353,7 +2464,7 @@ enum InjectedScripts {
             if (!composer) return;
             var text = composerText(composer);
             var normText = norm(text);
-            if (!normText || normText.length > 50000) return;
+            if (!normText || text.length > 50000) return;
             // Workflow sends verify/retry in the native engine;
             // never double-manage them here.
             if (normText.indexOf("[ML-WORKFLOW]") > -1) return;
@@ -2392,6 +2503,8 @@ enum InjectedScripts {
               retrying: false,
               timer: null,
               autoTimer: null,
+              watchDeadline: 0,
+              tickParked: false,
               buttonHost: null
             };
             startConfirmWatch();
@@ -2399,8 +2512,31 @@ enum InjectedScripts {
           // An auto-retry that came due while the page was hidden
           // runs as soon as the page is visible again.
           document.addEventListener("visibilitychange", function () {
-            if (document.visibilityState !== "visible") return;
-            if (pending && pending.autoRetryDue
+            if (document.visibilityState !== "visible") {
+              // Stop the tick while hidden (69); restarted
+              // below on return to visible.
+              if (pending && pending.timer) {
+                clearInterval(pending.timer);
+                pending.timer = null;
+                pending.tickParked = true;
+              }
+              return;
+            }
+            if (!pending) return;
+            // Expired while hidden: a waiting record five
+            // minutes past its deadline is stale -- the
+            // send long since resolved one way or the
+            // other. A failed record is never expired here.
+            if (pending.state === "waiting"
+                && pending.watchDeadline
+                && Date.now() > pending.watchDeadline + 300000) {
+              clearPending();
+              return;
+            }
+            if (pending.tickParked && !pending.timer) {
+              startConfirmWatch(true);
+            }
+            if (pending.autoRetryDue
                 && pending.state === "failed") {
               pending.autoRetryDue = false;
               retry(true);
@@ -2533,6 +2669,9 @@ enum InjectedScripts {
         firstSeen: new WeakMap(),
         composing: false,
         lastScanAt: 0,
+        lastMutationCheckAt: 0,
+        mutationPendingNodes: null,
+        mutationThrottleTimer: null,
         lastEditingScanAt: 0,
         lastInputAt: 0,
         labelCache: null,
@@ -2596,7 +2735,11 @@ enum InjectedScripts {
         if (state.labelCache && state.labelCache.has(el)) {
           return state.labelCache.get(el);
         }
-        var text = (el.textContent || "").trim();
+        // Bounded head, never whole textContent: labels
+        // over 80 chars are rejected downstream anyway,
+        // and a button wrapping a huge subtree must not
+        // materialise it per scan. textHead is hoisted.
+        var text = textHead(el, 256, 50).trim();
         if (!text) text = (el.getAttribute("aria-label") || "").trim();
         // Normalize curly apostrophes ("Don’t allow") and
         // hyphen/underscore separators ("allow-once") for matching.
@@ -2638,10 +2781,15 @@ enum InjectedScripts {
           return state.contextCache.get(node);
         }
         var result = null;
-        if ((node.textContent || "").length <= 6000) {
+        // Bounded size proof before innerText: summing
+        // text-node lengths (capped, at most 1000 nodes)
+        // never materialises the subtree, unlike reading
+        // node.textContent just to measure it. Unknown /
+        // over-cap ancestors are not single cards.
+        if (textLengthCapped(node, 6000, 1000) <= 6000) {
           var text = (node.innerText || "").replace(/\\s+/g, " ").trim();
-          var buttons = node.querySelectorAll('button, [role="button"], [role="menuitem"]');
-          for (var i = 0; i < buttons.length && i < 500; i++) {
+          var buttons = collectButtonsBounded(node, 80, 80);
+          for (var i = 0; i < buttons.length; i++) {
             var label = labelOf(buttons[i]);
             if (label) text = text.split(label).join(" ");
           }
@@ -2653,8 +2801,8 @@ enum InjectedScripts {
       }
 
       function hasStrongDenyCounterpart(node, el) {
-        var buttons = node.querySelectorAll('button, [role="button"], [role="menuitem"]');
-        for (var i = 0; i < buttons.length && i < 500; i++) {
+        var buttons = collectButtonsBounded(node, 80, 80);
+        for (var i = 0; i < buttons.length; i++) {
           if (buttons[i] === el) continue;
           // Label before visibility, same as candidates().
           if (STRONG_DENY.test(labelOf(buttons[i])) &&
@@ -2703,7 +2851,7 @@ enum InjectedScripts {
             // qualify (any payment/settings dialog has them).
             if (best !== null) break;
             if (attrContext(node)) {
-              var head = (node.textContent || "").substring(0, 2500);
+              var head = textHead(node, 2500, 80);
               if (CONTEXT_TEXT.test(head) &&
                   !EXCLUDE_CONTEXT.test(head)) {
                 return { text: head, risk: riskOf(head), viaMenu: false };
@@ -2920,7 +3068,8 @@ enum InjectedScripts {
       // nodes -- the scale check happens before any large
       // string exists. A card-sized subtree carries its copy
       // and label well within the head.
-      function textHead(node, cap) {
+      function textHead(node, cap, maxNodes) {
+        if (!node) return "";
         if (node.nodeType === 3) {
           return (node.nodeValue || "").substring(0, cap);
         }
@@ -2929,12 +3078,70 @@ enum InjectedScripts {
           node, NodeFilter.SHOW_TEXT
         );
         var visited = 0;
+        var limit = maxNodes || 50;
         var current;
         while ((current = walker.nextNode()) !== null
-               && visited < 50 && out.length < cap) {
+               && visited < limit && out.length < cap) {
           visited += 1;
           out += (current.nodeValue || "")
             .substring(0, cap - out.length);
+        }
+        return out;
+      }
+      // Total text length up to `cap` (cap + 1 when over
+      // or when more than maxNodes text nodes would have
+      // to be walked to prove it), without materialising
+      // any string.
+      function textLengthCapped(node, cap, maxNodes) {
+        if (!node) return cap + 1;
+        if (node.nodeType === 3) {
+          return Math.min(
+            (node.nodeValue || "").length, cap + 1);
+        }
+        var walker = document.createTreeWalker(
+          node, NodeFilter.SHOW_TEXT
+        );
+        var total = 0;
+        var visited = 0;
+        var current;
+        while ((current = walker.nextNode()) !== null) {
+          visited += 1;
+          if (visited > maxNodes) return cap + 1;
+          total += (current.nodeValue || "").length;
+          if (total > cap) return cap + 1;
+        }
+        return total;
+      }
+      // Buttons under `root` via explicit DFS with a
+      // visited-element budget (`cap`), never an
+      // unbounded querySelectorAll over the subtree.
+      // Children are pushed only up to the remaining
+      // allowance, first children first, so a wide node
+      // cannot grow the stack past the budget.
+      function collectButtonsBounded(root, cap, maxOut) {
+        var out = [];
+        var outCap = maxOut || 20;
+        var stack = [root];
+        var visited = 0;
+        while (stack.length && visited < cap
+               && out.length < outCap) {
+          var el = stack.pop();
+          visited += 1;
+          if (!el || el.nodeType !== 1) continue;
+          var role = el.getAttribute
+            && el.getAttribute("role");
+          if (el.tagName === "BUTTON" || role === "button"
+              || role === "menuitem") {
+            out.push(el);
+          }
+          var kids = el.children;
+          if (kids) {
+            var take = Math.min(
+              kids.length, cap - visited - stack.length);
+            for (var i = take - 1; i >= 0; i--) {
+              stack.push(kids[i]);
+            }
+          }
         }
         return out;
       }
@@ -2942,19 +3149,27 @@ enum InjectedScripts {
         // Total budget across the whole batch (57 P1-14):
         // per-record caps alone allowed 1000 records x 1000
         // added nodes, each with a 4000-char text walk, in
-        // one mutation callback during streaming. 600 nodes
-        // examined total; an approval card re-fires on its
-        // own mutations and the 30s interval backstops.
-        // Narrowed gate (68 audit P2): 150 nodes, and only
-        // an approval LABEL (button/aria) or card copy in a
-        // short head arms a scan -- streamed prose mentioning
-        // "permission/review" no longer wakes it.
+        // one mutation callback during streaming.
+        // Bounded subtree (69 freeze fix): the old check
+        // ran querySelectorAll('button') over each added
+        // node's WHOLE subtree -- a streamed message node
+        // made it scan thousands of descendants just to
+        // read the first 20 buttons, on every batch. Now
+        // only the node itself plus a bounded DFS (at most
+        // 40 elements per added node, 150 per batch, at
+        // most 8 buttons) is examined, button labels come
+        // from a bounded text head, and children are only
+        // pushed up to the remaining visit allowance, so a
+        // huge added subtree costs O(budget), never
+        // O(subtree). An approval card is card-sized and
+        // its button sits well inside the allowance; the
+        // 30s interval backstops anything missed.
         var budget = 150;
-        for (var i = 0; i < records.length && budget > 0; i++) {
+        for (var i = 0; i < records.length && i < 500
+             && budget > 0; i++) {
           var added = records[i].addedNodes;
           if (!added) continue;
           for (var j = 0; j < added.length && budget > 0; j++) {
-            budget -= 1;
             var node = added[j];
             if (node.nodeType === 1) {
               var label = node.getAttribute
@@ -2962,30 +3177,54 @@ enum InjectedScripts {
               if (label && MUTATION_KEYWORDS.test(label)) {
                 return true;
               }
-              // A real approval card carries a button whose
-              // label is allow/approve/review vocabulary.
-              if (node.querySelectorAll) {
-                var btns = node.querySelectorAll(
-                  'button, [role="button"]');
-                for (var b = 0;
-                     b < btns.length && b < 20; b++) {
-                  var bl = (btns[b].getAttribute
-                      && btns[b].getAttribute("aria-label")
-                      || btns[b].textContent || "")
+              var stack = [node];
+              var visited = 0;
+              var buttonsChecked = 0;
+              while (stack.length > 0 && visited < 40
+                     && budget > 0 && buttonsChecked < 8) {
+                var el = stack.pop();
+                visited += 1;
+                budget -= 1;
+                var role = el.getAttribute
+                  && el.getAttribute("role");
+                if (el.tagName === "BUTTON"
+                    || role === "button") {
+                  buttonsChecked += 1;
+                  var bl = (el.getAttribute("aria-label")
+                      || textHead(el, 64) || "")
                     .replace(/\\s+/g, " ").trim();
                   if (bl.length <= 40
                       && MUTATION_KEYWORDS.test(bl)) {
                     return true;
                   }
+                  continue;
+                }
+                var children = el.children;
+                if (children) {
+                  // First `take` children, pushed reversed so
+                  // they pop in document order: capping the
+                  // push loop at stack.length < 40 instead
+                  // kept only the LAST children of a wide
+                  // node and never examined its head, where
+                  // an approval button actually sits.
+                  var take = Math.min(
+                    children.length, 40 - stack.length);
+                  for (var c = take - 1; c >= 0; c--) {
+                    stack.push(children[c]);
+                  }
                 }
               }
-              var role = node.getAttribute
+              var nodeRole = node.getAttribute
                 && node.getAttribute("role");
-              if (role !== "dialog" && role !== "alertdialog") {
+              if (nodeRole !== "dialog"
+                  && nodeRole !== "alertdialog") {
                 continue;
               }
             } else if (node.nodeType !== 3) {
+              budget -= 1;
               continue;
+            } else {
+              budget -= 1;
             }
             var text = textHead(node, 800);
             if (text && MUTATION_KEYWORDS.test(text)) {
@@ -2998,6 +3237,50 @@ enum InjectedScripts {
 
       state.mutationHandler = function (records) {
         if (state.paused || document.hidden) return;
+        // Throttle (69 freeze fix): streaming delivers a
+        // mutation batch per token; running the relevance
+        // check on every batch kept the main thread busy
+        // for the whole reply. Check at most once a
+        // second; batches inside the window are retained
+        // (added nodes only, capped at the check's own
+        // 150 budget) and checked once when the window
+        // ends, so a card arriving mid-window is delayed
+        // by at most ~1s, never dropped to the 30s
+        // interval.
+        var now = Date.now();
+        var wait = state.lastMutationCheckAt + 1000 - now;
+        if (wait > 0) {
+          if (!state.mutationPendingNodes) {
+            state.mutationPendingNodes = [];
+          }
+          var pendingNodes = state.mutationPendingNodes;
+          for (var i = 0; i < records.length
+               && pendingNodes.length < 150; i++) {
+            var added = records[i].addedNodes;
+            if (!added) continue;
+            for (var j = 0; j < added.length
+                 && pendingNodes.length < 150; j++) {
+              pendingNodes.push(added[j]);
+            }
+          }
+          if (!state.mutationThrottleTimer) {
+            state.mutationThrottleTimer = setTimeout(
+              function () {
+                state.mutationThrottleTimer = null;
+                var nodes = state.mutationPendingNodes;
+                state.mutationPendingNodes = null;
+                if (state.paused || document.hidden
+                    || !nodes || !nodes.length) return;
+                state.lastMutationCheckAt = Date.now();
+                if (mutationRelevant(
+                      [{ addedNodes: nodes }])) {
+                  schedule();
+                }
+              }, wait);
+          }
+          return;
+        }
+        state.lastMutationCheckAt = now;
         if (mutationRelevant(records)) schedule();
       };
       // Shared hub when present (one document observer for
@@ -3033,6 +3316,11 @@ enum InjectedScripts {
         state.observing = false;
         if (state.timer) { clearInterval(state.timer); state.timer = null; }
         if (state.debounce) { clearTimeout(state.debounce); state.debounce = null; }
+        if (state.mutationThrottleTimer) {
+          clearTimeout(state.mutationThrottleTimer);
+          state.mutationThrottleTimer = null;
+        }
+        state.mutationPendingNodes = null;
       };
       state.resume = function () {
         state.paused = false;
@@ -3116,6 +3404,10 @@ enum InjectedScripts {
       state.observing = false;
       if (state.timer) clearInterval(state.timer);
       if (state.debounce) clearTimeout(state.debounce);
+      if (state.mutationThrottleTimer) {
+        clearTimeout(state.mutationThrottleTimer);
+      }
+      state.mutationPendingNodes = null;
       try { if (state.compositionStart) document.removeEventListener("compositionstart", state.compositionStart, true); } catch (e) {}
       try { if (state.compositionEnd) document.removeEventListener("compositionend", state.compositionEnd, true); } catch (e) {}
       try { if (state.inputHandler) document.removeEventListener("input", state.inputHandler, true); } catch (e) {}
@@ -3144,6 +3436,11 @@ enum InjectedScripts {
         debounce: null,
         pushTimer: null,
         lastPushedStatus: null,
+        lastPushAt: 0,
+        statusAt: 0,
+        statusValue: null,
+        snapshotAt: 0,
+        snapshotJSON: null,
         originalFetch: window.fetch,
         originalEventSource: window.EventSource
       };
@@ -3153,15 +3450,21 @@ enum InjectedScripts {
         schedulePush();
       }
       // P2-2 event push: fetch/EventSource/send activity
-      // debounces (1.2s) into one snapshot read; only a status
+      // debounces (1.2s) into one snapshot read, throttled
+      // to at most one DOM snapshot per 5s (69 freeze fix:
+      // EventSource messages touch() per token, and the
+      // snapshot scans up to 500 buttons); only a status
       // CHANGE crosses to native, so streaming traffic does not
       // become a message stream. Native polling remains as a
       // low-frequency fallback (waiting-approval can appear
       // with no fetch activity at all).
       function schedulePush() {
         if (state.pushTimer || !state.running) return;
+        var delay = Math.max(
+          1200, state.lastPushAt + 5000 - Date.now());
         state.pushTimer = setTimeout(function () {
           state.pushTimer = null;
+          state.lastPushAt = Date.now();
           try {
             if (!window.__mlTaskProbeSnapshot) return;
             var json = window.__mlTaskProbeSnapshot();
@@ -3173,7 +3476,7 @@ enum InjectedScripts {
               window.webkit.messageHandlers.mlTaskBoard.postMessage(json);
             }
           } catch (e) {}
-        }, 1200);
+        }, delay);
       }
       try {
         if (typeof state.originalFetch === "function") {
@@ -3234,10 +3537,33 @@ enum InjectedScripts {
       } catch (e) {}
       function labelOf(el) {
         if (!el) return "";
-        // textContent, not innerText: this runs for every button
-        // on every task-board poll and must not force reflow.
-        var text = (el.textContent || "").trim();
-        if (!text) text = (el.getAttribute && el.getAttribute("aria-label") || "").trim();
+        // Bounded text-node head, not textContent /
+        // innerText: this runs for up to 500 buttons per
+        // status read, labels over 80 chars are skipped
+        // anyway, and a button wrapping a huge subtree
+        // must not materialise it (or force reflow).
+        var text = "";
+        try {
+          var walker = document.createTreeWalker(
+            el, NodeFilter.SHOW_TEXT);
+          var visited = 0;
+          var node;
+          while (text.length < 256 && visited < 50
+                 && (node = walker.nextNode()) !== null) {
+            visited += 1;
+            text += (node.nodeValue || "")
+              .substring(0, 256 - text.length);
+          }
+        } catch (e) {}
+        text = text.trim();
+        // Aria fallback also when the visible head is
+        // too long to be a label at all (icon + caption
+        // buttons): status detection only, no tapping.
+        if (!text || text.length > 80) {
+          var aria = (el.getAttribute
+            && el.getAttribute("aria-label") || "").trim();
+          if (aria) text = aria;
+        }
         return text.replace(/\\s+/g, " ");
       }
       function isVisible(el) {
@@ -3264,32 +3590,61 @@ enum InjectedScripts {
       // batch on every probed account just to stamp
       // lastActivityAt, which no native consumer reads. Fetch /
       // EventSource / send-click touches remain.
-      window.__mlTaskProbeSnapshot = function () {
+      // Status-only read for the workflow gate (every
+      // ~3 s): buttons / aria-busy / composer only, no
+      // message summary, title or URL. 800 ms cache
+      // shared with the snapshot below, so overlapping
+      // pollers never rescan back to back.
+      function computeStatus() {
+        var buttons = document.querySelectorAll('button, [role="button"]');
+        var waiting = false;
+        var runningMarker = false;
+        for (var i = 0; i < buttons.length && i < 500; i++) {
+          if (waiting && runningMarker) break;
+          var button = buttons[i];
+          var label = labelOf(button);
+          if (!label || label.length > 80) continue;
+          var isPermission = /(allow|approve|deny|reject|review|允许|批准|拒绝|审核)/i.test(label);
+          var isStop = /^(stop|停止|停止生成|stop generating)$/i.test(label);
+          if (!isPermission && !isStop) continue;
+          if (!isVisible(button)) continue;
+          if (isPermission) waiting = true;
+          if (isStop) runningMarker = true;
+        }
+        if (!runningMarker) {
+          var busy = document.querySelector('[aria-busy="true"], [role="progressbar"]');
+          if (busy && isVisible(busy)) runningMarker = true;
+        }
+        var composer = document.querySelector('textarea, [contenteditable="true"], [role="textbox"]');
+        if (waiting) return "waitingApproval";
+        if (runningMarker || state.inFlight > 0 || state.eventSources > 0) return "running";
+        if (composer && isVisible(composer)) return "idle";
+        return "unknown";
+      }
+      window.__mlTaskProbeStatus = function () {
+        if (!state.running) return "unknown";
+        var now = Date.now();
+        if (state.statusValue
+            && now - state.statusAt < 800) {
+          return state.statusValue;
+        }
+        var status;
         try {
-          var buttons = document.querySelectorAll('button, [role="button"]');
-          var waiting = false;
-          var runningMarker = false;
-          for (var i = 0; i < buttons.length && i < 500; i++) {
-            if (waiting && runningMarker) break;
-            var button = buttons[i];
-            var label = labelOf(button);
-            if (!label || label.length > 80) continue;
-            var isPermission = /(allow|approve|deny|reject|review|允许|批准|拒绝|审核)/i.test(label);
-            var isStop = /^(stop|停止|停止生成|stop generating)$/i.test(label);
-            if (!isPermission && !isStop) continue;
-            if (!isVisible(button)) continue;
-            if (isPermission) waiting = true;
-            if (isStop) runningMarker = true;
-          }
-          if (!runningMarker) {
-            var busy = document.querySelector('[aria-busy="true"], [role="progressbar"]');
-            if (busy && isVisible(busy)) runningMarker = true;
-          }
-          var composer = document.querySelector('textarea, [contenteditable="true"], [role="textbox"]');
-          var status = "unknown";
-          if (waiting) status = "waitingApproval";
-          else if (runningMarker || state.inFlight > 0 || state.eventSources > 0) status = "running";
-          else if (composer && isVisible(composer)) status = "idle";
+          status = computeStatus();
+        } catch (e) {
+          status = "unknown";
+        }
+        state.statusAt = now;
+        state.statusValue = status;
+        return status;
+      };
+      window.__mlTaskProbeSnapshot = function (force) {
+        if (!force && state.snapshotJSON
+            && Date.now() - state.snapshotAt < 800) {
+          return state.snapshotJSON;
+        }
+        try {
+          var status = window.__mlTaskProbeStatus();
           var summary = "";
           try {
             var messages = document.querySelectorAll('[data-message-item="true"], [data-testid*="message" i]');
@@ -3320,7 +3675,7 @@ enum InjectedScripts {
           // Length-capped in the page, before crossing to native:
           // title/url are display strings, never worth an
           // unbounded payload per account per poll.
-          return JSON.stringify({
+          var json = JSON.stringify({
             status: status,
             title: (document.title || "").substring(0, 160),
             url: (location.href || "").substring(0, 2048),
@@ -3328,6 +3683,9 @@ enum InjectedScripts {
             lastActivityAt: state.lastActivityAt,
             lastSendAt: state.lastSendAt
           });
+          state.snapshotAt = Date.now();
+          state.snapshotJSON = json;
+          return json;
         } catch (e) {
           return JSON.stringify({
             status: "unknown",
@@ -3353,6 +3711,7 @@ enum InjectedScripts {
       try { if (state.originalEventSource) window.EventSource = state.originalEventSource; } catch (e) {}
       window.__mlTaskProbe = null;
       window.__mlTaskProbeSnapshot = null;
+      window.__mlTaskProbeStatus = null;
     })();
     """
 
@@ -3832,16 +4191,19 @@ enum InjectedScripts {
         """
         var host = (location.hostname || "").toLowerCase();
         if (host !== "muse.ai" && !host.endsWith(".muse.ai")) return "{}";
+        var timer = null;
         try {
           var controller = new AbortController();
-          var timer = setTimeout(function () { controller.abort(); }, 10000);
+          // Armed until blob/arrayBuffer finish: clearing
+          // at headers let a slow-drip body hang past
+          // the 10 s bound (outer native cap is 30 s).
+          timer = setTimeout(function () { controller.abort(); }, 10000);
           var response = await fetch(\(jsStringLiteral(urlString)), {
             method: "GET",
             credentials: "include",
             headers: { "Accept": "image/*" },
             signal: controller.signal
           });
-          clearTimeout(timer);
           if (!response.ok) return "{}";
           var blob = await response.blob();
           if (!blob || blob.size === 0 || blob.size > 5000000) return "{}";
@@ -3861,6 +4223,8 @@ enum InjectedScripts {
           });
         } catch (err) {
           return "{}";
+        } finally {
+          if (timer !== null) clearTimeout(timer);
         }
         """
     }
@@ -3871,7 +4235,9 @@ enum InjectedScripts {
     /// cleanEmail / cleanPhone / identityFromValue plus the
     /// bounded JSON walk, interpolated into every identity
     /// script below (the diagnostic gets it via
-    /// identityExtendedProbeHelperScript). walkJSON takes the
+    /// identityExtendedProbeHelperScript). forEachEmailMatch
+    /// is the one email scanner: "@"-window prefilter, never
+    /// a whole-blob regex. walkJSON takes the
     /// caller's key predicate: each probe keeps its own
     /// KEY_HINT / KEY_SKIP, deliberately not unified -- the
     /// anchored embedded-JSON hint and the loose API hint
@@ -3889,6 +4255,11 @@ enum InjectedScripts {
       var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
       return function (value) {
         if (typeof value !== "string") return null;
+        // Pre-check before trim: a valid address is
+        // <=128 chars, so anything past 300 (allowing
+        // surrounding whitespace) can never clean --
+        // and trim() on a huge pasted string copies it.
+        if (value.length < 5 || value.length > 300) return null;
         var text = value.trim();
         if (text.length < 5 || text.length > 128) return null;
         if (!EMAIL_FULL.test(text)) return null;
@@ -3903,6 +4274,7 @@ enum InjectedScripts {
     })();
     function cleanPhone(value) {
       if (typeof value !== "string") return null;
+      if (value.length < 7 || value.length > 64) return null;
       var text = value.trim().replace(/[\\s().-]/g, "");
       if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
         return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
@@ -3917,22 +4289,103 @@ enum InjectedScripts {
       if (phone) return { identity: phone, kind: "phone" };
       return null;
     }
+    // Email scan via "@" windows (69 freeze fix): running
+    // an email regex over a whole blob backtracks
+    // quadratically on long alphanumeric runs whose "@"
+    // has no valid domain (script/HTML/RSC payloads are
+    // full of them). Only a bounded window around each
+    // "@" is regexed, anchored at the local-part run
+    // start, so each "@" costs O(window). A match longer
+    // than the window is still reported (cleanEmail's
+    // 128 cap rejects it) and still advances the resume
+    // point past its domain run, mirroring global-regex
+    // consumption so an overlapping neighbour address is
+    // not double-counted. visit(matchText, matchIndex);
+    // return false from visit to stop. At most 20000 "@"
+    // signs are examined per call (one-shot probe budget;
+    // each costs O(window), never O(blob)).
+    function forEachEmailMatch(text, visit) {
+      if (!text) return;
+      var EMAIL_WINDOW =
+        /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/;
+      var LOCAL_CHAR = /[A-Za-z0-9._%+-]/;
+      var DOMAIN_CHAR = /[A-Za-z0-9.-]/;
+      var resumeFrom = 0;
+      var guard = 0;
+      var at = text.indexOf("@");
+      while (at !== -1) {
+        guard += 1;
+        if (guard > 20000) break;
+        var nextAt = text.indexOf("@", at + 1);
+        if (at > resumeFrom) {
+          var floor = Math.max(resumeFrom, at - 160);
+          var start = at;
+          while (start > floor
+                 && LOCAL_CHAR.test(text.charAt(start - 1))) {
+            start -= 1;
+          }
+          if (start < at) {
+            var windowEnd = Math.min(text.length, at + 161);
+            var match = EMAIL_WINDOW.exec(
+              text.substring(start, windowEnd));
+            if (match) {
+              var matchEnd = start + match[0].length;
+              resumeFrom = matchEnd;
+              if (matchEnd >= windowEnd
+                  && windowEnd < text.length) {
+                while (resumeFrom < text.length
+                       && DOMAIN_CHAR.test(
+                            text.charAt(resumeFrom))) {
+                  resumeFrom += 1;
+                }
+              }
+              if (visit(match[0], start) === false) return;
+            }
+          }
+        }
+        at = nextAt;
+      }
+    }
+    function emailMatches(text, cap) {
+      var out = [];
+      forEachEmailMatch(text, function (matchText) {
+        out.push(matchText);
+        return out.length < (cap || 500);
+      });
+      return out;
+    }
     function walkJSON(root, acceptKey) {
-      var budget = 20000;
-      var stack = [{ value: root, depth: 0 }];
-      while (stack.length > 0 && budget > 0) {
-        var item = stack.pop();
+      // Budget deducted on PUSH: the old pop-side
+      // budget let one huge array/object push millions
+      // of stack entries before any pop checked it.
+      // 8000 nodes / depth 10 / 200 keys per object /
+      // 2000 stack entries bound the whole walk; a
+      // stack-full skip does not consume budget and
+      // does not stop sibling key checks.
+      var budget = 8000;
+      var stack = [];
+      function pushItem(value, depth) {
+        if (budget <= 0) return false;
+        if (stack.length >= 2000) return true;
         budget -= 1;
+        stack.push({ value: value, depth: depth });
+        return true;
+      }
+      pushItem(root, 0);
+      while (stack.length > 0) {
+        var item = stack.pop();
         var value = item.value;
-        if (!value || typeof value !== "object" || item.depth > 12) continue;
+        if (!value || typeof value !== "object" || item.depth > 10) continue;
         if (Array.isArray(value)) {
-          for (var i = value.length - 1; i >= 0; i--) {
-            stack.push({ value: value[i], depth: item.depth + 1 });
+          var limit = Math.min(value.length, budget);
+          for (var i = limit - 1; i >= 0; i--) {
+            if (!pushItem(value[i], item.depth + 1)) break;
           }
           continue;
         }
         var keys = Object.keys(value);
-        for (var k = 0; k < keys.length && k < 1000; k++) {
+        var keyLimit = Math.min(keys.length, 200);
+        for (var k = 0; k < keyLimit; k++) {
           var key = keys[k];
           var child = value[key];
           if (typeof child === "string" && acceptKey(key)) {
@@ -3940,7 +4393,7 @@ enum InjectedScripts {
             if (found) return found;
           }
           if (child && typeof child === "object") {
-            stack.push({ value: child, depth: item.depth + 1 });
+            if (!pushItem(child, item.depth + 1)) break;
           }
         }
       }
@@ -3968,7 +4421,6 @@ enum InjectedScripts {
       try {
         if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "{}";
 
-        var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
         \(identityCleanHelperScript)
 
         // Walk parsed JSON looking at identity-shaped keys only, so
@@ -4064,7 +4516,7 @@ enum InjectedScripts {
         function scanText(text) {
           if (!text || scanned > 30000) return;
           scanned += text.length;
-          var emails = text.match(EMAIL_SCAN) || [];
+          var emails = emailMatches(text, 200);
           for (var i = 0; i < emails.length && i < 200; i++) {
             var email = cleanEmail(emails[i]);
             if (email) tally(emailCounts, emailOrder, email);
@@ -4137,7 +4589,7 @@ enum InjectedScripts {
             var text = textNode.nodeValue || "";
             if (!text.trim()) continue;
             charCount += text.length;
-            var found = text.match(EMAIL_SCAN) || [];
+            var found = emailMatches(text, 500);
             for (var f = 0; f < found.length && f < 500; f++) {
               var cleaned = cleanEmail(found[f]);
               if (cleaned) tally(fullEmails, fullEmailOrder, cleaned);
@@ -4209,56 +4661,32 @@ enum InjectedScripts {
       if (!text) return;
       var contextHint = /(e-?mail|phone|mobile|telephone|user|account|profile|viewer|identity|login)/i;
       var strongKey = /\\\\?"(e-?mail(_?address)?|phone(_?number)?|mobile(_?number)?|telephone|user_?name|login|account|identifier)\\\\?"\\s*[:=]\\s*\\\\?"?\\s*$/i;
-      var emailPattern = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
       var phoneScan = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
       var match;
       var guard = 0;
-      // Scan windows around "@" instead of running the email regex
-      // over the whole blob: a 370KB SPA shell full of long
-      // alphanumeric runs would otherwise backtrack badly.
-      var atIndex = text.indexOf("@");
-      while (atIndex !== -1) {
-        guard += 1;
-        if (guard > 3000) break;
-        var windowStart = Math.max(0, atIndex - 128);
-        var windowText = text.substring(
-          windowStart, Math.min(text.length, atIndex + 128)
-        );
-        var currentAt = atIndex;
-        atIndex = text.indexOf("@", atIndex + 1);
-        // Pick the match that contains this "@", not a neighbour's.
-        match = null;
-        var matchIndex = -1;
-        emailPattern.lastIndex = 0;
-        var windowMatch;
-        while ((windowMatch = emailPattern.exec(windowText)) !== null) {
-          var candidateIndex = windowStart + windowMatch.index;
-          if (currentAt >= candidateIndex
-              && currentAt < candidateIndex + windowMatch[0].length) {
-            match = windowMatch;
-            matchIndex = candidateIndex;
-            break;
-          }
-        }
-        if (!match) continue;
-        var email = mlCleanEmail(match[0]);
-        if (!email) continue;
+      // "@"-window email scan (see forEachEmailMatch in
+      // the shared helper): never regex the whole blob.
+      forEachEmailMatch(text, function (matchText, matchIndex) {
+        var email = mlCleanEmail(matchText);
+        if (!email) return;
         sink.emailHits += 1;
         var from = Math.max(0, matchIndex - 120);
-        var to = Math.min(text.length, matchIndex + match[0].length + 120);
+        var to = Math.min(
+          text.length, matchIndex + matchText.length + 120);
         var hintMatch = contextHint.exec(text.substring(from, to));
-        if (!hintMatch) continue;
+        if (!hintMatch) return;
         var word = hintMatch[1].toLowerCase();
         if (sink.hints.indexOf(word) === -1 && sink.hints.length < 12) {
           sink.hints.push(word);
         }
-        var prefix = text.substring(Math.max(0, matchIndex - 64), matchIndex);
+        var prefix = text.substring(
+          Math.max(0, matchIndex - 64), matchIndex);
         var strong = strongKey.test(prefix);
         mlRecordTextCandidate(
           sink, email, "email",
           baseScore + 2 + (strong ? 4 : 0), true, strong
         );
-      }
+      });
       guard = 0;
       while (/\\d/.test(text) && (match = phoneScan.exec(text)) !== null) {
         guard += 1;
@@ -4312,7 +4740,14 @@ enum InjectedScripts {
       ];
       var sink = mlNewTextSink();
       var pages = [];
+      // 12 s total across all paths (outer native cap
+      // is 15 s): per-path 2.5 s alone summed to the
+      // outer cap, so the last paths -- and any
+      // identity already found -- were killed with it.
+      var pageDeadline = Date.now() + 12000;
       for (var p = 0; p < paths.length && p < 200; p++) {
+        var left = pageDeadline - Date.now();
+        if (left <= 100) break;
         var entry = {
           path: paths[p], status: 0, size: 0, type: "none",
           finalPath: "", emailHits: 0, phoneHits: 0,
@@ -4321,7 +4756,9 @@ enum InjectedScripts {
         var timer = null;
         try {
           var controller = new AbortController();
-          timer = setTimeout(function () { controller.abort(); }, 2500);
+          timer = setTimeout(
+            function () { controller.abort(); },
+            Math.min(2500, left));
           var response = await fetch(paths[p], {
             method: "GET",
             credentials: "include",
@@ -4373,6 +4810,8 @@ enum InjectedScripts {
         } catch (err) {
           entry.skipped = entry.skipped || "error";
         }
+        // Cleared only after the body read above (or its
+        // error): the abort deadline covers both (69).
         if (timer !== null) clearTimeout(timer);
         pages.push(entry);
       }
@@ -4398,26 +4837,38 @@ enum InjectedScripts {
       var strictKey = /^(e-?mail(_?address)?|mail|phone(_?number)?|mobile(_?number)?|telephone|tel|account|user_?name|login|identifier)$/i;
       var broadKey = /(user|account|profile|auth|session|identity|viewer|current|settings)/i;
       var skipKey = /(verified|count|token|password|secret|uuid|_id$|^id$)/i;
-      var budget = 20000;
+      // Budget deducted on push, as in walkJSON: a
+      // wide record must not grow the stack unboundedly
+      // before the pop side notices. 10000 nodes /
+      // 200 keys / 2000 stack entries.
+      var budget = 10000;
       var seen = (typeof WeakSet === "function") ? new WeakSet() : null;
-      var stack = [{ value: root, depth: 0, key: "" }];
-      while (stack.length > 0 && budget > 0) {
-        var item = stack.pop();
+      var stack = [];
+      function pushItem(value, depth, key) {
+        if (budget <= 0) return false;
+        if (stack.length >= 2000) return true;
         budget -= 1;
+        stack.push({ value: value, depth: depth, key: key });
+        return true;
+      }
+      pushItem(root, 0, "");
+      while (stack.length > 0) {
+        var item = stack.pop();
         var value = item.value;
         if (typeof value === "string") {
           if (item.key && strictKey.test(item.key) && !skipKey.test(item.key)) {
             var direct = mlIdentityFromValue(value);
             if (direct) return direct;
           }
-          var trimmed = value.trim();
+          // Length pre-check before trim copies a
+          // huge record string.
+          var trimmed = value.length <= 200000
+            ? value.trim() : "";
           if (trimmed.length > 1 && trimmed.length <= 200000
               && (trimmed.charAt(0) === "{" || trimmed.charAt(0) === "[")
               && (!item.key || broadKey.test(item.key))) {
             try {
-              stack.push({
-                value: JSON.parse(trimmed), depth: item.depth + 1, key: ""
-              });
+              pushItem(JSON.parse(trimmed), item.depth + 1, "");
             } catch (err) {}
           }
           continue;
@@ -4434,13 +4885,13 @@ enum InjectedScripts {
         if (Array.isArray(value)) {
           var limit = Math.min(value.length, 200);
           for (var i = limit - 1; i >= 0; i--) {
-            stack.push({ value: value[i], depth: item.depth + 1, key: item.key });
+            if (!pushItem(value[i], item.depth + 1, item.key)) break;
           }
           continue;
         }
         var keys;
-        try { keys = Object.keys(value).slice(0, 300); } catch (err) { continue; }
-        for (var k = Math.min(keys.length, 1000) - 1; k >= 0; k--) {
+        try { keys = Object.keys(value).slice(0, 200); } catch (err) { continue; }
+        for (var k = keys.length - 1; k >= 0; k--) {
           var key = keys[k];
           var child;
           try { child = value[key]; } catch (err) { continue; }
@@ -4450,7 +4901,7 @@ enum InjectedScripts {
             if (found) return found;
           }
           if (child && (typeof child === "object" || typeof child === "string")) {
-            stack.push({ value: child, depth: item.depth + 1, key: key });
+            pushItem(child, item.depth + 1, key);
           }
         }
       }
@@ -4617,16 +5068,20 @@ enum InjectedScripts {
       "/api/subscription", "/api/billing", "/api/auth/whoami"
     ];
     for (var e = 0; e < endpoints.length && e < 50; e++) {
+      var timer = null;
       try {
         var controller = new AbortController();
-        var timer = setTimeout(function () { controller.abort(); }, 1500);
+        timer = setTimeout(function () { controller.abort(); }, 1500);
         var response = await fetch(endpoints[e], {
           method: "GET",
           credentials: "include",
           headers: { "Accept": "application/json" },
           signal: controller.signal
         });
-        clearTimeout(timer);
+        // Abort timer stays armed until the body is read
+        // (69 freeze fix): clearing it at headers let a
+        // slow-drip body hang the probe forever. The
+        // finally below clears it on every path.
         if (!response.ok) continue;
         // SPA fallbacks answer unknown /api paths with the HTML
         // shell and HTTP 200; only a JSON content type can carry an
@@ -4649,7 +5104,10 @@ enum InjectedScripts {
             identity: hit.identity, kind: hit.kind, source: "api"
           });
         }
-      } catch (err) {}
+      } catch (err) {
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
     }
     return "{}";
     """
@@ -4736,7 +5194,6 @@ enum InjectedScripts {
           || /(^|\\.)accountscenter\\.(facebook|instagram)\\.com$/i.test(host);
         if (!isAccountCenter) return miss();
 
-        var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
         var PHONE_SCAN = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
         var CONTEXT = /(e-?mail|meta account|accounts? cent(er|re)|profile|account|邮箱|账号|帐户|账户|个人资料|个人主页)/i;
         var STRONG_KEY = /\\\\?"(e-?mail(_?address)?|phone(_?number)?|mobile(_?number)?|telephone|user_?name|login|account|identifier)\\\\?"\\s*[:=]\\s*\\\\?"?\\s*$/i;
@@ -4766,20 +5223,20 @@ enum InjectedScripts {
           var hasContext = CONTEXT.test(capped);
           var match;
           var guard = 0;
-          EMAIL_SCAN.lastIndex = 0;
-          while ((match = EMAIL_SCAN.exec(capped)) !== null) {
+          forEachEmailMatch(capped, function (matchText, matchIndex) {
             guard += 1;
-            if (guard > 500) break;
-            var email = cleanEmail(match[0]);
-            if (!email) continue;
-            var from = Math.max(0, match.index - 160);
-            var to = Math.min(capped.length, match.index + match[0].length + 160);
+            if (guard > 500) return false;
+            var email = cleanEmail(matchText);
+            if (!email) return;
+            var from = Math.max(0, matchIndex - 160);
+            var to = Math.min(
+              capped.length, matchIndex + matchText.length + 160);
             var nearContext = CONTEXT.test(capped.substring(from, to));
             consider(
               email, "email",
               baseScore + (nearContext ? 4 : (hasContext ? 1 : 0))
             );
-          }
+          });
           guard = 0;
           PHONE_SCAN.lastIndex = 0;
           while ((match = PHONE_SCAN.exec(capped)) !== null) {
@@ -4806,25 +5263,25 @@ enum InjectedScripts {
           if (!text) return;
           var match;
           var guard = 0;
-          EMAIL_SCAN.lastIndex = 0;
-          while ((match = EMAIL_SCAN.exec(text)) !== null) {
+          forEachEmailMatch(text, function (matchText, matchIndex) {
             guard += 1;
-            if (guard > 3000) break;
-            var email = cleanEmail(match[0]);
-            if (!email) continue;
+            if (guard > 3000) return false;
+            var email = cleanEmail(matchText);
+            if (!email) return;
             stats.emailHits += 1;
-            var from = Math.max(0, match.index - 120);
-            var to = Math.min(text.length, match.index + match[0].length + 120);
+            var from = Math.max(0, matchIndex - 120);
+            var to = Math.min(
+              text.length, matchIndex + matchText.length + 120);
             var score = 0;
             if (CONTEXT.test(text.substring(from, to))) {
               score = baseScore + 2;
               var prefix = text.substring(
-                Math.max(0, match.index - 64), match.index
+                Math.max(0, matchIndex - 64), matchIndex
               );
               if (STRONG_KEY.test(prefix)) score += 4;
             }
             consider(email, "email", score);
-          }
+          });
           guard = 0;
           PHONE_SCAN.lastIndex = 0;
           while ((match = PHONE_SCAN.exec(text)) !== null) {
@@ -5030,7 +5487,6 @@ enum InjectedScripts {
       try {
         if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "{}";
 
-        var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
         var PHONE_SCAN = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
         var CONTEXT_HINT = /(e-?mail|phone|mobile|telephone|user|account|profile|viewer|identity|login)/i;
         // Key-like prefix right before the value, plain or escaped
@@ -5060,20 +5516,21 @@ enum InjectedScripts {
           if (!text) return;
           var match;
           var guard = 0;
-          EMAIL_SCAN.lastIndex = 0;
-          while ((match = EMAIL_SCAN.exec(text)) !== null) {
+          forEachEmailMatch(text, function (matchText, matchIndex) {
             guard += 1;
-            if (guard > 3000) break;
-            var email = cleanEmail(match[0]);
-            if (!email) continue;
-            var from = Math.max(0, match.index - 120);
-            var to = Math.min(text.length, match.index + match[0].length + 120);
-            if (!CONTEXT_HINT.test(text.substring(from, to))) continue;
+            if (guard > 3000) return false;
+            var email = cleanEmail(matchText);
+            if (!email) return;
+            var from = Math.max(0, matchIndex - 120);
+            var to = Math.min(
+              text.length, matchIndex + matchText.length + 120);
+            if (!CONTEXT_HINT.test(text.substring(from, to))) return;
             var score = baseScore + 2;
-            var prefix = text.substring(Math.max(0, match.index - 64), match.index);
+            var prefix = text.substring(
+              Math.max(0, matchIndex - 64), matchIndex);
             if (STRONG_KEY.test(prefix)) score += 4;
             consider(email, "email", score);
-          }
+          });
           guard = 0;
           PHONE_SCAN.lastIndex = 0;
           while ((match = PHONE_SCAN.exec(text)) !== null) {
@@ -5199,7 +5656,6 @@ enum InjectedScripts {
 
     \(identityExtendedProbeHelperScript)
 
-    var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
     var PHONE_SCAN = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
     var CONTEXT_HINT = /(e-?mail|phone|mobile|telephone|user|account|profile|viewer|identity|login)/i;
     var STRONG_KEY = /\\\\?"(e-?mail(_?address)?|phone(_?number)?|mobile(_?number)?|telephone|user_?name|login|account|identifier)\\\\?"\\s*[:=]\\s*\\\\?"?\\s*$/i;
@@ -5215,15 +5671,16 @@ enum InjectedScripts {
       if (!text) return;
       var match;
       var guard = 0;
-      EMAIL_SCAN.lastIndex = 0;
-      while ((match = EMAIL_SCAN.exec(text)) !== null) {
+      forEachEmailMatch(text, function (matchText, matchIndex) {
         guard += 1;
-        if (guard > 3000) break;
-        var email = cleanEmail(match[0]);
-        if (!email) continue;
+        if (guard > 3000) return false;
+        var email = cleanEmail(matchText);
+        if (!email) return;
         sink.emailHits += 1;
-        recordCandidate(text, match, email, "email", sink);
-      }
+        recordCandidate(
+          text, { index: matchIndex, 0: matchText },
+          email, "email", sink);
+      });
       guard = 0;
       PHONE_SCAN.lastIndex = 0;
       while ((match = PHONE_SCAN.exec(text)) !== null) {
@@ -5297,7 +5754,7 @@ enum InjectedScripts {
               if (hit) report.storageIdentity = hit.identity;
             } catch (e) {}
           }
-          var found = value.match(EMAIL_SCAN) || [];
+          var found = emailMatches(value, 500);
           for (var f = 0; f < found.length && f < 500; f++) {
             var cleaned = cleanEmail(found[f]);
             if (cleaned
@@ -5385,7 +5842,7 @@ enum InjectedScripts {
         var text = (node.innerText || "").substring(
           0, report.isMetaAccountCenter ? 30000 : 8000
         );
-        var emails = text.match(EMAIL_SCAN) || [];
+        var emails = emailMatches(text, 200);
         for (var m = 0; m < emails.length && m < 200; m++) {
           var cleanedDom = cleanEmail(emails[m]);
           if (!cleanedDom || seenDom[cleanedDom]) continue;
@@ -5421,9 +5878,12 @@ enum InjectedScripts {
         path: endpoints[e], status: 0, type: "none",
         keys: [], identity: null
       };
+      var timer = null;
       try {
         var controller = new AbortController();
-        var timer = setTimeout(function () { controller.abort(); }, 1500);
+        // Armed until the body is read; cleared in the
+        // finally below on every path (69).
+        timer = setTimeout(function () { controller.abort(); }, 1500);
         var response = await fetch(endpoints[e], {
           method: "GET",
           credentials: "include",
@@ -5457,9 +5917,10 @@ enum InjectedScripts {
             } catch (err) {}
           }
         }
-        clearTimeout(timer);
       } catch (err) {
         if (!entry.status) entry.status = 0;
+      } finally {
+        if (timer !== null) clearTimeout(timer);
       }
       report.endpoints.push(entry);
     }
@@ -5514,7 +5975,7 @@ enum InjectedScripts {
               'textarea, [contenteditable="true"], [role="textbox"]'
             );
             var target = null;
-            for (var i = Math.min(candidates.length, 500) - 1; i >= 0; i--) {
+            for (var i = candidates.length - 1, iFloor = Math.max(0, candidates.length - 500); i >= iFloor; i--) {
               var el = candidates[i];
               var rects = el.getClientRects();
               if (!rects || rects.length === 0) continue;
@@ -5576,6 +6037,7 @@ enum InjectedScripts {
     (function () {
       if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "lost";
       window.__museFeedChunks = [];
+      window.__museFeedFile = null;
       return "ready";
     })();
     """
@@ -5607,29 +6069,22 @@ enum InjectedScripts {
           var mimeType = \(mimeLiteral);
           if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "notfound";
           try {
-            var chunks = window.__museFeedChunks;
-            if (!chunks || chunks.length === 0) return "notfound";
-            var binary = atob(chunks.join(""));
-            var bytes = new Uint8Array(binary.length);
-            for (var i = 0; i < binary.length; i++) {
-              bytes[i] = binary.charCodeAt(i);
-            }
-            var file = new File([bytes], fileName, {
-              type: mimeType || "application/octet-stream",
-              lastModified: Date.now()
-            });
-            function makeTransfer() {
-              var transfer = new DataTransfer();
-              transfer.items.add(file);
-              return transfer;
-            }
             function visible(el) {
               if (!el || el.disabled) return false;
               var style = window.getComputedStyle(el);
               return style.display !== "none" && style.visibility !== "hidden";
             }
-            // 1) File input assignment (the reliable path when the
-            //    upload control exists in the DOM, even if hidden).
+            function clearFeed() {
+              window.__museFeedChunks = null;
+              window.__museFeedFile = null;
+            }
+            // Locate delivery targets BEFORE decoding (H2):
+            // the old order atob-decoded the whole file
+            // (multi-MB binary string + byte loop) on every
+            // assemble attempt, including the notfound
+            // retries while the upload control had not
+            // rendered yet -- repeated main-thread stalls
+            // for a file that went nowhere.
             var inputs = document.querySelectorAll('input[type="file"]');
             var ordered = [];
             for (var a = 0; a < inputs.length && a < 200; a++) {
@@ -5638,6 +6093,63 @@ enum InjectedScripts {
             for (var b = 0; b < inputs.length && b < 200; b++) {
               if (!visible(inputs[b])) ordered.push(inputs[b]);
             }
+            var candidates = document.querySelectorAll(
+              'textarea, [contenteditable="true"], [role="textbox"]'
+            );
+            var composer = null;
+            for (var d = candidates.length - 1, dFloor = Math.max(0, candidates.length - 500); d >= dFloor; d--) {
+              var el = candidates[d];
+              var rects = el.getClientRects();
+              if (rects && rects.length > 0 && visible(el) && !el.readOnly) {
+                composer = el;
+                break;
+              }
+            }
+            if (ordered.length === 0 && !composer) {
+              return "notfound";
+            }
+            // Decode once and cache the File (H2): retries
+            // after a failed delivery re-deliver this File
+            // instead of re-decoding; the base64 chunks are
+            // released as soon as the File exists.
+            var file = window.__museFeedFile;
+            if (!file || file.name !== fileName) {
+              var chunks = window.__museFeedChunks;
+              if (!chunks || chunks.length === 0) return "notfound";
+              var total = 0;
+              for (var s = 0; s < chunks.length; s++) {
+                var len = chunks[s].length;
+                var pad = chunks[s].endsWith("==") ? 2
+                  : (chunks[s].endsWith("=") ? 1 : 0);
+                total += (len / 4) * 3 - pad;
+              }
+              var bytes = new Uint8Array(total);
+              var offset = 0;
+              // Chunked atob: each transferred chunk is a
+              // multiple of 3 raw bytes (except the last),
+              // so each base64 chunk decodes independently
+              // -- no giant joined string or binary string.
+              for (var q = 0; q < chunks.length; q++) {
+                var binary = atob(chunks[q]);
+                for (var i = 0; i < binary.length; i++) {
+                  bytes[offset + i] = binary.charCodeAt(i);
+                }
+                offset += binary.length;
+              }
+              file = new File([bytes], fileName, {
+                type: mimeType || "application/octet-stream",
+                lastModified: Date.now()
+              });
+              window.__museFeedFile = file;
+              window.__museFeedChunks = null;
+            }
+            function makeTransfer() {
+              var transfer = new DataTransfer();
+              transfer.items.add(file);
+              return transfer;
+            }
+            // 1) File input assignment (the reliable path when the
+            //    upload control exists in the DOM, even if hidden).
             for (var c = 0; c < ordered.length && c < 500; c++) {
               var input = ordered[c];
               try {
@@ -5645,23 +6157,10 @@ enum InjectedScripts {
                 if (input.files && input.files.length > 0) {
                   input.dispatchEvent(new Event("input", { bubbles: true }));
                   input.dispatchEvent(new Event("change", { bubbles: true }));
-                  window.__museFeedChunks = null;
+                  clearFeed();
                   return "input";
                 }
               } catch (e) {}
-            }
-            // Locate the composer for drop/paste attempts.
-            var candidates = document.querySelectorAll(
-              'textarea, [contenteditable="true"], [role="textbox"]'
-            );
-            var composer = null;
-            for (var d = Math.min(candidates.length, 500) - 1; d >= 0; d--) {
-              var el = candidates[d];
-              var rects = el.getClientRects();
-              if (rects && rects.length > 0 && visible(el) && !el.readOnly) {
-                composer = el;
-                break;
-              }
             }
             var dropTarget = composer || document.body;
             // 2) Synthetic drag & drop.
@@ -5683,6 +6182,7 @@ enum InjectedScripts {
               if (!dropped) {
                 // A handler called preventDefault: it took the drop.
                 window.__museFeedChunks = null;
+                window.__museFeedFile = null;
                 return "drop";
               }
             } catch (e) {}
@@ -5699,6 +6199,7 @@ enum InjectedScripts {
                 var pasted = composer.dispatchEvent(pasteEvent);
                 if (!pasted) {
                   window.__museFeedChunks = null;
+                  window.__museFeedFile = null;
                   return "paste";
                 }
               } catch (e) {}
@@ -5715,6 +6216,7 @@ enum InjectedScripts {
     (function () {
       if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "lost";
       window.__museFeedChunks = null;
+      window.__museFeedFile = null;
       return "cleaned";
     })();
     """
@@ -5726,14 +6228,37 @@ enum InjectedScripts {
     /// marker line). An unrelated user draft is never destroyed:
     /// returns "draft" so the engine can stop and ask. Other returns:
     /// "filled" / "notfound".
-    static func workflowFillScript(text: String) -> String {
+    static func workflowFillScript(
+        text: String, boundPath: String
+    ) -> String {
         let literal = jsStringLiteral(text)
         let marker = jsStringLiteral(WorkflowPrompts.marker)
+        let boundLiteral = jsStringLiteral(boundPath)
         return """
         (function () {
           var text = \(literal);
           var marker = \(marker);
+          var boundPath = \(boundLiteral);
           if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "notfound";
+          // Fill-time page re-check (69 audit P2-5), mirroring
+          // the send script: the native stillBoundPage check
+          // ran before this evaluation; the page may have
+          // navigated since, and filling whatever composer
+          // replaced it would plant the workflow prompt in
+          // the wrong conversation. A root/new binding
+          // accepts ONLY root/new here -- unlike the click
+          // script, no /chat/<id> yet: before any click, a
+          // chat path means the user (or another send)
+          // already moved to a different conversation.
+          var path = location.pathname || "";
+          var rootLike = boundPath === "" || boundPath === "/"
+            || boundPath === "/chat" || boundPath === "/new";
+          if (rootLike) {
+            if (!(path === "" || path === "/" || path === "/chat"
+                  || path === "/new")) return "notfound";
+          } else if (path !== boundPath) {
+            return "notfound";
+          }
           try {
             var ime = window.__mlIME;
             if (ime && (ime.composing || Date.now() - ime.lastCompositionEndAt < 250)) return "busy";
@@ -5741,7 +6266,7 @@ enum InjectedScripts {
               'textarea, [contenteditable="true"], [role="textbox"]'
             );
             var target = null;
-            for (var i = Math.min(candidates.length, 500) - 1; i >= 0; i--) {
+            for (var i = candidates.length - 1, iFloor = Math.max(0, candidates.length - 500); i >= iFloor; i--) {
               var el = candidates[i];
               var rects = el.getClientRects();
               if (!rects || rects.length === 0) continue;
@@ -5879,7 +6404,7 @@ enum InjectedScripts {
         var disabledMatch = false;
         // Last matching button wins: the composer send control sits
         // after message-level action buttons in DOM order.
-        for (var i = Math.min(buttons.length, 500) - 1; i >= 0; i--) {
+        for (var i = buttons.length - 1, iFloor = Math.max(0, buttons.length - 500); i >= iFloor; i--) {
           var button = buttons[i];
           if (!isVisible(button)) continue;
           var label = labelOf(button);
@@ -5951,6 +6476,26 @@ enum InjectedScripts {
           }
           return value.replace(/\\u00a0/g, " ").trim().substring(0, cap);
         }
+        // Shared scan budget (H1): every walk below draws
+        // from one node/char/time pool instead of each
+        // candidate/stage spending its own full cap -- a
+        // huge thread could stack 2000 candidates x 1000
+        // nodes + 500 marker scans x 20000 nodes into one
+        // multi-second main-thread stall every ~3s poll.
+        // Exhaustion degrades to partial evidence (fewer
+        // candidates / no marker slice), never a hang.
+        var budget = {
+          nodes: 60000, chars: 500000,
+          deadline: Date.now() + 300
+        };
+        function budgetLeft() {
+          return budget.nodes > 0 && budget.chars > 0
+            && Date.now() < budget.deadline;
+        }
+        function spend(nodes, chars) {
+          budget.nodes -= nodes;
+          budget.chars -= chars;
+        }
         // Bounded text walk (66, textHead pattern): reading
         // textContent materialises a node's whole subtree
         // text; this snapshot runs every ~3s over every
@@ -5966,10 +6511,13 @@ enum InjectedScripts {
           var visited = 0;
           var current;
           while ((current = walker.nextNode()) !== null
-                 && visited < maxNodes && out.length < cap) {
+                 && visited < maxNodes && out.length < cap
+                 && budgetLeft()) {
             visited += 1;
-            out += (current.nodeValue || "")
+            var piece = (current.nodeValue || "")
               .substring(0, cap - out.length);
+            spend(1, piece.length);
+            out += piece;
           }
           return out;
         }
@@ -5983,10 +6531,11 @@ enum InjectedScripts {
           var visited = 0;
           var current;
           while ((current = walker.nextNode()) !== null
-                 && visited < 1000) {
+                 && visited < 200 && budgetLeft()) {
             visited += 1;
             var chunk = (current.nodeValue || "")
-              .substring(0, 8192);
+              .substring(0, 1024);
+            spend(1, chunk.length);
             var matches = chunk.match(/\\S/g);
             if (matches) {
               found += matches.length;
@@ -5999,6 +6548,7 @@ enum InjectedScripts {
         // indexOf on each existing node string, plus a
         // 12-char tail overlap for a marker split across
         // text nodes.
+        var markerCharsLeft = 120000;
         function containsMarker(el) {
           var marker = "[ML-WORKFLOW]";
           var walker = document.createTreeWalker(
@@ -6006,11 +6556,23 @@ enum InjectedScripts {
           );
           var tail = "";
           var visited = 0;
+          var scannedChars = 0;
           var current;
+          // Small window (H1): the marker is the first
+          // line of the workflow prompt, so only the head
+          // of a candidate is scanned; a huge message
+          // whose marker sits deeper is treated as
+          // unmarked rather than walked whole per poll.
           while ((current = walker.nextNode()) !== null
-                 && visited < 20000) {
+                 && visited < 2000 && scannedChars < 4096
+                 && markerCharsLeft > 0 && budgetLeft()) {
             visited += 1;
-            var chunk = current.nodeValue || "";
+            var chunk = (current.nodeValue || "")
+              .substring(0, Math.min(4096 - scannedChars,
+                                     markerCharsLeft));
+            scannedChars += chunk.length;
+            markerCharsLeft -= chunk.length;
+            spend(1, chunk.length);
             if (chunk.indexOf(marker) > -1) return true;
             if (tail
                 && (tail + chunk.substring(0, 12))
@@ -6059,12 +6621,15 @@ enum InjectedScripts {
         // the marker, which sits near the end of the thread.
         function candidates(nodes) {
           var nodeSet = new Set();
-          for (var i = 0; i < nodes.length && i < 2000; i++) nodeSet.add(nodes[i]);
+          var nodeStart = Math.max(0, nodes.length - 2000);
+          for (var i = nodeStart; i < nodes.length; i++) nodeSet.add(nodes[i]);
           // Containers that merely wrap another candidate are
           // dropped by marking candidate ancestors, O(n x depth)
           // instead of the old O(n^2) contains() cross-check.
           var wraps = new Set();
-          for (var i = 0; i < nodes.length && i < 2000; i++) {
+          for (var i = nodeStart; i < nodes.length; i++) {
+            if (!budgetLeft()) break;
+            spend(1, 0);
             var parent = nodes[i].parentElement;
             while (parent) {
               if (nodeSet.has(parent)) wraps.add(parent);
@@ -6072,7 +6637,9 @@ enum InjectedScripts {
             }
           }
           var out = [];
-          for (var i = 0; i < nodes.length && i < 2000; i++) {
+          for (var i = nodeStart; i < nodes.length; i++) {
+            if (!budgetLeft()) break;
+            spend(1, 0);
             var el = nodes[i];
             if (wraps.has(el) || inExcludedArea(el)) continue;
             if (!hasSubstantialText(el)) continue;
@@ -6085,7 +6652,7 @@ enum InjectedScripts {
         // (marker in the latest user turn) reads one or two
         // nodes, not the whole thread.
         function markerIndex(els) {
-          for (var m = Math.min(els.length, 2000) - 1; m >= 0; m--) {
+          for (var m = els.length - 1, mFloor = Math.max(0, els.length - 50); m >= mFloor; m--) {
             if (containsMarker(els[m])) {
               return m;
             }
@@ -6104,7 +6671,7 @@ enum InjectedScripts {
           var markerEls = document.querySelectorAll(
             '[data-message-item="true"], [data-testid*="message" i]');
           var lastMarker = null;
-          for (var k = Math.min(markerEls.length, 500) - 1; k >= 0; k--) {
+          for (var k = markerEls.length - 1, kFloor = Math.max(0, markerEls.length - 50); k >= kFloor; k--) {
             if (containsMarker(markerEls[k])) {
               lastMarker = markerEls[k];
               break;
@@ -6139,22 +6706,62 @@ enum InjectedScripts {
         }
         result.assistantCount = els.length;
         if (els.length > 0) {
-          // The one innerText read: line breaks matter for the
-          // reply the engine parses, and it is a single node.
+          // Bounded tail walk (H1), not innerText: reading
+          // innerText of a huge last message forced layout
+          // and materialised the whole text every poll,
+          // then clean() kept the HEAD -- while the native
+          // side keeps the tail, so streaming changes at
+          // the true end were invisible past 80k. Walk
+          // text nodes (block elements contribute a
+          // newline, preserving the line structure the
+          // engine parses), keep only the last 80k chars,
+          // all under the shared budget.
           var last = els[els.length - 1];
-          result.assistantText = clean(
-            last.innerText || last.textContent || "", 80000
+          var tailText = "";
+          var tailWalker = document.createTreeWalker(
+            last, NodeFilter.SHOW_ELEMENT
+              | NodeFilter.SHOW_TEXT
+          );
+          var tailNode;
+          while ((tailNode = tailWalker.nextNode()) !== null
+                 && budgetLeft()) {
+            spend(1, 0);
+            if (tailNode.nodeType === 3) {
+              var value = tailNode.nodeValue || "";
+              if (value.length > 80000) {
+                value = value.substring(
+                  value.length - 80000
+                );
+              }
+              spend(0, value.length);
+              tailText += value;
+            } else if (/^(P|DIV|LI|PRE|BR|H[1-6]|TR|BLOCKQUOTE)$/
+                         .test(tailNode.tagName || "")) {
+              if (tailText && !tailText.endsWith("\n")) {
+                tailText += "\n";
+              }
+            }
+            if (tailText.length > 120000) {
+              tailText = tailText.substring(
+                tailText.length - 80000
+              );
+            }
+          }
+          var trimmedTail = tailText
+            .replace(/\u00a0/g, " ").trim();
+          result.assistantText = trimmedTail.substring(
+            Math.max(0, trimmedTail.length - 80000)
           );
         }
         var codes = document.querySelectorAll('pre code, pre');
-        for (var c = Math.min(codes.length, 200) - 1; c >= 0; c--) {
+        for (var c = codes.length - 1, cFloor = Math.max(0, codes.length - 200); c >= cFloor; c--) {
           if (inExcludedArea(codes[c])) continue;
           // Bounded walk, not textContent (66): a huge
           // code block was materialised whole per snapshot
           // just to cap at 80k. Walk order is textContent
           // order; <pre> formatting is preserved either way.
           var codeText = clean(
-            textWalk(codes[c], 88000, 20000), 80000
+            textWalk(codes[c], 88000, 5000), 80000
           );
           if (codeText.indexOf("{") > -1 || codeText.indexOf("[") > -1) {
             result.lastCodeText = codeText;
@@ -6174,7 +6781,7 @@ enum InjectedScripts {
               || composer.tagName === "INPUT"
               ? trimmedLength(composer.value || "")
               : trimmedLength(
-                  textWalk(composer, 100000, 20000)
+                  textWalk(composer, 4096, 2000)
                 );
         }
       } catch (e) {

@@ -602,6 +602,16 @@ final class WorkflowStore: ObservableObject {
         activeRunID = id
         pauseRequestedRunIDs.remove(id)
         cancelRequestedRunIDs.remove(id)
+        // F-02: a needs-attention abort leaves a pending
+        // .abort resolution behind. Starting the run again
+        // must not let the new loop consume that stale abort
+        // at its attention gate and exit driverless. Only
+        // .abort is cleared: a pending retry/skip/manual
+        // resolution is the user's answer to the stop and
+        // must survive a start/resume.
+        if pendingResolutions[id]?.action == .abort {
+            pendingResolutions.removeValue(forKey: id)
+        }
         onActivateAccounts?(run.participantIDs)
         if run.status == .planReview {
             // User confirmed the plan: move to execution.
@@ -627,9 +637,11 @@ final class WorkflowStore: ObservableObject {
                 if run.startedAt == nil { run.startedAt = Date() }
             }
         }
-        // If a previous loop is still winding down (its run was
-        // deleted), `launchEngine` queues this run and drives it
-        // as soon as that loop exits instead of dropping it.
+        // If a previous loop is still winding down (its run
+        // was deleted, or this same run was just cancelled /
+        // aborted and immediately restarted, F-02),
+        // `launchEngine` queues this run and drives it as
+        // soon as that loop exits instead of dropping it.
         launchEngine(runID: id)
         return true
     }
@@ -649,8 +661,14 @@ final class WorkflowStore: ObservableObject {
         if isEngineRunning, engineRunID == id {
             cancelRequestedRunIDs.insert(id)
             pauseRequestedRunIDs.remove(id)
-            // The loop observes its own flag in every wait and
-            // finalizes; no other run's state is touched.
+            // Cancel the engine task too, not just the
+            // flag: flag-only cancellation waited out the
+            // in-flight snapshot evaluate / send wait /
+            // sleep slice (seconds) before the loop next
+            // checked. Every wait now also checks
+            // Task.isCancelled, and runLoop still
+            // finalizes via the flag above.
+            engineTask?.cancel()
         } else {
             finalizeCancelled(runID: id)
         }
@@ -669,6 +687,9 @@ final class WorkflowStore: ObservableObject {
         pauseRequestedRunIDs.remove(runID)
         if resolution.action == .abort {
             cancelRequestedRunIDs.insert(runID)
+            if isEngineRunning && engineRunID == runID {
+                engineTask?.cancel()
+            }
             if !(isEngineRunning && engineRunID == runID) {
                 // Not the run being driven (or engine idle): finalize
                 // now instead of cancelling whatever is executing.
@@ -721,11 +742,21 @@ final class WorkflowStore: ObservableObject {
 
     private func launchEngine(runID: UUID) {
         guard !isEngineRunning else {
-            // A previous loop has not exited yet (typically its run
-            // was deleted and it is observing its cancel flag).
-            // Queue behind it; the exiting loop launches the queued
-            // run, so it never sits in `running` with no driver.
-            if engineRunID != runID, !queuedRunIDs.contains(runID) {
+            // A previous loop has not exited yet (its run was
+            // deleted and it is observing its cancel flag, or
+            // F-02: this same run was cancelled/aborted and
+            // immediately restarted -- startRun already
+            // cleared the cancel flag, so the winding-down
+            // loop exits without finalizing and the run would
+            // sit `running`/`needsAttention` with no driver
+            // if the restart were dropped here). Queue behind
+            // it, same-run restarts included, de-duplicated;
+            // the exiting loop launches the queued run, and
+            // launchQueuedIfPossible discards it if it turned
+            // terminal/deleted meanwhile (a later cancel
+            // finalizes and dequeues it, so a superseded
+            // restart never resurrects).
+            if !queuedRunIDs.contains(runID) {
                 queuedRunIDs.append(runID)
             }
             return
@@ -736,7 +767,7 @@ final class WorkflowStore: ObservableObject {
         engineGeneration += 1
         let generation = engineGeneration
         engineTask = Task { @MainActor [weak self] in
-            await self?.runLoop(runID: runID, generation: generation)
+            await self?.runLoop(runID: runID)
             guard let self, self.engineGeneration == generation else { return }
             self.isEngineRunning = false
             self.engineTask = nil
@@ -1406,7 +1437,15 @@ final class WorkflowStore: ObservableObject {
         capturedBreakers: [WorkflowBreaker]
     ) {
         guard generation == persistGeneration else { return }
-        if let slimmed = outcome.slimmed,
+        // Slimmed state applies ONLY after a successful
+        // write (69 audit P1-4): applying it on failure
+        // destroyed the full in-memory copy while disk
+        // still held the pre-slim state, so the truncation
+        // became permanent with nothing persisted. On
+        // failure memory keeps the complete state and
+        // saveError below surfaces the failed write; the
+        // next persist re-slims from the full copy.
+        if outcome.success, let slimmed = outcome.slimmed,
            templates == capturedTemplates,
            runs == capturedRuns,
            breakers == capturedBreakers {
@@ -1451,13 +1490,11 @@ final class WorkflowStore: ObservableObject {
         var breakers = breakers
         var slimmed = false
         func failure() -> PersistOutcome {
+            // No slimmed state on failure (P1-4): the caller
+            // must keep its complete in-memory copy.
             PersistOutcome(
                 success: false, cache: cachedBefore,
-                lastBackup: backupBefore,
-                slimmed: slimmed
-                    ? (templates: templates, runs: runs,
-                       breakers: breakers)
-                    : nil
+                lastBackup: backupBefore
             )
         }
         guard var data = encodeStore(
@@ -1482,7 +1519,7 @@ final class WorkflowStore: ObservableObject {
             cachedBefore: cachedBefore,
             backupBefore: backupBefore
         )
-        if slimmed {
+        if slimmed, outcome.success {
             outcome.slimmed = (
                 templates: templates, runs: runs,
                 breakers: breakers
@@ -1778,8 +1815,8 @@ extension WorkflowStore {
         case cancelled
     }
 
-    private func runLoop(runID: UUID, generation: Int) async {
-        while !isCancelRequested(runID) {
+    private func runLoop(runID: UUID) async {
+        while !isCancelRequested(runID), !Task.isCancelled {
             guard let run = self.run(id: runID), run.status.isActive else { return }
             // Plan confirmation is a hard stop: only the user's
             // explicit startRun from planReview may move to
@@ -1988,7 +2025,6 @@ extension WorkflowStore {
             accountID: plannerID,
             prompt: prompt,
             nodeID: replanning ? problemNode?.id : nil,
-            capability: .writing,
             stepKey: replanning ? "replan:\(problemNode?.id ?? "")" : "plan",
             initialState: run.sendState,
             saveState: { [weak self] state in
@@ -2136,7 +2172,6 @@ extension WorkflowStore {
             accountID: workerID,
             prompt: prompt,
             nodeID: nodeID,
-            capability: node.capability,
             stepKey: stepKey,
             initialState: node.sendState,
             saveState: { [weak self] state in
@@ -2300,7 +2335,6 @@ extension WorkflowStore {
             accountID: criticID,
             prompt: prompt,
             nodeID: nodeID,
-            capability: node.capability,
             stepKey: stepKey,
             initialState: node.sendState,
             saveState: { [weak self] state in
@@ -2629,7 +2663,8 @@ extension WorkflowStore {
         while true {
             guard let run = self.run(id: runID),
                   run.status.isActive,
-                  !isCancelRequested(runID) else {
+                  !isCancelRequested(runID),
+                  !Task.isCancelled else {
                 return false
             }
             if !isPauseRequested(runID), isForeground {
@@ -2838,7 +2873,6 @@ extension WorkflowStore {
         accountID: UUID,
         prompt: String,
         nodeID: String?,
-        capability: WorkflowCapability,
         stepKey: String,
         initialState: WorkflowSendState,
         saveState: @escaping (WorkflowSendState) async -> Bool
@@ -2950,19 +2984,48 @@ extension WorkflowStore {
             // prompt, then send. Recapturing here is what stops an
             // older or manual reply from passing as this step's:
             // whatever is on the page now becomes the baseline.
-            let snapshot = await webViewStore.workflowSnapshot(accountID: accountID)
-            // Recheck before persisting the baseline or sending:
-            // the snapshot await is a suspension point where
-            // cancel/delete/pause can land.
-            if !(await passSendGate(runID: runID)) {
-                return .cancelled
+            // Fresh send page-busy fence (69 audit P1-2,
+            // same rule WorkGroup dispatch already had):
+            // wait for a VALID idle snapshot before
+            // baselining. Sending into a page still
+            // streaming a previous/manual reply mixes the
+            // conversations -- the new prompt queues behind
+            // or interrupts it and its text can be read as
+            // this step's reply. Unknown is not idle, and an
+            // unreadable page is not a baseline either.
+            // Only this fresh-send branch waits: resume of
+            // a sent/unknown attempt above is exempt (its
+            // evidence check must see the running page).
+            // Bounded at ~120s of unpaused time; on timeout
+            // stop for attention instead of sending anyway.
+            var idleSnapshot: WebViewStore.WorkflowPageSnapshot?
+            for attempt in 0..<40 {
+                if attempt > 0,
+                   !(await sleepSeconds(3, runID: runID)) {
+                    return .cancelled
+                }
+                let snapshot = await webViewStore
+                    .workflowSnapshot(accountID: accountID)
+                // Recheck before persisting the baseline or
+                // sending: the snapshot await is a suspension
+                // point where cancel/delete/pause can land.
+                if !(await passSendGate(runID: runID)) {
+                    return .cancelled
+                }
+                if let snapshot, snapshot.isValid,
+                   snapshot.status == .idle,
+                   Self.isUsableSnapshot(snapshot) {
+                    idleSnapshot = snapshot
+                    break
+                }
             }
-            guard let snapshot, Self.isUsableSnapshot(snapshot) else {
-                // No readable page to baseline against (including
-                // a failed JS read disguised as an empty page):
-                // sending now would leave the wait comparing
-                // against a made-up empty baseline that any old
-                // reply satisfies. Stop for the user instead;
+            guard let snapshot = idleSnapshot else {
+                // No valid idle page to baseline against
+                // (busy, unreadable, or a failed JS read
+                // disguised as an empty page): sending now
+                // would leave the wait comparing against a
+                // made-up baseline that any old reply
+                // satisfies. Stop for the user instead;
                 // retry re-enters here.
                 return .attention(WorkflowAttention(
                     kind: .sendFailed, nodeID: nodeID, accountID: accountID,
@@ -3365,7 +3428,15 @@ extension WorkflowStore {
 
     private func awaitResolution(runID: UUID) async -> WorkflowResolution? {
         while true {
-            if isCancelRequested(runID) {
+            // Task cancellation too (69 fake-dead fix): the
+            // `try?` sleep below swallows CancellationError,
+            // so a cancelled run task whose run-level cancel
+            // flag was never set parked here forever while
+            // attention stayed non-nil. Abort mirrors the
+            // run-cancel path; runLoop only finalizes when
+            // the run flag is set, so teardown stays distinct
+            // from a user cancel.
+            if isCancelRequested(runID) || Task.isCancelled {
                 return WorkflowResolution(action: .abort)
             }
             if let resolution = pendingResolutions.removeValue(forKey: runID) {
@@ -3714,7 +3785,8 @@ extension WorkflowStore {
         guard let webViewStore else { return true }
         var deadline = Date().addingTimeInterval(0.8)
         while true {
-            if isCancelRequested(runID) || self.run(id: runID) == nil { return false }
+            if isCancelRequested(runID) || Task.isCancelled
+                || self.run(id: runID) == nil { return false }
             if let snapshot = await webViewStore.workflowSnapshot(accountID: accountID),
                snapshot.status != .unknown,
                snapshot.status != .notActivated,
@@ -3722,12 +3794,17 @@ extension WorkflowStore {
                 // Recheck after the snapshot await: a cancel/
                 // delete landing during it must not report ready.
                 // (Pause is gated by the caller right after.)
-                return !isCancelRequested(runID) && self.run(id: runID) != nil
+                return !isCancelRequested(runID)
+                    && !Task.isCancelled
+                    && self.run(id: runID) != nil
             }
-            if isCancelRequested(runID) || self.run(id: runID) == nil { return false }
+            if isCancelRequested(runID) || Task.isCancelled
+                || self.run(id: runID) == nil { return false }
             let remaining = deadline.timeIntervalSinceNow
             if remaining <= 0 {
-                return !isCancelRequested(runID) && self.run(id: runID) != nil
+                return !isCancelRequested(runID)
+                    && !Task.isCancelled
+                    && self.run(id: runID) != nil
             }
             let slice = min(0.2, remaining)
             let sleepStart = Date()
@@ -3747,19 +3824,27 @@ extension WorkflowStore {
     private func sleepSeconds(_ seconds: TimeInterval, runID: UUID) async -> Bool {
         var remaining = seconds
         while remaining > 0 {
-            if isCancelRequested(runID) { return false }
+            if isCancelRequested(runID) || Task.isCancelled {
+                return false
+            }
             if !(await waitWhilePaused(runID: runID)) { return false }
             let slice = min(remaining, 0.5)
             try? await Task.sleep(nanoseconds: UInt64(slice * 1_000_000_000))
             remaining -= slice
         }
-        return !isCancelRequested(runID)
+        return !isCancelRequested(runID) && !Task.isCancelled
     }
 
     private func waitWhilePaused(runID: UUID) async -> Bool {
         var announcedPause = false
         while isPauseRequested(runID) || !isForeground {
-            if isCancelRequested(runID) { return false }
+            // Task cancellation too (69 fake-dead fix): the
+            // `try?` sleep swallows CancellationError, so a
+            // cancelled task parked here for as long as the
+            // app stayed backgrounded/paused.
+            if isCancelRequested(runID) || Task.isCancelled {
+                return false
+            }
             if !announcedPause {
                 announcedPause = true
                 foregroundPaused = !isForeground
@@ -3782,7 +3867,7 @@ extension WorkflowStore {
                 }
             }
         }
-        return !isCancelRequested(runID)
+        return !isCancelRequested(runID) && !Task.isCancelled
     }
 }
 
