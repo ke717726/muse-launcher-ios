@@ -5,8 +5,11 @@
 # a zip whose manifest differs, so adding/removing a source file means
 # updating this file AND the workflow list (workflow first, by direct push,
 # because the unpack token cannot edit workflows).
-# 56 files: the 1.5.7 (47) 57-file set minus the removed
-# per-account proxy source file (1.5.7 (48), no proxy).
+# 59 files: the previous 56-file set plus the three
+# MuseLauncherTests unit-test files under Tests/MuseLauncherTests/ (1.5.8 (69)
+# P0 test target; the whitelist grew deliberately, in all
+# copies at once -- manifest, build guard, unpack REQUIRED,
+# codemagic, validator, package-source).
 # The share extension is an optional overlay (project-share.yml); the
 # default project.yml does not reference it.
 .github/workflows/build.yml
@@ -60,6 +63,9 @@ Sources/Workflow.swift
 Sources/WorkflowEngine.swift
 Sources/WorkflowViews.swift
 Sources/ZipArchive.swift
+Tests/MuseLauncherTests/LauncherDomainTests.swift
+Tests/MuseLauncherTests/LauncherRuntimeTests.swift
+Tests/MuseLauncherTests/SettingsAndBackupTests.swift
 codemagic.yaml
 en.lproj/InfoPlist.strings
 project-share.yml

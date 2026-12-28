@@ -1436,6 +1436,9 @@ final class AccountStore: ObservableObject {
         clearBackupFreeze: Bool,
         allowLoadFailureOverwrite: Bool
     ) -> CommitOutcome {
+        // P0-2: commit IO span (serialize + rotate + write).
+        AppMetrics.begin("PerformCommitIO")
+        defer { AppMetrics.end("PerformCommitIO") }
         let (diskMain, cacheAfterRead) = Self.diskMainSnapshot(
             mainFileURL: mainURL, cached: cachedBefore
         )

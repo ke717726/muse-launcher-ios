@@ -9,12 +9,18 @@
 #   validate-swift-syntax.sh --structured [repo-root]
 #       Structured checks only (python3 stdlib): Info.plist / privacy
 #       manifest exact category<->reason pairing / InfoPlist.strings
-#       parsing / project.yml + codemagic.yaml exact values / 56-file
+#       parsing / project.yml + codemagic.yaml exact values / 59-file
 #       manifest vs actual tree / icon PNG / Localization.swift key
 #       completeness / required-reason API symbol scan / workflow
 #       action SHA pins / script exec bits. This replaces the old
 #       grep-substring guards, which passed on mis-paired privacy
 #       reasons, keys mentioned in comments, or unparseable strings.
+#   validate-swift-syntax.sh --selftest [repo-root]
+#       Runnable pure-logic suite (python3 + node --check on
+#       extracted JS literals + bundle host-dispatch run).
+#       Mirrors the #if DEBUG PureLogicSelfTests in
+#       WorkflowEngine.swift; the MuseLauncherTests XCTest suite
+#       (Tests/, 59-file manifest) runs in CI's macOS job.
 #   validate-swift-syntax.sh --ipa PATH [--expect-commit SHA]
 #       Deep IPA checks: one .app, bundled plist/document types/icon
 #       name, privacy pairing, parseable localized strings, Assets.car,
@@ -31,14 +37,14 @@
 #       `xcodebuild -showBuildSettings` output checks (resolved values,
 #       not just project.yml declarations).
 #
-# There is no unit/UI test target (adding one would change the 56-file
-# manifest); these static checks plus the Release compile are the CI
+# MuseLauncherTests (Tests/) is the unit-test target; these static
+# checks plus xcodebuild test plus the Release compile are the CI
 # gate. They do not prove iOS 17 runtime behaviour -- see README.
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 MODE="${1:-all}"
 case "$MODE" in
-  all|--structured|--ipa|--pbx|--build-settings) ;;
+  all|--structured|--selftest|--ipa|--pbx|--build-settings) ;;
   -h|--help)
     sed -n '2,40p' "$0"
     exit 0 ;;
@@ -247,7 +253,8 @@ def expect_scalar(scalars, path, want, label, quoted=None):
 def check_project_yml(root):
     text = (root / "project.yml").read_text(encoding="utf-8")
     s = yaml_scalars(text, "project.yml",
-                     skip_prefixes=[("targets", "MuseLauncher", "sources")])
+                     skip_prefixes=[("targets", "MuseLauncher", "sources"),
+                                    ("targets", "MuseLauncherTests", "sources")])
     expect_scalar(s, ("name",), "MuseLauncher", "project.yml")
     expect_scalar(s, ("options", "bundleIdPrefix"), "com.misskey24", "project.yml")
     expect_scalar(s, ("options", "deploymentTarget", "iOS"), "17.0", "project.yml", quoted=True)
@@ -278,10 +285,24 @@ def check_project_yml(root):
         expect_scalar(s, base + (key,), want, "project.yml")
     expect_scalar(s, ("targets", "MuseLauncher", "type"), "application", "project.yml")
     expect_scalar(s, ("targets", "MuseLauncher", "platform"), "iOS", "project.yml")
-    # Explicit source/resource classification, in order.
+    # Explicit source/resource classification, in order. Only the
+    # app target's sources: block is classified here; the
+    # MuseLauncherTests target has its own sources: block (Tests)
+    # which must not append to the app entries. Track the current
+    # target block (two-space indent under targets:) explicitly.
     entries, current = [], None
     in_sources = False
+    in_app_target = False
     for raw in text.splitlines():
+        if re.match(r"^  MuseLauncher:\s*(#.*)?$", raw):
+            in_app_target = True
+            continue
+        if in_app_target and re.match(r"^  \S", raw):
+            in_app_target = False
+            in_sources = False
+            continue
+        if not in_app_target:
+            continue
         stripped = raw.strip()
         if re.match(r"^sources:\s*(#.*)?$", stripped) and raw.startswith("    "):
             in_sources = True
@@ -306,6 +327,34 @@ def check_project_yml(root):
     check(got == want, f"project.yml sources/resources {got} != {want} "
                        "(.lproj directories must stay whole-directory resources, "
                        "never per-file InfoPlist.strings entries that can flatten)")
+    # Unit-test target: exact type/platform/settings, Tests sources,
+    # app dependency, Debug-only testability, scheme test action.
+    expect_scalar(s, ("targets", "MuseLauncherTests", "type"),
+                  "bundle.unit-test", "project.yml")
+    expect_scalar(s, ("targets", "MuseLauncherTests", "platform"),
+                  "iOS", "project.yml")
+    tbase = ("targets", "MuseLauncherTests", "settings", "base")
+    for key, want in [
+        ("PRODUCT_BUNDLE_IDENTIFIER", BUNDLE + ".tests"),
+        ("PRODUCT_NAME", "MuseLauncherTests"),
+        ("MARKETING_VERSION", VERSION), ("CURRENT_PROJECT_VERSION", BUILD),
+        ("IPHONEOS_DEPLOYMENT_TARGET", "17.0"),
+        ("TARGETED_DEVICE_FAMILY", "1"), ("SWIFT_VERSION", "5.0"),
+        ("GENERATE_INFOPLIST_FILE", "YES"),
+        ("SWIFT_STRICT_CONCURRENCY", "targeted"),
+        ("BUNDLE_LOADER", "$(TEST_HOST)"),
+    ]:
+        expect_scalar(s, tbase + (key,), want, "project.yml")
+    test_host = s.get(tbase + ("TEST_HOST",), ("", False))[0]
+    check("MuseLauncher.app" in test_host
+          and "BUNDLE_EXECUTABLE_FOLDER_PATH" in test_host,
+          f"project.yml TEST_HOST unexpected: {test_host!r}")
+    expect_scalar(s, ("targets", "MuseLauncher", "settings",
+                      "configs", "Debug", "ENABLE_TESTABILITY"),
+                  "YES", "project.yml")
+    for needle in ("- path: Tests", "- target: MuseLauncher",
+                   "MuseLauncherTests: [test]"):
+        check(needle in text, f"project.yml lacks {needle!r}")
 
 def check_icon(root):
     appicon = root / "Assets.xcassets/AppIcon.appiconset"
@@ -464,7 +513,7 @@ def check_share_overlay(root):
               f"{rel} pending-share group/key out of sync")
 
 def check_manifest_copies(root, manifest):
-    # The three hard-coded CI copies of the 56-file list
+    # The three hard-coded CI copies of the 59-file list
     # (build.yml guard, unpack-source.yml REQUIRED,
     # codemagic.yaml) must match Scripts/source-manifest.txt
     # verbatim, entry for entry, in order -- including exact
@@ -512,9 +561,9 @@ def structured(root):
     manifest_text = (root / "Scripts/source-manifest.txt").read_text(encoding="utf-8")
     manifest = [ln.strip() for ln in manifest_text.splitlines()
                 if ln.strip() and not ln.startswith("#")]
-    check(len(manifest) == 56, f"manifest has {len(manifest)} entries, expected 56")
+    check(len(manifest) == 59, f"manifest has {len(manifest)} entries, expected 59")
     check(manifest == sorted(manifest), "manifest is not sorted")
-    check(len(set(manifest)) == 56, "manifest has duplicates")
+    check(len(set(manifest)) == 59, "manifest has duplicates")
     for rel in manifest:
         p = root / rel
         check(not p.is_symlink() and p.is_file() and p.stat().st_size > 0,
@@ -536,12 +585,23 @@ def structured(root):
                 continue
             actual.append(rel)
     check(sorted(actual) == manifest,
-          f"tree file set != 56-file manifest; extra={sorted(set(actual)-set(manifest))} "
+          f"tree file set != 59-file manifest; extra={sorted(set(actual)-set(manifest))} "
           f"missing={sorted(set(manifest)-set(actual))}")
     check_manifest_copies(root, manifest)
     swift = sorted(p.name for p in (root / "Sources").glob("*.swift"))
     manifest_swift = sorted(Path(m).name for m in manifest if m.startswith("Sources/"))
     check(swift == manifest_swift, f"Sources/*.swift {swift} != manifest {manifest_swift}")
+    test_swift = sorted(p.name for p in (root / "Tests" / "MuseLauncherTests").glob("*.swift"))
+    manifest_tests = sorted(Path(m).name for m in manifest
+                            if m.startswith("Tests/"))
+    check(test_swift == manifest_tests and len(test_swift) == 3,
+          f"Tests/*.swift {test_swift} != manifest {manifest_tests}")
+    for name in test_swift:
+        body = (root / "Tests" / "MuseLauncherTests" / name).read_text(encoding="utf-8")
+        check("@testable import MuseLauncher" in body
+              and "XCTestCase" in body,
+              f"Tests/{name} must @testable-import MuseLauncher "
+              "and define an XCTestCase")
     info = plistlib.loads((root / "Info.plist").read_bytes())
     check_info_common(info, "source")
     check(info.get("CFBundleShortVersionString") == "$(MARKETING_VERSION)",
@@ -580,6 +640,9 @@ def structured(root):
           "build.yml must paths-ignore the source zip")
     check("if: github.ref == 'refs/heads/main'" in build_yml,
           "build.yml publish must stay main-only")
+    check("xcodebuild test" in build_yml
+          and "-only-testing:MuseLauncherTests" in build_yml,
+          "build.yml must run the MuseLauncherTests unit tests")
     gitignore = [ln.strip() for ln in (root / ".gitignore").read_text(encoding="utf-8").splitlines()]
     for needed in ("hidden/", "build/", "Payload/", "*.ipa", "*.xcodeproj/"):
         check(needed in gitignore, f".gitignore lacks {needed}")
@@ -603,7 +666,7 @@ def structured(root):
           in build_yml,
           "build.yml release title version out of sync")
     print(f"Structured checks passed: {VERSION} ({BUILD}), {BUNDLE}, "
-          f"56-file manifest, privacy pairing, bilingual strings, L10n, icon.")
+          f"59-file manifest, privacy pairing, bilingual strings, L10n, icon.")
 
 def check_macho(data, label):
     check(len(data) > 64, f"{label}: executable too small")
@@ -711,9 +774,18 @@ def check_pbx(path, root):
         children = re.findall(r"([0-9A-F]{24}) /\* (.+?) \*/", m.group(3).split("name =")[0])
         variants[m.group(1)] = (m.group(2), children)
     def phase_files(isa):
-        m = re.search(r"isa = " + isa + r";.*?files = \((.*?)\);", text, re.S)
-        check(m, f"generated project has no {isa}")
-        return re.findall(r"([0-9A-F]{24}) /\* (.+?) \*/", m.group(1))
+        # Union over every target's phase of this kind: with the
+        # MuseLauncherTests target there are two Sources phases,
+        # and taking only the first could check the test target's
+        # files against the app expectations (or vice versa).
+        blocks = re.findall(r"isa = " + isa + r";.*?files = \((.*?)\);",
+                            text, re.S)
+        check(blocks, f"generated project has no {isa}")
+        files = []
+        for block in blocks:
+            files.extend(re.findall(
+                r"([0-9A-F]{24}) /\* (.+?) \*/", block))
+        return files
     resources = phase_files("PBXResourcesBuildPhase")
     resource_names = {name.split(" in ")[0] for _, name in resources}
     for needed in ("PrivacyInfo.xcprivacy", "Assets.xcassets"):
@@ -746,6 +818,10 @@ def check_pbx(path, root):
     expected_swift = {p.name for p in (root / "Sources").glob("*.swift")}
     check(expected_swift <= source_names,
           f"generated project Sources phase missing {sorted(expected_swift - source_names)}")
+    expected_tests = {p.name for p in (root / "Tests" / "MuseLauncherTests").glob("*.swift")}
+    check(expected_tests <= source_names,
+          f"generated project test Sources phase missing "
+          f"{sorted(expected_tests - source_names)}")
     regions = re.search(r"knownRegions = \((.*?)\);", text, re.S)
     region_tokens = []
     if regions:
@@ -755,18 +831,39 @@ def check_pbx(path, root):
           f"generated project knownRegions {region_tokens} != [en, zh-Hans] "
           "(project.yml postGenCommand must pin exactly the shipped "
           "localizations; Base or a missing zh-Hans means it did not run)")
-    for key, want in [("IPHONEOS_DEPLOYMENT_TARGET", "17.0"),
-                      ("PRODUCT_BUNDLE_IDENTIFIER", BUNDLE),
-                      ("MARKETING_VERSION", VERSION),
-                      ("CURRENT_PROJECT_VERSION", BUILD)]:
+    for key, want in [("IPHONEOS_DEPLOYMENT_TARGET", {"17.0"}),
+                      ("PRODUCT_BUNDLE_IDENTIFIER",
+                       {BUNDLE, BUNDLE + ".tests"}),
+                      ("MARKETING_VERSION", {VERSION}),
+                      ("CURRENT_PROJECT_VERSION", {BUILD})]:
         values = set(re.findall(rf"\b{key} = \"?([^\";]+)\"?;", text))
-        check(values == {want}, f"generated project {key} values {values} != {{{want}}}")
+        check(values == want, f"generated project {key} values {values} != {want}")
     print("Generated project verified: resources phase, bilingual .lproj resources, "
-          f"{len(expected_swift)} Swift sources, knownRegions, pinned settings.")
+          f"{len(expected_swift)} app + {len(expected_tests)} test Swift "
+          "sources, knownRegions, pinned settings.")
 
 def check_build_settings(path):
+    # xcodebuild -showBuildSettings for a scheme may print one
+    # section per target (app + MuseLauncherTests); only the app
+    # section carries the pinned IPA settings. Select it when
+    # section headers are present, else parse the whole file.
+    raw_lines = Path(path).read_text(encoding="utf-8").splitlines()
+    sections, current_name, current = [], None, []
+    for line in raw_lines:
+        m = re.match(r"^Build settings for action \w+ and target (.+):$",
+                     line)
+        if m:
+            if current_name is not None:
+                sections.append((current_name, current))
+            current_name, current = m.group(1), []
+        else:
+            current.append(line)
+    if current_name is not None:
+        sections.append((current_name, current))
+    app_lines = next((lines for name, lines in sections
+                      if name == "MuseLauncher"), raw_lines)
     settings = {}
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for line in app_lines:
         m = re.match(r"^\s+([A-Z_][A-Z0-9_]*) = (.*)$", line)
         if m:
             settings[m.group(1)] = m.group(2).strip()
@@ -785,7 +882,251 @@ def check_build_settings(path):
           f"resolved SOURCE_COMMIT is not empty/a commit SHA: {stamp!r}")
     print("Resolved build settings verified (version/Bundle ID/iOS 17/concurrency).")
 
-if MODE == "--structured":
+def selftest(root):
+    # P0-1/P2-3 runnable pure-logic suite (no iOS SDK; the
+    # XCTest suite in Tests/ needs the macOS CI job). Mirrors the
+    # #if DEBUG PureLogicSelfTests cases in WorkflowEngine.swift
+    # and additionally extracts every multiline JS literal from
+    # Scripts.swift/FeatureWeb.swift for `node --check`, plus a
+    # functional run of the P2-1 bundle host dispatch. This is
+    # a logic mirror, not a Swift compile: CI's swiftc parse +
+    # Release build remain the Swift gate.
+    import binascii, hashlib, io, subprocess, tempfile, time
+    passed = []
+    def ok(cond, name):
+        check(cond, f"selftest {name} failed")
+        passed.append(name)
+
+    # URLPolicy mirror (exact/subdomain only).
+    def host_matches(host, domains):
+        h = host.lower()
+        return any(h == d or h.endswith("." + d) for d in domains)
+    ok(host_matches("muse.ai", ["muse.ai"]), "url.muse")
+    ok(host_matches("www.muse.ai", ["muse.ai"]), "url.sub")
+    ok(not host_matches("evilmuse.ai", ["muse.ai"]), "url.evil-prefix")
+    ok(not host_matches("muse.ai.evil.example", ["muse.ai"]),
+       "url.evil-suffix")
+    url_policy = (root / "Sources/URLPolicy.swift").read_text(
+        encoding="utf-8")
+    ok('"https", "about", "blob", "data", "javascript"'
+       in url_policy, "url.inapp-schemes-no-http")
+
+    # WorkflowPlanParser mirror: deps, cycle, external ids.
+    def has_cycle(nodes):
+        deps = {n["id"]: n.get("dependencies", []) for n in nodes}
+        state = {}
+        def visit(node):
+            if state.get(node) == 1:
+                return True
+            if state.get(node) == 2:
+                return False
+            state[node] = 1
+            if any(visit(d) for d in deps.get(node, [])
+                   if d in deps):
+                return True
+            state[node] = 2
+            return False
+        return any(visit(n) for n in deps)
+    ok(not has_cycle([{"id": "a"},
+                      {"id": "b", "dependencies": ["a"]}]),
+       "plan.dag")
+    ok(has_cycle([{"id": "a", "dependencies": ["b"]},
+                  {"id": "b", "dependencies": ["a"]}]),
+       "plan.cycle")
+
+    # Send-state / retry-decision mirror (truth table).
+    def is_sent(state, account, fp):
+        return (state.get("baselineAccount") == account
+                and state.get("baselineFp") == fp
+                and state.get("sentAccount") == account
+                and state.get("sentFp") == fp
+                and state.get("sentAt") is not None)
+    sent = {"baselineAccount": "A", "baselineFp": "fp",
+            "sentAccount": "A", "sentFp": "fp", "sentAt": 1}
+    ok(is_sent(sent, "A", "fp"), "send.isSent")
+    ok(not is_sent(sent, "B", "fp"), "send.wrong-account")
+    engine = (root / "Sources/WorkflowEngine.swift").read_text(
+        encoding="utf-8")
+    for needle in ("enum WorkflowRetryDecision",
+                   "case waitForReply", "case normalizeNode",
+                   "resetReplans", "static func mergedPlan",
+                   "enum PureLogicSelfTests"):
+        ok(needle in engine, f"engine.{needle}")
+
+    # ZipArchive mirror: stored zip round-trip + CRC vector.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("a.txt", b"hello")
+        z.writestr("dir/b.bin", bytes([0, 1, 2, 255]))
+    with zipfile.ZipFile(io.BytesIO(buf.getvalue())) as z:
+        ok(z.read("a.txt") == b"hello", "zip.roundtrip")
+        ok(z.testzip() is None, "zip.crc-ok")
+    ok(binascii.crc32(b"123456789") & 0xFFFFFFFF == 0xCBF43926,
+       "zip.crc32-vector")
+    zip_src = (root / "Sources/ZipArchive.swift").read_text(
+        encoding="utf-8")
+    ok("isValidEntryPath" in zip_src
+       and '".."' in zip_src, "zip.traversal-guard")
+
+    # CredentialArchive: envelope constants + PBKDF2 vector
+    # (stdlib has no AES-GCM; the Swift DEBUG suite covers the
+    # sealed round-trip, this pins format/KDF parameters).
+    cred = (root / "Sources/CredentialArchive.swift").read_text(
+        encoding="utf-8")
+    for needle in ('magic = "MUSECRED"', "iterations: Int32 = 600_000",
+                   "headerLength = 56", "tagLength = 16"):
+        ok(needle in cred, f"cred.{needle}")
+    derived = hashlib.pbkdf2_hmac(
+        "sha256", b"password", b"salt", 1, 32)
+    ok(derived.hex() == "120fb6cffcf8b32c43e7225256c4f837"
+       "a86548c92ccc35480805987cb70be17b", "cred.pbkdf2-vector")
+
+    # parseResetDate mirror: epoch s/ms window, stale refusal.
+    def parse_reset(raw, now):
+        horizon = now + 366 * 24 * 3600
+        def valid(ts):
+            return ts if now - 3600 < ts <= horizon else None
+        if isinstance(raw, (int, float)):
+            seconds = raw / 1000 if raw > 1e11 else raw
+            return valid(seconds) if seconds > 0 else None
+        return None
+    now = time.time()
+    ok(parse_reset(now + 3600, now) is not None, "quota.epoch-s")
+    ok(parse_reset((now + 3600) * 1000, now) is not None,
+       "quota.epoch-ms")
+    ok(parse_reset(946684800, now) is None, "quota.stale")
+
+    # Blob filename mirror: traversal + bidi strip.
+    def sanitized(raw):
+        name = raw.replace("\\", "/").rsplit("/", 1)[-1]
+        name = "".join(c for c in name
+                       if ord(c) not in (0x202E, 0x200E, 0xFEFF))
+        return name.lstrip(". ") or "download"
+    ok(sanitized("../../etc/passwd") == "passwd",
+       "blob.traversal")
+    ok("\u202e" not in sanitized("invoice\u202efdp.exe"),
+       "blob.bidi")
+
+    # Metrics / constraints tripwires.
+    app_src = (root / "Sources/MuseLauncherApp.swift").read_text(
+        encoding="utf-8")
+    for needle in ("OSSignposter", "MXMetricManager",
+                   "ColdStartToFirstFrame"):
+        ok(needle in app_src, f"metrics.{needle}")
+    store_src = (root / "Sources/WebViewStore.swift").read_text(
+        encoding="utf-8")
+    for needle in ("AccountSwitchToFirstScreen",
+                   "MakeWebViewToDidFinish", "BackgroundRelease",
+                   "beginBackgroundGraceIfNeeded",
+                   "NavigationStateStore", "takeSnapshot",
+                   "documentStartBundle", "documentEndDarkBundle"):
+        ok(needle in store_src, f"store.{needle}")
+    browser_src = (root / "Sources/BrowserWebView.swift").read_text(
+        encoding="utf-8")
+    for needle in ("DownloadConfirmWait", "BlobFinish",
+                   "BlobFinalize"):
+        ok(needle in browser_src, f"browser.{needle}")
+    taskboard_src = (root / "Sources/TaskBoard.swift").read_text(
+        encoding="utf-8")
+    ok("TaskBoardRefresh" in taskboard_src, "taskboard.refresh-metric")
+    bg = sum(
+        (root / "Sources" / f).read_text(encoding="utf-8")
+        .count("beginBackgroundTask")
+        for f in os.listdir(root / "Sources")
+        if f.endswith(".swift"))
+    # Exactly two: delete-account data-store cleanup and the
+    # 8s blob-write grace on backgrounding. No WebView keep-alive.
+    ok(bg == 2, "constraints.background-task-count")
+
+    # JS extraction + node --check (P2-3). Multiline Swift
+    # literals only; interpolations become 0. Single-line
+    # concatenated scripts are covered by the bundle run and
+    # the Swift parse, noted in README.
+    scripts = {}
+    for rel in ("Sources/Scripts.swift", "Sources/FeatureWeb.swift"):
+        text = (root / rel).read_text(encoding="utf-8")
+        for m in re.finditer(
+                r'(?:static let|static func|let) (\w+)[^\n=]*'
+                r'(?:=[^\n]*)?"""(.*?)"""', text, re.S):
+            name, body = m.group(1), m.group(2)
+            lines = body.split("\n")
+            # Swift strips the closing delimiter indentation;
+            # approximate with the minimum non-empty indent.
+            indents = [len(ln) - len(ln.lstrip(" "))
+                       for ln in lines[1:] if ln.strip()]
+            cut = min(indents) if indents else 0
+            js = "\n".join(ln[cut:] if len(ln) >= cut else ln
+                           for ln in lines)
+            js = re.sub(r"\\\((?:[^()]|\([^()]*\))*\)", "0", js)
+            js = js.replace("\\\\", "\\")
+            if "(" in js or "function" in js:
+                scripts.setdefault(name, js)
+    ok(len(scripts) >= 20, f"js.extracted-{len(scripts)}")
+    node = None
+    for cand in ("node", "nodejs"):
+        try:
+            subprocess.run([cand, "--version"],
+                           capture_output=True, timeout=10)
+            node = cand
+            break
+        except Exception:
+            pass
+    if node is None:
+        print("selftest: node not found, JS syntax check "
+              "skipped (CI macOS runners provide node)")
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, js in sorted(scripts.items()):
+                path = Path(tmp) / f"{name}.js"
+                # Wrap: callAsyncJavaScript bodies use
+                # top-level await/return, valid only in a
+                # function; IIFE scripts nest harmlessly.
+                path.write_text(
+                    "(async function () {\n" + js + "\n});\n",
+                    encoding="utf-8")
+                proc = subprocess.run(
+                    [node, "--check", str(path)],
+                    capture_output=True, text=True, timeout=30)
+                ok(proc.returncode == 0,
+                   f"js.check.{name}: {proc.stderr[:200]}")
+            # P2-1 bundle dispatch: muse-only module must not
+            # run off muse.ai, and must run on it.
+            bundle = (
+                "(function () {\n"
+                "  var isMuseHost = /(^|\\.)muse\\.ai$/i"
+                ".test(location.hostname);\n"
+                "  if (isMuseHost) { try {\n"
+                + scripts.get("headerAvatarRepairScript", "")
+                + "\n  } catch (e) {} }\n})();\n")
+            for host, want in (("example.com", "undefined"),
+                               ("muse.ai", "true")):
+                harness = (
+                    f"global.location = {{hostname: '{host}',"
+                    " protocol: 'https:', pathname: '/',"
+                    " href: 'https://x/' };\n"
+                    "global.window = global;\n"
+                    "global.document = {"
+                    " addEventListener: function () {},"
+                    " querySelectorAll: function () {"
+                    " return []; },"
+                    " documentElement: {} };\n"
+                    + bundle
+                    + "\nconsole.log(String("
+                    "window.__mlHeaderAvatarRepair));\n")
+                path = Path(tmp) / "bundle.js"
+                path.write_text(harness, encoding="utf-8")
+                proc = subprocess.run(
+                    [node, str(path)], capture_output=True,
+                    text=True, timeout=30)
+                ok(proc.stdout.strip() == want,
+                   f"js.bundle-dispatch.{host}="
+                   f"{proc.stdout.strip()} err={proc.stderr[:200]}")
+    print(f"Selftest passed: {len(passed)} checks "
+          f"({len(scripts)} JS literals extracted).")
+
+if MODE == "--selftest":
+    selftest(Path(ARGS[0]).resolve() if ARGS else DEFAULT_ROOT)
+elif MODE == "--structured":
     structured(Path(ARGS[0]).resolve() if ARGS else DEFAULT_ROOT)
 elif MODE == "--ipa":
     check(len(ARGS) >= 1, "--ipa needs a path")
@@ -809,9 +1150,10 @@ PY
 fi
 # Default mode: structured checks, then Swift syntax parse.
 sh "$ROOT/Scripts/validate-swift-syntax.sh" --structured "$ROOT"
+sh "$ROOT/Scripts/validate-swift-syntax.sh" --selftest "$ROOT"
 if ! command -v swiftc >/dev/null 2>&1; then
   echo "error: swiftc not found; install Xcode Command Line Tools or Swift." >&2
   exit 2
 fi
-find "$ROOT/Sources" "$ROOT/ShareExtension" -type f -name '*.swift' -print0 | xargs -0 swiftc -frontend -parse
+find "$ROOT/Sources" "$ROOT/ShareExtension" "$ROOT/Tests" -type f -name '*.swift' -print0 | xargs -0 swiftc -frontend -parse
 printf '%s\n' "Swift syntax parse passed. (This is not an iOS/Xcode build or runtime test.)"

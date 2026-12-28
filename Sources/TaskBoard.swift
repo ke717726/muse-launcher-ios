@@ -64,7 +64,9 @@ final class TaskBoardStore: ObservableObject {
            !showSpinner { return }
         refreshInFlight = true
         if showSpinner, !isRefreshing { isRefreshing = true }
+        AppMetrics.begin("TaskBoardRefresh")
         defer {
+            AppMetrics.end("TaskBoardRefresh")
             refreshInFlight = false
             if showSpinner, isRefreshing { isRefreshing = false }
         }
@@ -149,6 +151,49 @@ final class TaskBoardStore: ObservableObject {
         if changed { lastRefreshedAt = Date() }
     }
 
+    /// P2-2: one pushed snapshot from the page probe. Same
+    /// parse/caps/transition recording as a poll result, so
+    /// push and poll can interleave without double history.
+    func ingestPushed(
+        accountID: UUID, accountName: String, json: String
+    ) {
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(
+                  with: data
+              ) as? [String: Any],
+              let status = AccountTaskStatus(
+                  rawValue: object["status"] as? String ?? ""
+              ) else { return }
+        let snapshot = AccountTaskSnapshot(
+            accountID: accountID,
+            accountName: accountName,
+            status: status,
+            title: String(
+                (object["title"] as? String ?? "").prefix(160)
+            ),
+            urlString: String(
+                (object["url"] as? String ?? "").prefix(2048)
+            ),
+            summary: String(
+                (object["summary"] as? String ?? "").prefix(200)
+            ),
+            updatedAt: Date()
+        )
+        if let item = recordTransition(snapshot) {
+            history = Array(( [item] + history).prefix(50))
+        }
+        if var old = snapshots[accountID] {
+            old.updatedAt = snapshot.updatedAt
+            if old != snapshot {
+                snapshots[accountID] = snapshot
+                lastRefreshedAt = Date()
+            }
+        } else {
+            snapshots[accountID] = snapshot
+            lastRefreshedAt = Date()
+        }
+    }
+
     /// Returns the history item for a running/waiting -> idle
     /// transition; the caller batches items into one publish.
     private func recordTransition(
@@ -176,6 +221,16 @@ final class TaskBoardStore: ObservableObject {
         webView: WKWebView, account: Account,
         allowDuringKeyboard: Bool = false
     ) async -> AccountTaskSnapshot {
+        AppMetrics.begin(
+            "TaskBoardProbe",
+            key: "taskBoardProbe:\(account.id.uuidString)"
+        )
+        defer {
+            AppMetrics.end(
+                "TaskBoardProbe",
+                key: "taskBoardProbe:\(account.id.uuidString)"
+            )
+        }
         func unknown() -> AccountTaskSnapshot {
             AccountTaskSnapshot(
                 accountID: account.id,

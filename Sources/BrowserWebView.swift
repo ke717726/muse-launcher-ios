@@ -158,6 +158,11 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// and the next finish/failure, so failures during recovery
     /// re-show the recovery overlay instead of a black page.
     private var awaitingRecovery = false
+    /// Last non-nil main-frame URL seen on the main thread.
+    /// `webView.url` can be nil after a WebContent process
+    /// termination; falling back to this keeps recovery on
+    /// the conversation the user was reading instead of home.
+    private var lastKnownURL: URL?
     private var lastState: BrowserNavigationState?
     private var lastPublishAt = Date.distantPast
     private var pendingPublish: DispatchWorkItem?
@@ -165,6 +170,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// recovery load fails — not on every termination, so the
     /// overlay never covers a page that is reloading fine.
     var onTerminated: ((UUID) -> Void)?
+    /// P2-2: task-board status push from the probe script
+    /// (accountID, snapshot JSON). Set by WebViewStore.
+    var onTaskBoardEvent: ((UUID, String) -> Void)?
     /// Mirrors WebViewStore.loadBlockedReasons for this account
     /// (fail-closed cookie cleanup). While true, no
     /// recovery path here may navigate: reloading or loading
@@ -186,6 +194,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// Script-message name the injected blob/data download hook
     /// posts to (see InjectedScripts.downloadHookScript).
     static let downloadMessageHandlerName = "mlDownload"
+    static let taskBoardMessageHandlerName = "mlTaskBoard"
     /// Cap for the JS blob/data path: the bytes cross the
     /// script-message bridge as base64 chunks and are written
     /// incrementally, but an unbounded transfer could still fill
@@ -284,6 +293,17 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// Retained until finish/failure so the download and its
     /// chosen destination outlive the navigation that spawned it.
     private var activeDownloads: [ObjectIdentifier: ActiveDownload] = [:]
+    /// Blob transfers in flight OR finished external blobs
+    /// awaiting the user's download confirmation.
+    /// WKDownloads are tracked separately in
+    /// activeDownloads and kept alive by
+    /// downloadSelfRetain, so this deliberately does not
+    /// cover them -- handleEnterBackground may still
+    /// release a prewarm page with an active WKDownload.
+    var hasActiveBlobTransfers: Bool {
+        !blobTransfers.isEmpty
+            || pendingExternalBlobConfirms > 0
+    }
     /// WKDownload.delegate is weak and WebViewStore drops this
     /// delegate on eviction/rebuild; self-retain while a download
     /// is in flight so finish/failure (picker, partial cleanup)
@@ -370,6 +390,54 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         }
     }
     private var blobTransfers: [String: BlobTransfer] = [:]
+    /// External blobs whose bytes are complete and sitting
+    /// in a temp file awaiting native confirmation. They
+    /// still occupy the external concurrency slot (and one
+    /// of the two total slots): finishBlobTransfer removes
+    /// the transfer from blobTransfers before confirming,
+    /// so without this count a second external transfer
+    /// passed the concurrency check, consumed a
+    /// 3-per-minute start, and was then silently discarded
+    /// when its confirmation found the first alert up.
+    /// Incremented on the main thread in finishBlobTransfer,
+    /// decremented exactly once on every terminal path
+    /// (write failure, confirm, cancel, timeout, queue-full
+    /// or presentation failure -- all funnel through the
+    /// confirmation completion).
+    private var pendingExternalBlobConfirms = 0
+
+    /// One queued non-Muse download confirmation. Blob
+    /// confirmations and WKDownload (server download)
+    /// confirmations share this serial queue: only one
+    /// confirmation alert is ever presented at a time, the
+    /// rest wait their turn instead of being silently
+    /// refused because another alert occupied the presenter.
+    private struct DownloadConfirmRequest {
+        let host: String?
+        let fileName: String?
+        let deadline: Date
+        let completion: (Bool) -> Void
+    }
+    private struct ActiveDownloadConfirm {
+        let id: UUID
+        let request: DownloadConfirmRequest
+        var alert: UIAlertController?
+        var timeoutWorkItem: DispatchWorkItem?
+    }
+    private var downloadConfirmQueue: [DownloadConfirmRequest] = []
+    private var activeDownloadConfirm: ActiveDownloadConfirm?
+    /// Queued + active confirmations cap: a page firing
+    /// drive-by downloads must not queue unbounded alerts
+    /// (each retains its temp file / decision handler).
+    /// Excess requests are refused with a visible busy
+    /// alert, never silently.
+    private static let maxPendingDownloadConfirms = 4
+    /// A confirmation (queued or presented) that is not
+    /// answered within this window is refused, its alert
+    /// dismissed and its temp file / decision handler
+    /// released, with a visible busy alert. Bounds the
+    /// self-retain a pending confirmation holds.
+    private static let downloadConfirmTimeout: TimeInterval = 60
     /// Self-retain while a blob transfer is in flight, like
     /// downloadSelfRetain: eviction/rebuild dropping this
     /// delegate must not silently delete a nearly-complete
@@ -484,66 +552,202 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     /// Confirmation for a non-Muse download with no user
-    /// gesture (script/subframe drive-by). Completion is
-    /// always called exactly once; no presenter = refuse.
+    /// gesture (script/subframe drive-by), and for external
+    /// blob downloads before their temp file lands in
+    /// Downloads. Requests are serialised through
+    /// downloadConfirmQueue (shared by both paths): a
+    /// second confirmation waits for the first instead of
+    /// being silently refused because an alert already
+    /// occupies the presenter. Completion is always called
+    /// exactly once -- confirm, cancel, queue-full,
+    /// presentation failure after retries, or the
+    /// downloadConfirmTimeout deadline -- and every refusal
+    /// except an explicit user cancel shows a visible busy
+    /// alert, so a download is never dropped silently.
     private func confirmNonMuseDownload(
         host: String?,
-        webView: WKWebView?,
         fileName: String? = nil,
         completion: @escaping (Bool) -> Void
     ) {
+        // Confirmation-wait interval (queue + presentation +
+        // user decision). The wrapped completion is the
+        // exactly-once funnel for every terminal path, so
+        // the interval always ends exactly once. No payload.
+        let metricKey = "downloadConfirm:\(UUID().uuidString)"
+        AppMetrics.begin("DownloadConfirmWait", key: metricKey)
+        let wrappedCompletion: (Bool) -> Void = { confirmed in
+            AppMetrics.end("DownloadConfirmWait", key: metricKey)
+            completion(confirmed)
+        }
         DispatchQueue.main.async { [self] in
-            // Exactly-once box (68 audit P2): a presentation
-            // UIKit silently drops (presenter mid-transition /
-            // not in a window / already presenting) must still
-            // resolve the decision handler with false instead
-            // of hanging the navigation forever.
-            var completed = false
-            func complete(_ value: Bool) {
-                guard !completed else { return }
-                completed = true
-                completion(value)
-            }
-            guard let presenter = downloadPresenter(),
-                  presenter.presentedViewController == nil,
-                  presenter.view.window != nil,
-                  !presenter.isBeingPresented,
-                  !presenter.isBeingDismissed else {
-                complete(false)
+            let pending = downloadConfirmQueue.count
+                + (activeDownloadConfirm == nil ? 0 : 1)
+            guard pending
+                    < Self.maxPendingDownloadConfirms else {
+                wrappedCompletion(false)
+                presentBlockedDownloadAlert(
+                    message: t("download_busy"), host: host
+                )
                 return
             }
-            let alert = UIAlertController(
-                title: localized(
-                    zh: "下载文件？", en: "Download file?"
+            downloadConfirmQueue.append(DownloadConfirmRequest(
+                host: host,
+                fileName: fileName,
+                deadline: Date().addingTimeInterval(
+                    Self.downloadConfirmTimeout
                 ),
-                message: localized(
-                    zh: "\(host ?? "") 想要下载文件\(fileName.map { "「\($0)」" } ?? "")到本机。",
-                    en: "\(host ?? "") wants to download \(fileName ?? "a file") to this device."
-                ),
-                preferredStyle: .alert
-            )
-            alert.addAction(UIAlertAction(
-                title: t("cancel"), style: .cancel
-            ) { _ in complete(false) })
-            alert.addAction(UIAlertAction(
-                title: localized(zh: "下载", en: "Download"),
-                style: .default
-            ) { _ in complete(true) })
-            presenter.present(alert, animated: true) {
-                if alert.presentingViewController == nil {
-                    complete(false)
-                }
+                completion: wrappedCompletion
+            ))
+            pumpDownloadConfirmQueue()
+        }
+    }
+
+    /// Presents the next queued confirmation, if none is
+    /// active. The active request's timeout is armed here;
+    /// a queued request whose deadline already passed while
+    /// waiting is refused (visibly) by the attempt below
+    /// instead of presenting a stale alert.
+    private func pumpDownloadConfirmQueue() {
+        guard activeDownloadConfirm == nil,
+              !downloadConfirmQueue.isEmpty else { return }
+        let request = downloadConfirmQueue.removeFirst()
+        let id = UUID()
+        let remaining = request.deadline.timeIntervalSinceNow
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.activeDownloadConfirm?.id == id else {
+                return
             }
-            // Hard fallback: if the alert never actually
-            // presented within the animation window, refuse.
+            // Unanswered for the full window: dismiss the
+            // alert (if up) and refuse, so the temp file /
+            // decision handler / self-retain are released
+            // instead of leaking for the process lifetime.
+            self.activeDownloadConfirm?.alert?
+                .dismiss(animated: true)
+            self.finishDownloadConfirm(
+                id: id, value: false, showBusyNotice: true
+            )
+        }
+        activeDownloadConfirm = ActiveDownloadConfirm(
+            id: id, request: request,
+            alert: nil, timeoutWorkItem: timeout
+        )
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + max(0, remaining),
+            execute: timeout
+        )
+        attemptPresentDownloadConfirm(id: id)
+    }
+
+    private func attemptPresentDownloadConfirm(id: UUID) {
+        guard let active = activeDownloadConfirm,
+              active.id == id else { return }
+        let request = active.request
+        guard Date() < request.deadline else {
+            finishDownloadConfirm(
+                id: id, value: false, showBusyNotice: true
+            )
+            return
+        }
+        guard let presenter = downloadPresenter(),
+              presenter.presentedViewController == nil,
+              presenter.view.window != nil,
+              !presenter.isBeingPresented,
+              !presenter.isBeingDismissed else {
+            // Another alert/picker (possibly another
+            // account's confirmation) occupies the presenter:
+            // wait and retry until the deadline instead of
+            // the old immediate silent refusal.
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 1.5
-            ) {
-                if alert.presentingViewController == nil {
-                    complete(false)
-                }
+                deadline: .now() + 0.5
+            ) { [weak self] in
+                self?.attemptPresentDownloadConfirm(id: id)
+            }
+            return
+        }
+        let host = request.host
+        let fileName = request.fileName
+        let alert = UIAlertController(
+            title: localized(
+                zh: "下载文件？", en: "Download file?"
+            ),
+            message: localized(
+                zh: "\(host ?? "") 想要下载文件\(fileName.map { "「\($0)」" } ?? "")到本机。",
+                en: "\(host ?? "") wants to download \(fileName ?? "a file") to this device."
+            ),
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(
+            title: t("cancel"), style: .cancel
+        ) { [weak self] _ in
+            self?.finishDownloadConfirm(
+                id: id, value: false, showBusyNotice: false
+            )
+        })
+        alert.addAction(UIAlertAction(
+            title: localized(zh: "下载", en: "Download"),
+            style: .default
+        ) { [weak self] _ in
+            self?.finishDownloadConfirm(
+                id: id, value: true, showBusyNotice: false
+            )
+        })
+        activeDownloadConfirm?.alert = alert
+        presenter.present(alert, animated: true) {
+            [weak self, weak alert] in
+            // UIKit silently dropped the presentation
+            // (presenter mid-transition / not in a window):
+            // retry until the deadline rather than refusing
+            // silently. The id + identity checks keep a
+            // fast user answer (alert already dismissed,
+            // request finished) from re-presenting.
+            guard let self, let alert,
+                  alert.presentingViewController == nil,
+                  self.activeDownloadConfirm?.id == id,
+                  self.activeDownloadConfirm?.alert === alert
+            else { return }
+            self.activeDownloadConfirm?.alert = nil
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.5
+            ) { [weak self] in
+                self?.attemptPresentDownloadConfirm(id: id)
             }
         }
+        // Hard fallback: if the present completion never
+        // fires and the alert never actually presented,
+        // retry the same way (bounded by the deadline).
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 1.5
+        ) { [weak self, weak alert] in
+            guard let self, let alert,
+                  alert.presentingViewController == nil,
+                  self.activeDownloadConfirm?.id == id,
+                  self.activeDownloadConfirm?.alert === alert
+            else { return }
+            self.activeDownloadConfirm?.alert = nil
+            self.attemptPresentDownloadConfirm(id: id)
+        }
+    }
+
+    /// Exactly-once resolution of the active confirmation:
+    /// the id check makes user tap vs timeout vs dropped
+    /// presentation resolve once, releases the timeout and
+    /// the queue slot, then presents the next request.
+    private func finishDownloadConfirm(
+        id: UUID, value: Bool, showBusyNotice: Bool
+    ) {
+        guard let active = activeDownloadConfirm,
+              active.id == id else { return }
+        active.timeoutWorkItem?.cancel()
+        activeDownloadConfirm = nil
+        active.request.completion(value)
+        if showBusyNotice {
+            presentBlockedDownloadAlert(
+                message: t("download_busy"),
+                host: active.request.host
+            )
+        }
+        pumpDownloadConfirmQueue()
     }
 
     /// Unified non-Muse download gate (68 audit P2): every
@@ -555,14 +759,12 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// straight to the rate limit, as before.
     private func gateNonMuseDownload(
         host: String?,
-        webView: WKWebView,
         needsConfirm: Bool,
         completion: @escaping (Bool) -> Void
     ) {
         if needsConfirm, !URLPolicy.isMuseHost(host) {
-            confirmNonMuseDownload(
-                host: host, webView: webView
-            ) { [self] confirmed in
+            confirmNonMuseDownload(host: host) {
+                [self] confirmed in
                 completion(
                     confirmed && admitNonMuseDownload(host: host)
                 )
@@ -682,6 +884,12 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             hasCommitted: hasCommittedNavigation,
             loadError: loadError
         )
+        // https only: about:blank/blob/data must not overwrite
+        // the good session URL recovery falls back to.
+        if let url = state.currentURL,
+           url.scheme?.lowercased() == "https" {
+            lastKnownURL = url
+        }
         // KVO throttle: bucket progress, dedupe, max ~10/s while
         // loading — but only progress-only changes are throttled.
         // canGoBack/canGoForward/URL/isLoading changes publish
@@ -817,7 +1025,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 decisionHandler(.cancel)
             } else {
                 gateNonMuseDownload(
-                    host: sourceHost, webView: webView,
+                    host: sourceHost,
                     needsConfirm: !Self.isUserGestureAction(
                         navigationAction
                     )
@@ -945,7 +1153,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             // (68 P2): the http upgrade used to start the
             // download with neither.
             gateNonMuseDownload(
-                host: sourceHost, webView: webView,
+                host: sourceHost,
                 needsConfirm: !Self.isUserGestureAction(
                     navigationAction
                 )
@@ -1028,7 +1236,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 // confirms; main-frame attachment is gestured
                 // navigation. Both rate-limited (68 P2).
                 gateNonMuseDownload(
-                    host: pageHost, webView: webView,
+                    host: pageHost,
                     needsConfirm: !navigationResponse.isForMainFrame
                 ) { allowed in
                     decisionHandler(allowed ? .download : .cancel)
@@ -1524,8 +1732,13 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 self.awaitingRecovery = false
                 return
             }
-            if webView.url != nil { webView.reload() }
-            else { webView.load(URLRequest(url: WebViewStore.homeURL)) }
+            if webView.url != nil {
+                webView.reload()
+            } else if let fallback = self.lastKnownURL {
+                webView.load(URLRequest(url: fallback))
+            } else {
+                webView.load(URLRequest(url: WebViewStore.homeURL))
+            }
         }
         publishState(from: webView)
     }
@@ -1607,7 +1820,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 return nil
             }
             gateNonMuseDownload(
-                host: sourceHost ?? url.host, webView: webView,
+                host: sourceHost ?? url.host,
                 needsConfirm: !Self.isUserGestureAction(
                     navigationAction
                 )
@@ -1831,6 +2044,21 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
+        if message.name == Self.taskBoardMessageHandlerName {
+            // Probe push: muse.ai main frame only, bounded
+            // JSON string; anything else is dropped silently
+            // (a page posting here directly gains nothing --
+            // the payload only updates its own account's
+            // task-board row, same as the poll snapshot).
+            guard message.frameInfo.isMainFrame,
+                  URLPolicy.isMuseHost(
+                      message.frameInfo.request.url?.host
+                  ),
+                  let json = message.body as? String,
+                  json.count <= 4096 else { return }
+            onTaskBoardEvent?(accountID, json)
+            return
+        }
         let frameURL = message.frameInfo.request.url
         let isExternalFrame = !URLPolicy.isMuseHost(frameURL?.host)
         let rawBody = message.body as? [String: Any]
@@ -2031,9 +2259,16 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // the JS gesture gate is bypassable by direct
         // handler posts, so external concurrency is the
         // native hard bound (see userContentController).
+        // External blobs awaiting confirmation still occupy
+        // their slot (see pendingExternalBlobConfirms), so
+        // a second external begin is refused visibly here
+        // instead of consuming a rate-limit start and being
+        // discarded at its own confirmation.
         let externalInFlight = blobTransfers.values
             .filter { $0.isExternal }.count
-        guard blobTransfers.count < 2,
+            + pendingExternalBlobConfirms
+        guard blobTransfers.count
+                + pendingExternalBlobConfirms < 2,
               !isExternal || externalInFlight < 1 else {
             if shouldPresentBlobAlert(isExternal: isExternal) {
                 presentDownloadAlert(
@@ -2171,6 +2406,15 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         guard let transfer = blobTransfers.removeValue(forKey: id) else {
             return
         }
+        AppMetrics.event("BlobFinish")
+        // External: occupy the concurrency slot from this
+        // moment (main thread, before the write queue runs)
+        // until the confirmation resolves, so no second
+        // external transfer can slip through begin while
+        // this one waits for the user.
+        if transfer.isExternal {
+            pendingExternalBlobConfirms += 1
+        }
         // Queued behind every chunk write on the serial queue, so
         // close/size-check/move see the complete file. UI work
         // hops back to the main thread.
@@ -2178,7 +2422,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // between end and move must not delete the file. The
         // retain ends with this block; blobSelfRetain is
         // cleared below once no transfer remains.
-        if blobTransfers.isEmpty, !transfer.isExternal {
+        if blobTransfers.isEmpty,
+           pendingExternalBlobConfirms == 0 {
             blobSelfRetain = nil
         }
         blobWriteQueue.async { [self] in
@@ -2192,7 +2437,16 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                     && transfer.expectedSize != actualSize) {
                 try? FileManager.default.removeItem(at: transfer.tempURL)
                 DispatchQueue.main.async { [self] in
-                    if blobTransfers.isEmpty {
+                    // Terminal path for an external transfer
+                    // that never reached confirmation: release
+                    // its concurrency slot exactly once.
+                    if transfer.isExternal {
+                        pendingExternalBlobConfirms = max(
+                            0, pendingExternalBlobConfirms - 1
+                        )
+                    }
+                    if blobTransfers.isEmpty,
+                       pendingExternalBlobConfirms == 0 {
                         blobSelfRetain = nil
                     }
                 }
@@ -2211,7 +2465,6 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 DispatchQueue.main.async { [self] in
                     confirmNonMuseDownload(
                         host: transfer.sourceHost,
-                        webView: nil,
                         fileName: transfer.fileName.isEmpty
                             ? nil : String(transfer.fileName
                                 .unicodeScalars.filter {
@@ -2219,6 +2472,17 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                                         .contains($0)
                                 }.prefix(80))
                     ) { [self] confirmed in
+                        // Exactly-once completion (confirm /
+                        // cancel / timeout / queue-full /
+                        // presentation failure): release the
+                        // concurrency slot, and delete the
+                        // temp file on every refusal so no
+                        // partial download or self-retain
+                        // leaks. finalize runs on the write
+                        // queue behind any queued chunk work.
+                        pendingExternalBlobConfirms = max(
+                            0, pendingExternalBlobConfirms - 1
+                        )
                         blobWriteQueue.async { [self] in
                             if confirmed {
                                 finalizeBlobTransfer(transfer)
@@ -2228,7 +2492,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                                 )
                             }
                         }
-                        if blobTransfers.isEmpty {
+                        if blobTransfers.isEmpty,
+                           pendingExternalBlobConfirms == 0 {
                             blobSelfRetain = nil
                         }
                     }
@@ -2242,6 +2507,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// Move a completed blob temp file into Downloads.
     /// Runs on blobWriteQueue.
     private func finalizeBlobTransfer(_ transfer: BlobTransfer) {
+        let metricKey = "blobFinalize:\(ObjectIdentifier(transfer))"
+        AppMetrics.begin("BlobFinalize", key: metricKey)
+        defer { AppMetrics.end("BlobFinalize", key: metricKey) }
         // Same atomic reservation as WKDownload: the move below
         // is not the claim — another account could otherwise
         // reserve this name between the existence check and it.
@@ -2280,7 +2548,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // Behind queued writes: closing/deleting concurrently
         // with an in-flight chunk write could resurrect the
         // partial file or write into a closed handle.
-        if blobTransfers.isEmpty { blobSelfRetain = nil }
+        if blobTransfers.isEmpty,
+           pendingExternalBlobConfirms == 0 {
+            blobSelfRetain = nil
+        }
         blobWriteQueue.async {
             try? transfer.fileHandle.close()
             try? FileManager.default.removeItem(at: transfer.tempURL)

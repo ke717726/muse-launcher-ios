@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 // MARK: - Workflow models (clean-room, FEATURES.md section 1.7)

@@ -27,7 +27,7 @@ workflows:
             exit 1
           fi
           grep -qx 'hidden/' .gitignore
-          # File-set whitelist (56 files), same hard-coded list as
+          # File-set whitelist (59 files), same hard-coded list as
           # build.yml's guard and unpack-source.yml: tracked files, the
           # manifest file and this list must agree exactly, so a direct
           # push cannot bypass the manifest on this path either.
@@ -82,19 +82,22 @@ workflows:
           Sources/WorkflowEngine.swift
           Sources/WorkflowViews.swift
           Sources/ZipArchive.swift
+          Tests/MuseLauncherTests/LauncherDomainTests.swift
+          Tests/MuseLauncherTests/LauncherRuntimeTests.swift
+          Tests/MuseLauncherTests/SettingsAndBackupTests.swift
           codemagic.yaml
           en.lproj/InfoPlist.strings
           project-share.yml
           project.yml
           zh-Hans.lproj/InfoPlist.strings"
           printf '%s\n' "$EXPECTED_FILES" | LC_ALL=C sort > /tmp/expected-files.txt
-          test "$(wc -l < /tmp/expected-files.txt | tr -d ' ')" = "56"
+          test "$(wc -l < /tmp/expected-files.txt | tr -d ' ')" = "59"
           git ls-files | LC_ALL=C sort > /tmp/tracked-files.txt
           diff -u /tmp/expected-files.txt /tmp/tracked-files.txt \
-            || { echo "Tracked file set differs from the 56-file manifest whitelist; refusing to build" >&2; exit 1; }
+            || { echo "Tracked file set differs from the 59-file manifest whitelist; refusing to build" >&2; exit 1; }
           grep -v '^#' Scripts/source-manifest.txt | grep -v '^$' | LC_ALL=C sort > /tmp/manifest-files.txt
           diff -u /tmp/expected-files.txt /tmp/manifest-files.txt \
-            || { echo "Scripts/source-manifest.txt differs from the 56-file whitelist in codemagic.yaml" >&2; exit 1; }
+            || { echo "Scripts/source-manifest.txt differs from the 59-file whitelist in codemagic.yaml" >&2; exit 1; }
           if find . -path ./.git -prune -o \( -type l -o \( ! -type f ! -type d \) \) -print | grep -q .; then
             echo "Refusing tree with symlink/special files" >&2
             exit 1
@@ -104,6 +107,7 @@ workflows:
           # strings/L10n/icon/project values/action pins/exec bits),
           # not grep substrings. Same checks, same verdict, both CIs.
           sh Scripts/validate-swift-syntax.sh --structured .
+          sh Scripts/validate-swift-syntax.sh --selftest .
           COMMIT_SHA=$(git rev-parse HEAD)
           echo "Building commit: $COMMIT_SHA"
           # Pinned Xcode 26.4 (environment.xcode above), verified: fail

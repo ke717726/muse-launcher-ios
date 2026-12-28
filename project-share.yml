@@ -87,8 +87,8 @@ targets:
         # warnings and cannot break the Release build; complete would
         # flood CI with WebKit-delegate warnings nobody has triaged
         # yet. Raise to complete only after a warning-free CI run.
-        # There is no test target, so this plus the static validator
-        # (Scripts/validate-swift-syntax.sh) is the concurrency gate.
+        # This overlay carries no test target (project.yml does);
+        # the static validator is its concurrency gate.
         SWIFT_STRICT_CONCURRENCY: targeted
         # CI overrides this with the exact commit SHA (xcodebuild
         # SOURCE_COMMIT=$GITHUB_SHA); Info.plist stamps it as

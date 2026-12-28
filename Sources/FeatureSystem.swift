@@ -851,6 +851,16 @@ enum ContentRuleLists {
     @MainActor
     private static var generations: [ObjectIdentifier: Int] = [:]
 
+    /// Controllers with an apply() compile in flight, by
+    /// count (several applies for one controller can overlap).
+    /// Generation pruning must retain these entries: dropping
+    /// one made the in-flight apply's post-compile check
+    /// (`generations[key] == generation`) fail and silently
+    /// discard a valid rule update (fail-closed, but lost).
+    @MainActor
+    private static var inFlightGenerations:
+        [ObjectIdentifier: Int] = [:]
+
     /// What is currently installed on each controller, by
     /// feature. A failed compile must retain the previously
     /// installed list (fail closed), which requires knowing
@@ -914,7 +924,20 @@ enum ContentRuleLists {
         let next = (generations[key] ?? 0) + 1
         generations[key] = next
         if generations.count > 64 {
-            generations = [key: next]
+            // Prune only settled entries: the current
+            // controller and every controller with an apply
+            // still in flight keep their generation, so a
+            // long session creating >64 controllers cannot
+            // discard an in-flight rule update. Settled
+            // entries are safe to drop -- a later apply for
+            // that controller just restarts its count, and
+            // no stale apply remains to alias the new count
+            // (an in-flight apply retains its controller, so
+            // its address cannot be reused either).
+            generations = generations.filter { entry in
+                entry.key == key
+                    || (inFlightGenerations[entry.key] ?? 0) > 0
+            }
         }
         return next
     }
@@ -957,6 +980,19 @@ enum ContentRuleLists {
         // left rule-less during compilation, and a stale apply
         // finishing late cannot overwrite a newer one.
         let generation = nextGeneration(for: controller)
+        let generationKey = ObjectIdentifier(controller)
+        inFlightGenerations[generationKey, default: 0] += 1
+        defer {
+            let remaining =
+                (inFlightGenerations[generationKey] ?? 1) - 1
+            if remaining > 0 {
+                inFlightGenerations[generationKey] = remaining
+            } else {
+                inFlightGenerations.removeValue(
+                    forKey: generationKey
+                )
+            }
+        }
         let wantLock = FeatureFlags.domainLockEnabled
         let wantTracker = FeatureFlags.trackerBlockingEnabled
         var lockList: WKContentRuleList?

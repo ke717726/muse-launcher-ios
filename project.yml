@@ -70,20 +70,60 @@ targets:
         # warnings and cannot break the Release build; complete would
         # flood CI with WebKit-delegate warnings nobody has triaged
         # yet. Raise to complete only after a warning-free CI run.
-        # There is no test target, so this plus the static validator
-        # (Scripts/validate-swift-syntax.sh) is the concurrency gate.
+        # The MuseLauncherTests unit tests plus the static validator
+        # (Scripts/validate-swift-syntax.sh) are the concurrency gate.
         SWIFT_STRICT_CONCURRENCY: targeted
         # CI overrides this with the exact commit SHA (xcodebuild
         # SOURCE_COMMIT=$GITHUB_SHA); Info.plist stamps it as
         # MuseLauncherSourceCommit so same-version IPAs from different
         # commits are distinguishable. Manual builds leave it empty.
         SOURCE_COMMIT: ""
+      configs:
+        Debug:
+          # @testable import MuseLauncher in Tests/ requires the
+          # app module built with testability in Debug only; the
+          # Release IPA must not ship internal-symbol exposure.
+          ENABLE_TESTABILITY: YES
+
+  MuseLauncherTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+        buildPhase: sources
+    dependencies:
+      - target: MuseLauncher
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.misskey24.muselauncher.tests
+        PRODUCT_NAME: MuseLauncherTests
+        MARKETING_VERSION: "1.5.8"
+        CURRENT_PROJECT_VERSION: "69"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_PREVIEWS: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SWIFT_STRICT_CONCURRENCY: targeted
+        # Explicit host/loader (XcodeGen also derives these for a
+        # unit-test target depending on an app; pinning them keeps
+        # a generator change from silently unhosting the tests).
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/MuseLauncher.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MuseLauncher"
+        BUNDLE_LOADER: "$(TEST_HOST)"
 
 schemes:
   MuseLauncher:
     build:
       targets:
         MuseLauncher: all
+        MuseLauncherTests: [test]
+    test:
+      config: Debug
+      targets:
+        - MuseLauncherTests
     run:
       config: Debug
     archive:

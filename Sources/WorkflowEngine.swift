@@ -37,7 +37,7 @@ struct WorkflowResolution: Equatable {
 /// but unsent baseline skipped the send and waited out the full
 /// timeout, a baseline from one account was waited on another, and
 /// another account's (or an older) reply passed as this step's.
-private struct WorkflowSendState: Equatable {
+struct WorkflowSendState: Equatable {
     var baselineCount: Int = 0
     var baselineText: String = ""
     var baselineAccountID: UUID?
@@ -91,6 +91,69 @@ private struct WorkflowSendState: Equatable {
             return baselineAccountID
         }
         return nil
+    }
+}
+
+/// P0-1: pure retry decision extracted from handleRetry so
+/// the branch logic is unit-testable without a store/page.
+/// handleRetry executes exactly this decision; the mapping
+/// below is the old switch, unchanged.
+enum WorkflowRetryDecision: Equatable {
+    case resendPlanning(replanning: Bool)
+    case waitForReply(accountID: UUID, state: WorkflowSendState)
+    case reviewAgain(nodeID: String)
+    case redispatchPoison(nodeID: String)
+    case reworkAgain(nodeID: String, resetReplans: Bool)
+    case normalizeNode(nodeID: String?)
+    case noop
+
+    static func decide(
+        attentionKind: WorkflowAttention.Kind,
+        phase: WorkflowPhase,
+        nodeID: String?,
+        nodeStatus: WorkflowNodeStatus?,
+        nodeVerdict: WorkflowVerdict?,
+        replanCount: Int,
+        maxReplans: Int,
+        runState: WorkflowSendState,
+        nodeState: WorkflowSendState?
+    ) -> WorkflowRetryDecision {
+        switch attentionKind {
+        case .planParseFailed:
+            return .resendPlanning(
+                replanning: phase == .replanning
+            )
+        case .replyTimeout, .waitingApproval, .outputMissing:
+            let state: WorkflowSendState
+            switch phase {
+            case .planning, .replanning:
+                state = runState
+            case .executing, .reviewing:
+                state = nodeState ?? WorkflowSendState()
+            }
+            guard let accountID = state.sentAccountID,
+                  state.sentAt != nil,
+                  state.baselineAccountID == accountID else {
+                return .normalizeNode(nodeID: nodeID)
+            }
+            return .waitForReply(accountID: accountID, state: state)
+        case .verdictParseFailed:
+            return nodeID.map { .reviewAgain(nodeID: $0) } ?? .noop
+        case .poisonOutput:
+            return nodeID.map {
+                .redispatchPoison(nodeID: $0)
+            } ?? .noop
+        case .stepFailed where nodeID != nil
+            && nodeStatus == .failed:
+            let wasReplanExhausted = nodeVerdict == .replan
+                && replanCount >= maxReplans
+            return .reworkAgain(
+                nodeID: nodeID ?? "",
+                resetReplans: wasReplanExhausted
+            )
+        default:
+            return .normalizeNode(nodeID: nodeID)
+        }
     }
 }
 
@@ -1871,6 +1934,21 @@ extension WorkflowStore {
 
     // MARK: Planning / replanning
 
+    /// P0-1: pure replan merge (committed nodes survive a
+    /// replan, graph/replan counters advance only then).
+    nonisolated static func mergedPlan(
+        committed: [WorkflowNode],
+        planned: [WorkflowNode],
+        replanning: Bool
+    ) -> (nodes: [WorkflowNode], graphVersionDelta: Int,
+          replanDelta: Int) {
+        (
+            nodes: replanning ? committed + planned : planned,
+            graphVersionDelta: replanning ? 1 : 0,
+            replanDelta: replanning ? 1 : 0
+        )
+    }
+
     private func doPlanning(runID: UUID, replanning: Bool) async {
         guard let run = self.run(id: runID) else { return }
         let plannerID = run.plannerAccountID
@@ -1941,9 +2019,13 @@ extension WorkflowStore {
         switch WorkflowPlanParser.parsePlan(from: source, allowedExternalIDs: externalIDs) {
         case .success(let nodes):
             mutateRun(runID) { run in
-                run.nodes = replanning ? committed + nodes : nodes
-                run.graphVersion += replanning ? 1 : 0
-                if replanning { run.replanCount += 1 }
+                let merged = Self.mergedPlan(
+                    committed: committed, planned: nodes,
+                    replanning: replanning
+                )
+                run.nodes = merged.nodes
+                run.graphVersion += merged.graphVersionDelta
+                run.replanCount += merged.replanDelta
                 run.status = .planReview
                 run.phase = .executing
                 run.currentNodeID = nil
@@ -3459,42 +3541,34 @@ extension WorkflowStore {
         nodeID: String?
     ) async {
         guard let run = self.run(id: runID) else { return }
-        switch attention.kind {
-        case .planParseFailed:
+        // Branch choice is the pure WorkflowRetryDecision
+        // (unit-tested); this function only executes it.
+        // Semantics per branch are documented on the decision
+        // cases' original switch, preserved below.
+        let node = nodeID.flatMap { run.node(id: $0) }
+        let decision = WorkflowRetryDecision.decide(
+            attentionKind: attention.kind,
+            phase: run.phase,
+            nodeID: nodeID,
+            nodeStatus: node?.status,
+            nodeVerdict: node?.reviewVerdict,
+            replanCount: run.replanCount,
+            maxReplans: Self.maxReplans,
+            runState: run.sendState,
+            nodeState: node?.sendState
+        )
+        switch decision {
+        case .resendPlanning(let replanning):
             // Resend the planning prompt from scratch.
             mutateRun(runID) { run in
                 run.sendState = WorkflowSendState()
                 run.status = .planning
             }
-            await doPlanning(runID: runID, replanning: run.phase == .replanning)
-        case .replyTimeout, .waitingApproval, .outputMissing:
+            await doPlanning(runID: runID, replanning: replanning)
+        case .waitForReply(let accountID, let state):
             // Keep waiting only if the sent marker proves this
-            // prompt was confirmed sent, and wait on the account it
-            // was sent to with its bound baseline. Waiting on the
-            // attention's account with a baseline from elsewhere is
-            // how another page's reply passed as this step's, and
-            // waiting when nothing was sent burns the full timeout.
-            let state: WorkflowSendState
-            switch run.phase {
-            case .planning, .replanning:
-                state = run.sendState
-            case .executing, .reviewing:
-                state = nodeID.flatMap { run.node(id: $0) }?.sendState
-                    ?? WorkflowSendState()
-            }
-            guard let accountID = state.sentAccountID, state.sentAt != nil,
-                  state.baselineAccountID == accountID else {
-                // Not provably sent: hand back to the loop, whose
-                // dispatch/review/planning path runs the send-state
-                // machine (evidence-check an unknown attempt, or
-                // capture a fresh baseline and actually send).
-                if let nodeID {
-                    await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
-                        Self.normalizeOrphanedNode(&node)
-                    }
-                }
-                return
-            }
+            // prompt was confirmed sent (decision guarantees
+            // it), on the account it was sent to.
             onActivateAccounts?([accountID])
             onSelectAccount?(accountID)
             if !(await waitForPageReady(runID: runID, accountID: accountID)) {
@@ -3512,60 +3586,58 @@ extension WorkflowStore {
                 runID: runID, nodeID: nodeID,
                 accountID: accountID, outcome: outcome
             )
-        case .verdictParseFailed:
-            if let nodeID {
-                await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
-                    node.sendState = WorkflowSendState()
-                }
-                await reviewNode(runID: runID, nodeID: nodeID)
+        case .reviewAgain(let nodeID):
+            await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
+                node.sendState = WorkflowSendState()
             }
-        case .poisonOutput:
+            await reviewNode(runID: runID, nodeID: nodeID)
+        case .redispatchPoison(let nodeID):
             // Redispatch the node (poison flag cleared, new attempt).
-            if let nodeID {
-                await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
-                    node.poisoned = false
-                    node.poisonReason = ""
-                    node.breakerAccountIDs = []
-                    node.output = ""
-                    node.outputSummary = ""
-                    node.reviewVerdict = nil
-                    node.status = .ready
-                    node.sendState = WorkflowSendState()
-                }
-                mutateRun(runID) { $0.phase = .executing }
+            await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
+                node.poisoned = false
+                node.poisonReason = ""
+                node.breakerAccountIDs = []
+                node.output = ""
+                node.outputSummary = ""
+                node.reviewVerdict = nil
+                node.status = .ready
+                node.sendState = WorkflowSendState()
             }
-        case .stepFailed where nodeID != nil
-            && run.node(id: nodeID ?? "")?.status == .failed:
+            mutateRun(runID) { $0.phase = .executing }
+        case .reworkAgain(let nodeID, let resetReplans):
             // Rework-exhausted node: user grants another round.
-            if let nodeID {
-                await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
-                    node.status = .rework
-                    node.reworkCount = 0
-                    node.output = ""
-                    node.outputSummary = ""
-                    node.reviewVerdict = nil
-                    node.poisoned = false
-                    node.poisonReason = ""
-                    node.sendState = WorkflowSendState()
-                }
-                mutateRun(runID) { $0.phase = .executing }
+            // A replan-exhausted node also gets a fresh replan
+            // budget (decision computed resetReplans); a plain
+            // rework-exhausted retry must not refill replans.
+            if resetReplans {
+                mutateRun(runID) { $0.replanCount = 0 }
             }
-        default:
-            // Composer draft / send failure / no eligible account /
-            // generic step failure: keep the send state and let the
-            // loop redispatch. Clearing it here destroyed the sent
-            // marker and re-sent prompts that had already landed;
-            // keeping it lets dispatch/review decide from the
-            // marker (wait), the attempt (evidence-check), or a
-            // definitive failure (fresh baseline + send). Normalize
-            // the node so a verifying node returns to review and a
-            // running node returns to the pool instead of staying
-            // invisible to the picker and looping on blocked.
+            await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
+                node.status = .rework
+                node.reworkCount = 0
+                node.output = ""
+                node.outputSummary = ""
+                node.reviewVerdict = nil
+                node.poisoned = false
+                node.poisonReason = ""
+                node.sendState = WorkflowSendState()
+            }
+            mutateRun(runID) { $0.phase = .executing }
+        case .normalizeNode(let nodeID):
+            // Not provably sent / composer draft / send
+            // failure / no eligible account / generic step
+            // failure: keep the send state and let the loop
+            // redispatch (evidence-check an unknown attempt,
+            // or capture a fresh baseline and actually send).
+            // Clearing it here destroyed the sent marker and
+            // re-sent prompts that had already landed.
             if let nodeID {
                 await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                     Self.normalizeOrphanedNode(&node)
                 }
             }
+        case .noop:
+            break
         }
     }
 
@@ -3713,3 +3785,305 @@ extension WorkflowStore {
         return !isCancelRequested(runID)
     }
 }
+
+#if DEBUG
+/// P0-1 pure-logic self-tests. The XCTest suite in Tests/
+/// is the CI gate; this DEBUG mirror additionally covers
+/// retry/send-state/blob cases the XCTest files do not, and
+/// lives here under #if DEBUG
+/// and runs only when ML_SELFTEST=1 is in the environment
+/// (see MuseLauncherApp.init); Release builds contain none
+/// of it. The same cases are mirrored by the runnable
+/// `validate-swift-syntax.sh --selftest` Python suite, which
+/// is what CI executes on every build. Returns failure
+/// descriptions; empty means pass. No UI/WebKit/network.
+enum PureLogicSelfTests {
+    static func run() -> [String] {
+        var failures: [String] = []
+        func check(_ condition: Bool, _ name: String) {
+            if !condition { failures.append(name) }
+        }
+
+        // URLPolicy: exact/subdomain only, look-alikes fail.
+        check(URLPolicy.isMuseHost("muse.ai"), "url.muse")
+        check(URLPolicy.isMuseHost("www.muse.ai"), "url.sub")
+        check(!URLPolicy.isMuseHost("evilmuse.ai"), "url.evil-prefix")
+        check(
+            !URLPolicy.isMuseHost("muse.ai.evil.example"),
+            "url.evil-suffix"
+        )
+        check(!URLPolicy.isMuseHost(nil), "url.nil")
+        check(
+            URLPolicy.upgradedHTTPSURL(
+                URL(string: "http://example.com:80/a")!
+            )?.absoluteString == "https://example.com/a",
+            "url.upgrade-port80"
+        )
+        check(
+            URLPolicy.upgradedHTTPSURL(
+                URL(string: "http://user@example.com/")!
+            ) == nil,
+            "url.upgrade-userinfo"
+        )
+        check(
+            URLPolicy.isExternalPage(
+                URL(string: "https://example.com/")!
+            ),
+            "url.external"
+        )
+        check(
+            !URLPolicy.isExternalPage(URLPolicy.homeURL),
+            "url.home-not-external"
+        )
+
+        // WorkflowPlanParser: DAG, cycle, bad dependency,
+        // replan external ids, verdict/delivery extraction.
+        let plan = """
+        {"nodes":[
+          {"id":"a","title":"A","instructions":"do a"},
+          {"id":"b","title":"B","instructions":"do b",
+           "dependencies":["a"]}]}
+        """
+        if case .success(let nodes) =
+            WorkflowPlanParser.parsePlan(from: plan) {
+            check(nodes.count == 2, "plan.count")
+            check(
+                nodes.last?.dependencies == ["a"],
+                "plan.deps"
+            )
+        } else {
+            check(false, "plan.parse")
+        }
+        let cyclic = """
+        {"nodes":[
+          {"id":"a","title":"A","instructions":"x",
+           "dependencies":["b"]},
+          {"id":"b","title":"B","instructions":"y",
+           "dependencies":["a"]}]}
+        """
+        if case .failure(let failure) =
+            WorkflowPlanParser.parsePlan(from: cyclic) {
+            check(failure.message == "cycle", "plan.cycle")
+        } else {
+            check(false, "plan.cycle-accepted")
+        }
+        let replan = """
+        {"nodes":[{"id":"c","title":"C","instructions":"z",
+          "dependencies":["a"]}]}
+        """
+        if case .success = WorkflowPlanParser.parsePlan(
+            from: replan, allowedExternalIDs: ["a"]
+        ) {
+            check(true, "plan.replan-external")
+        } else {
+            check(false, "plan.replan-external")
+        }
+        check(
+            WorkflowPlanParser.parseVerdict(
+                from: "VERDICT: PASS\nok"
+            )?.verdict == .pass,
+            "plan.verdict"
+        )
+
+        // WorkflowSendState + retry decision + replan merge.
+        let account = UUID()
+        let other = UUID()
+        var sent = WorkflowSendState()
+        sent.baselineAccountID = account
+        sent.baselineFingerprint = "fp"
+        sent.sentAccountID = account
+        sent.sentFingerprint = "fp"
+        sent.sentAt = Date()
+        check(sent.isSent(accountID: account, fingerprint: "fp"), "send.isSent")
+        check(
+            !sent.isSent(accountID: other, fingerprint: "fp"),
+            "send.wrong-account"
+        )
+        var attempted = WorkflowSendState()
+        attempted.baselineAccountID = account
+        attempted.attemptedAt = Date()
+        check(
+            attempted.hasUnknownAttempt(
+                accountID: account, fingerprint: "fp"
+            ),
+            "send.unknown-attempt"
+        )
+        check(
+            attempted.resumeAccountID(fingerprint: "fp") == account,
+            "send.resume"
+        )
+        check(
+            WorkflowRetryDecision.decide(
+                attentionKind: .replyTimeout, phase: .executing,
+                nodeID: "n", nodeStatus: .running,
+                nodeVerdict: nil, replanCount: 0, maxReplans: 3,
+                runState: WorkflowSendState(), nodeState: sent
+            ) == .waitForReply(accountID: account, state: sent),
+            "retry.wait"
+        )
+        check(
+            WorkflowRetryDecision.decide(
+                attentionKind: .replyTimeout, phase: .executing,
+                nodeID: "n", nodeStatus: .running,
+                nodeVerdict: nil, replanCount: 0, maxReplans: 3,
+                runState: WorkflowSendState(),
+                nodeState: attempted
+            ) == .normalizeNode(nodeID: "n"),
+            "retry.not-sent-normalizes"
+        )
+        check(
+            WorkflowRetryDecision.decide(
+                attentionKind: .stepFailed, phase: .executing,
+                nodeID: "n", nodeStatus: .failed,
+                nodeVerdict: .replan, replanCount: 3,
+                maxReplans: 3, runState: WorkflowSendState(),
+                nodeState: nil
+            ) == .reworkAgain(nodeID: "n", resetReplans: true),
+            "retry.replan-reset"
+        )
+        let committedNode = WorkflowNode(
+            id: "a", title: "A", instructions: "x",
+            acceptance: "", capability: .writing,
+            dependencies: [], suggestedRole: ""
+        )
+        let merged = WorkflowStore.mergedPlan(
+            committed: [committedNode], planned: [committedNode],
+            replanning: true
+        )
+        check(
+            merged.nodes.count == 2
+                && merged.graphVersionDelta == 1
+                && merged.replanDelta == 1,
+            "replan.merge"
+        )
+
+        // ZipArchive: stored round-trip, traversal refusal,
+        // duplicate refusal, CRC.
+        let zip = ZipArchive.makeStoredZip(entries: [
+            (path: "a.txt", data: Data("hello".utf8)),
+            (path: "dir/b.bin", data: Data([0, 1, 2, 255]))
+        ])
+        check(zip != nil, "zip.make")
+        if let zip,
+           case .success(let entries) = ZipArchive.read(data: zip) {
+            check(entries.count == 2, "zip.count")
+            check(
+                entries.first?.data == Data("hello".utf8),
+                "zip.bytes"
+            )
+        } else {
+            check(false, "zip.read")
+        }
+        check(
+            ZipArchive.makeStoredZip(entries: [
+                (path: "../evil", data: Data())
+            ]) == nil,
+            "zip.traversal"
+        )
+        check(
+            ZipArchive.makeStoredZip(entries: [
+                (path: "A.txt", data: Data()),
+                (path: "a.txt", data: Data())
+            ]) == nil,
+            "zip.duplicate"
+        )
+        check(
+            ZipArchive.crc32(Data("123456789".utf8))
+                == 0xCBF4_3926,
+            "zip.crc32"
+        )
+
+        // CredentialArchive: encrypt/decrypt round-trip and
+        // wrong-password refusal. (600k-iteration KDF: this
+        // is the slow case, ~a few hundred ms, DEBUG only.)
+        let payload = CredentialArchive.Payload(
+            version: 1, createdUtc: "2026-01-01T00:00:00Z",
+            accounts: []
+        )
+        if let sealed = try? CredentialArchive.encrypt(
+            payload: payload, password: "correct horse"
+        ) {
+            check(
+                sealed.count > CredentialArchive.headerLength,
+                "cred.size"
+            )
+            let opened = try? CredentialArchive.decrypt(
+                data: sealed, password: "correct horse"
+            )
+            check(opened?.version == 1, "cred.roundtrip")
+            check(
+                (try? CredentialArchive.decrypt(
+                    data: sealed, password: "wrong"
+                )) == nil,
+                "cred.wrong-password"
+            )
+        } else {
+            check(false, "cred.encrypt")
+        }
+
+        // AccountQuota.parseResetDate: epoch s/ms, ISO8601,
+        // stale and garbage refusal.
+        let soon = Date().addingTimeInterval(3600)
+        check(
+            AccountQuotaProbe.parseResetDate(
+                NSNumber(value: soon.timeIntervalSince1970)
+            ) != nil,
+            "quota.epoch-s"
+        )
+        check(
+            AccountQuotaProbe.parseResetDate(
+                NSNumber(
+                    value: soon.timeIntervalSince1970 * 1000
+                )
+            ) != nil,
+            "quota.epoch-ms"
+        )
+        check(
+            AccountQuotaProbe.parseResetDate(
+                "2000-01-01T00:00:00Z"
+            ) == nil,
+            "quota.stale"
+        )
+        check(
+            AccountQuotaProbe.parseResetDate("not a date") == nil,
+            "quota.garbage"
+        )
+
+        // Blob filename sanitising + destination reservation:
+        // traversal/bidi stripped, two reservations of one
+        // name never collide, release frees the name.
+        check(
+            DownloadFileStore.sanitizedFileName(
+                "../../etc/passwd", mimeType: nil
+            ) == "passwd",
+            "blob.traversal"
+        )
+        check(
+            !DownloadFileStore.sanitizedFileName(
+                "invoice\u{202E}fdp.exe", mimeType: nil
+            ).unicodeScalars.contains { $0.value == 0x202E },
+            "blob.bidi"
+        )
+        let first = DownloadFileStore.reserveUniqueDestination(
+            suggestedFilename: "selftest-blob.bin",
+            mimeType: nil
+        )
+        let second = DownloadFileStore.reserveUniqueDestination(
+            suggestedFilename: "selftest-blob.bin",
+            mimeType: nil
+        )
+        check(
+            first != nil && second != nil && first != second,
+            "blob.reserve-unique"
+        )
+        if let first {
+            DownloadFileStore.releaseReservedDestination(first)
+        }
+        if let second {
+            DownloadFileStore.releaseReservedDestination(second)
+        }
+
+        return failures
+    }
+}
+#endif

@@ -185,13 +185,9 @@ struct ContentView: View {
         accountStore.selectedAccount
     }
 
-    /// Only the selected account's state is @Published in the
-    /// store, so background progress ticks no longer redraw
-    /// this whole view; syncWebViewStore/selectAccount keep
-    /// webViewStore.selectedAccountID on the visible account.
-    private var selectedNavigationState: BrowserNavigationState {
-        webViewStore.selectedNavigationState
-    }
+    // P1-3: no selectedNavigationState shortcut here --
+    // rendering reads go through NavigationStateStore
+    // subviews; handlers read webViewStore imperatively.
 
     /// Light/dark always follows the system colour scheme.
     private var effectiveDark: Bool {
@@ -318,11 +314,15 @@ struct ContentView: View {
             .onChange(of: accountStore.isLoaded) { _, loaded in
                 if loaded { handleAppear() }
             }
-            .onChange(
-                of: webViewStore.selectedNavigationState
-            ) { _, _ in
-                scheduleLoginPromptConfirmation()
-                updateColdSkeleton()
+            // P1-3: navigation flips are observed by this
+            // tiny background view, not ContentView itself.
+            .background {
+                NavigationStateObserverView(
+                    store: webViewStore.navigationStore
+                ) {
+                    scheduleLoginPromptConfirmation()
+                    updateColdSkeleton()
+                }
             }
             // Blocked/terminated are set without a navigation
             // publish; watch them directly so the skeleton
@@ -419,19 +419,27 @@ struct ContentView: View {
                 if phase == .active {
                     KeyboardActivityCenter.shared
                         .recalibrateAfterForeground()
+                    // Foreground again: the blob-write grace
+                    // (if taken) has served its purpose.
+                    webViewStore.endBackgroundGrace()
                 }
                 // Workflow scheduling pauses in the background and
                 // resumes on return; nothing runs while frozen.
                 workflowStore.setForeground(phase == .active)
-                if phase != .active {
+                if phase == .background {
                     webViewStore.pauseAllMedia()
                     // Background convergence (1.5.8 (69)):
                     // probe/prewarm/login-confirm work is
                     // foreground-only; cancel it instead of
                     // letting sleeping tasks wake into a
                     // frozen process and fire DOM scans on
-                    // return. Foreground re-arms via the
-                    // probe below / next selection.
+                    // return. Only a real background does this:
+                    // a transient .inactive (Control Center,
+                    // notification banner, app-switcher peek,
+                    // system alert) must not cancel in-flight
+                    // probes. On return the identity probe is
+                    // re-armed below; prewarm is re-armed on the
+                    // next selection.
                     pageProbeBox.cancel(ifNot: nil)
                     switchProbeTask?.cancel()
                     switchProbeTask = nil
@@ -442,6 +450,12 @@ struct ContentView: View {
                     prewarmScheduledID = nil
                     loginPromptTask?.cancel()
                     loginPromptTask = nil
+                    // Drop the WebContent processes the user is
+                    // not looking at (hidden Meta probe, prewarm
+                    // pages) before iOS suspends us: they only
+                    // raise the chance that jetsam reclaims the
+                    // selected page or the app itself.
+                    webViewStore.handleEnterBackground()
                 }
                 if phase == .active {
                     consumePendingAccountOpen()
@@ -449,6 +463,9 @@ struct ContentView: View {
                 }
                 if phase == .active, accountStore.isLoaded,
                    let selectedID = accountStore.selectedAccountID {
+                    // Re-warm the most likely next account
+                    // shed on backgrounding (5s gate inside).
+                    scheduleAdaptivePrewarm(selectedID: selectedID)
                     // Let the page recover first; probing immediately
                     // competes with WebContent restart after backgrounding.
                     // Owned by switchProbeTask so a switch or
@@ -476,20 +493,22 @@ struct ContentView: View {
             // open), so accounts are probed once per cycle
             // whether or not the sheet is up.
             guard accountStore.taskBoardEnabled else { return }
-            // Idle降频: 6s while anything runs/waits,
-            // backing off to 12s then 24s when every
-            // account stays idle; activity resets to 6s.
+            // P2-2: status changes push from the page
+            // (debounced, change-only), so polling is a
+            // fallback for transitions with no fetch
+            // activity: 15s while anything runs/waits,
+            // backing off to 30s then 45s idle.
             var idleCycles = 0
             while !Task.isCancelled {
                 // Low Power Mode: floor the poll at the idle
                 // 24s cadence even while tasks run.
                 let interval: UInt64 =
                     ProcessInfo.processInfo.isLowPowerModeEnabled
-                    ? 24_000_000_000
+                    ? 45_000_000_000
                     : (idleCycles >= 5
-                        ? 24_000_000_000
+                        ? 45_000_000_000
                         : (idleCycles >= 2
-                            ? 12_000_000_000 : 6_000_000_000))
+                            ? 30_000_000_000 : 15_000_000_000))
                 try? await Task.sleep(nanoseconds: interval)
                 if accountStore.taskBoardEnabled, scenePhase == .active,
                    !KeyboardActivityCenter.shared.isBusyForPageWork {
@@ -927,9 +946,13 @@ struct ContentView: View {
                 accountStore: accountStore,
                 onOpen: { sheetState.showingWorkflows = true }
             )
-            if selectedNavigationState.isExternalPage {
-                externalBar
-            }
+            ExternalBarHost(
+                store: webViewStore.navigationStore,
+                accountStore: accountStore,
+                onBack: { goBack() },
+                onReturn: { returnToClaude() },
+                onOpenInSafari: { openInSafari() }
+            )
             Divider()
             // Keyboard safe area is not ignored: avoidance
             // keeps the page composer above the keyboard; hiding
@@ -1000,12 +1023,11 @@ struct ContentView: View {
             .toolbarIconButton()
             .accessibilityLabel(accountStore.t("back"))
 
-            Button(action: goForward) {
-                toolbarIcon("chevron.right")
-            }
-            .disabled(!selectedNavigationState.canGoForward)
-            .toolbarIconButton()
-            .accessibilityLabel(accountStore.t("forward"))
+            ForwardToolbarButton(
+                store: webViewStore.navigationStore,
+                label: accountStore.t("forward"),
+                action: goForward
+            )
 
             Button(action: reload) {
                 toolbarIcon("arrow.clockwise")
@@ -1170,38 +1192,6 @@ struct ContentView: View {
             .frame(width: 18, height: 18)
     }
 
-    private var externalBar: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "globe")
-                .foregroundColor(.secondary)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(accountStore.t("external_site"))
-                    .font(.caption.weight(.semibold))
-                Text(selectedNavigationState.currentURL?.host ?? "")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer()
-            Button(accountStore.t("back")) {
-                goBack()
-            }
-            Button(accountStore.t("return_to_claude")) {
-                returnToClaude()
-            }
-            .fontWeight(.semibold)
-            Button(accountStore.t("open_in_safari")) {
-                openInSafari()
-            }
-        }
-        .font(.subheadline)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .surfaceCapsule(tint: Color.orange.opacity(0.55))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-    }
-
     private var webViewArea: some View {
         // Body must stay side-effect free: web views are created from
         // onAppear/onChange (ensureActivatedWebViews), never here.
@@ -1256,95 +1246,55 @@ struct ContentView: View {
                     .allowsHitTesting(false)
                     .transition(.opacity)
                 }
+                // P1-2: last-frame snapshot while the live
+                // page (re)loads; hit-test transparent and
+                // gone the moment the page commits.
+                LastFrameSnapshotView(
+                    store: webViewStore.navigationStore,
+                    accountID: account.id
+                )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay {
-            if let account = selectedAccount,
-               let blockedReason = webViewStore.loadBlockedReasons[account.id] {
-                // First load was withheld fail-closed
-                // (pending-cookie cleanup / migration): say why
-                // instead of showing a silent blank page.
-                VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle").font(.largeTitle)
-                    Text(accountStore.t(blockedReason.localizationKey))
-                        .font(.subheadline)
-                        .multilineTextAlignment(.center)
-                    Button(accountStore.t("retry")) {
-                        _ = webViewStore.rebuildWebView(for: account)
-                    }
-                    .buttonStyle(.borderedProminent)
+            PageOverlayHost(
+                store: webViewStore.navigationStore,
+                accountStore: accountStore,
+                account: selectedAccount,
+                blockedReason: selectedAccount.flatMap {
+                    webViewStore.loadBlockedReasons[$0.id]
+                },
+                isTerminated: selectedAccount.map {
+                    webViewStore.terminatedAccountIDs
+                        .contains($0.id)
+                } ?? false,
+                loginPromptConfirmedID: loginPromptConfirmedID,
+                loginPromptDismissedIDs: loginPromptDismissedIDs,
+                onRebuild: { account in
+                    _ = webViewStore.rebuildWebView(for: account)
+                },
+                onRecover: { account in
+                    webViewStore.recoverWebView(for: account)
+                },
+                onLoginContinue: { account in
+                    loginPromptDismissedIDs.insert(account.id)
+                    loginPromptConfirmedID = nil
+                    webViewStore.load(
+                        accountID: account.id,
+                        url: WebViewStore.homeURL
+                    )
+                },
+                onLoginDismiss: { account in
+                    loginPromptDismissedIDs.insert(account.id)
+                    loginPromptConfirmedID = nil
                 }
-                .padding(20)
-                .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
-            } else if let account = selectedAccount,
-               let loadError = webViewStore.selectedNavigationState.loadError,
-               !webViewStore.selectedNavigationState.isLoading {
-                VStack(spacing: 12) {
-                    Image(systemName: "wifi.exclamationmark").font(.largeTitle)
-                    Text(accountStore.t("page_load_failed"))
-                        .font(.subheadline)
-                        .multilineTextAlignment(.center)
-                    Text(loadError)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                    Button(accountStore.t("retry")) {
-                        // Rebuild, not reload: a wedged web view
-                        // would fail the same way on reload.
-                        _ = webViewStore.rebuildWebView(for: account)
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                .padding(20)
-                .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
-            } else if let account = selectedAccount,
-               webViewStore.terminatedAccountIDs.contains(account.id) {
-                VStack(spacing: 12) {
-                    Image(systemName: "arrow.clockwise.circle").font(.largeTitle)
-                    Text(accountStore.t("page_recycled")).font(.subheadline)
-                    Button(accountStore.t("reload_now")) { webViewStore.recoverWebView(for: account) }
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding(20)
-                .background(LegacySurface.fill, in: RoundedRectangle(cornerRadius: 16))
-            } else if let account = selectedAccount,
-               accountStore.loginStates[account.id] == .loggedOut,
-               loginPromptConfirmedID == account.id,
-               !loginPromptDismissedIDs.contains(account.id),
-               !webViewStore.selectedNavigationState.isLoading,
-               !Self.isAuthPage(
-                   webViewStore.selectedNavigationState.currentURL
-               ) {
-                // A8: confirmed signed-out only (never .unknown,
-                // never a stale cached loggedOut before the
-                // confirmation probe lands, never mid-load after
-                // a switch), not over an auth page the user is
-                // already using, and dismissible per account for
-                // the session. Continue loads home, revealing
-                // the real sign-in flow.
-                LoginPromptOverlay(
-                    language: accountStore.languageMode,
-                    accountName: account.displayName,
-                    onContinue: {
-                        loginPromptDismissedIDs.insert(account.id)
-                        loginPromptConfirmedID = nil
-                        webViewStore.load(
-                            accountID: account.id,
-                            url: WebViewStore.homeURL
-                        )
-                    },
-                    onDismiss: {
-                        loginPromptDismissedIDs.insert(account.id)
-                        loginPromptConfirmedID = nil
-                    }
-                )
-            }
+            )
         }
     }
 
     /// Auth-flow pages where the A8 prompt must not cover the
     /// sign-in form underneath.
-    private static func isAuthPage(_ url: URL?) -> Bool {
+    static func isAuthPage(_ url: URL?) -> Bool {
         guard let url else { return false }
         let segments = url.path.lowercased()
             .split(separator: "/").map(String.init)
@@ -1655,6 +1605,20 @@ struct ContentView: View {
         webViewStore.selectedAccountID = accountStore.selectedAccount?.id
         webViewStore.taskBoardEnabled = accountStore.taskBoardEnabled
         webViewStore.languageMode = accountStore.languageMode
+        // P2-2: probe status pushes land in the task board;
+        // polling below is only the low-frequency fallback.
+        let board = taskBoard
+        let accounts = accountStore
+        webViewStore.onTaskBoardEvent = { accountID, json in
+            guard let account = accounts.accounts.first(
+                where: { $0.id == accountID }
+            ) else { return }
+            board.ingestPushed(
+                accountID: accountID,
+                accountName: account.displayName,
+                json: json
+            )
+        }
     }
 
     private func openThread(account: Account, url: URL?) {
@@ -2312,7 +2276,10 @@ struct ContentView: View {
                 accountID: target.id,
                 fileName: payload.fileName,
                 mimeType: payload.mimeType,
-                data: data
+                data: data,
+                stillSelected: {
+                    accountStore.selectedAccountID == target.id
+                }
             )
             // Handoff prompt goes to the clipboard for the user to
             // paste; feeding itself never fills or sends text.
@@ -2406,7 +2373,10 @@ struct ContentView: View {
                 return
             }
             let filled = await webViewStore.fillComposer(
-                accountID: account.id, text: text
+                accountID: account.id, text: text,
+                stillSelected: {
+                    accountStore.selectedAccountID == account.id
+                }
             )
             if filled,
                accountStore.accounts.contains(
@@ -2746,7 +2716,12 @@ private struct ToolbarSheetHost: View {
                         onUse: { text in
                             Task { @MainActor in
                                 _ = await webViewStore.fillComposer(
-                                    accountID: account.id, text: text
+                                    accountID: account.id, text: text,
+                                    stillSelected: {
+                                        accountStore
+                                            .selectedAccountID
+                                            == account.id
+                                    }
                                 )
                             }
                         }
@@ -2754,5 +2729,190 @@ private struct ToolbarSheetHost: View {
                     .opaqueSheetBackground()
                 }
             }
+    }
+}
+
+
+// MARK: - P1-3 navigation-state subviews
+//
+// The only ContentView-side subscribers to NavigationStateStore.
+// Each re-renders alone on a navigation flip; ContentView's
+// root tree (toolbar, account bar, web-view representable)
+// no longer re-evaluates for back/forward/loading/URL changes.
+
+private struct NavigationStateObserverView: View {
+    @ObservedObject var store: NavigationStateStore
+    var onChange: () -> Void
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .onChange(of: store.state) { _, _ in onChange() }
+    }
+}
+
+private struct ForwardToolbarButton: View {
+    @ObservedObject var store: NavigationStateStore
+    let label: String
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.right")
+                .frame(width: 18, height: 18)
+        }
+        .disabled(!store.state.canGoForward)
+        .toolbarIconButton()
+        .accessibilityLabel(label)
+    }
+}
+
+private struct ExternalBarHost: View {
+    @ObservedObject var store: NavigationStateStore
+    let accountStore: AccountStore
+    var onBack: () -> Void
+    var onReturn: () -> Void
+    var onOpenInSafari: () -> Void
+
+    var body: some View {
+        if store.state.isExternalPage {
+            HStack(spacing: 14) {
+                Image(systemName: "globe")
+                    .foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(accountStore.t("external_site"))
+                        .font(.caption.weight(.semibold))
+                    Text(store.state.currentURL?.host ?? "")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button(accountStore.t("back"), action: onBack)
+                Button(
+                    accountStore.t("return_to_claude"),
+                    action: onReturn
+                )
+                .fontWeight(.semibold)
+                Button(
+                    accountStore.t("open_in_safari"),
+                    action: onOpenInSafari
+                )
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .surfaceCapsule(tint: Color.orange.opacity(0.55))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+    }
+}
+
+/// P1-2: paints the account's last-frame snapshot while its
+/// live page has not committed yet. Never intercepts touches;
+/// disappears on commit, error, or when no snapshot exists
+/// (the spinner/skeleton paths underneath are unchanged).
+private struct LastFrameSnapshotView: View {
+    @ObservedObject var store: NavigationStateStore
+    let accountID: UUID
+
+    var body: some View {
+        if store.state.isLoading,
+           !store.state.hasCommitted,
+           store.state.loadError == nil,
+           let image = store.snapshots[accountID] {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct PageOverlayHost: View {
+    @ObservedObject var store: NavigationStateStore
+    let accountStore: AccountStore
+    let account: Account?
+    let blockedReason: WebViewStore.LoadBlockedReason?
+    let isTerminated: Bool
+    let loginPromptConfirmedID: UUID?
+    let loginPromptDismissedIDs: Set<UUID>
+    var onRebuild: (Account) -> Void
+    var onRecover: (Account) -> Void
+    var onLoginContinue: (Account) -> Void
+    var onLoginDismiss: (Account) -> Void
+
+    var body: some View {
+        if let account, let blockedReason {
+            VStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.largeTitle)
+                Text(accountStore.t(blockedReason.localizationKey))
+                    .font(.subheadline)
+                    .multilineTextAlignment(.center)
+                Button(accountStore.t("retry")) {
+                    onRebuild(account)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(20)
+            .background(
+                LegacySurface.fill,
+                in: RoundedRectangle(cornerRadius: 16)
+            )
+        } else if let account,
+                  let loadError = store.state.loadError,
+                  !store.state.isLoading {
+            VStack(spacing: 12) {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.largeTitle)
+                Text(accountStore.t("page_load_failed"))
+                    .font(.subheadline)
+                    .multilineTextAlignment(.center)
+                Text(loadError)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Button(accountStore.t("retry")) {
+                    onRebuild(account)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(20)
+            .background(
+                LegacySurface.fill,
+                in: RoundedRectangle(cornerRadius: 16)
+            )
+        } else if let account, isTerminated {
+            VStack(spacing: 12) {
+                Image(systemName: "arrow.clockwise.circle")
+                    .font(.largeTitle)
+                Text(accountStore.t("page_recycled"))
+                    .font(.subheadline)
+                Button(accountStore.t("reload_now")) {
+                    onRecover(account)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(20)
+            .background(
+                LegacySurface.fill,
+                in: RoundedRectangle(cornerRadius: 16)
+            )
+        } else if let account,
+                  accountStore.loginStates[account.id] == .loggedOut,
+                  loginPromptConfirmedID == account.id,
+                  !loginPromptDismissedIDs.contains(account.id),
+                  !store.state.isLoading,
+                  !ContentView.isAuthPage(store.state.currentURL) {
+            LoginPromptOverlay(
+                language: accountStore.languageMode,
+                accountName: account.displayName,
+                onContinue: { onLoginContinue(account) },
+                onDismiss: { onLoginDismiss(account) }
+            )
+        }
     }
 }

@@ -99,8 +99,12 @@ enum ZipArchive {
         guard parts.allSatisfy({
             !$0.isEmpty && $0 != "." && $0 != ".."
         }) else { return false }
-        if let first = parts.first, first.count == 2,
-           first.last == ":" {
+        // Drive prefix, absolute ("C:/...") or drive-relative
+        // ("C:...", "C:file"): the reader rejects any entry
+        // whose second character is ":", so the writer must
+        // refuse the same set or it emits unimportable zips.
+        if path.count >= 2,
+           path[path.index(path.startIndex, offsetBy: 1)] == ":" {
             return false
         }
         return true

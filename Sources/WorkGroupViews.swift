@@ -197,7 +197,6 @@ struct WorkGroupDetailView: View {
     /// dispatch never keeps sending invisibly.
     @StateObject private var dispatchCoordinator:
         GroupDispatchCoordinator
-    @ObservedObject private var quotaStore = AccountQuotaStore.shared
 
     init(
         store: AccountStore,
@@ -1061,7 +1060,10 @@ struct ManualContinuationView: View {
             try? await Task.sleep(nanoseconds: 600_000_000)
             let filled = await webViewStore.fillComposer(
                 accountID: target.id,
-                text: text
+                text: text,
+                stillSelected: {
+                    store.selectedAccountID == target.id
+                }
             )
             isFilling = false
             if filled {

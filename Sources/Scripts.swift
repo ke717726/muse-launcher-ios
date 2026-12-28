@@ -2472,16 +2472,19 @@ enum InjectedScripts {
     /// permanent/session grants, credentials, ...) and cards
     /// whose risk cannot be determined from their text are left
     /// for the user, however the button is labelled. Behaviour
-    /// rules: priority allow-once > allow-with-menu > direct
-    /// allow > banner review entry (review only opens details and
-    /// grants nothing, so it may be tapped on any card; the risk
-    /// tier recorded then governs the menu it opens); permanent /
+    /// rules: only an explicit allow-once label
+    /// (Allow once / 允许一次 / ...) is ever tapped -- plain
+    /// Allow/Approve/Grant, standing grants and Review/menu
+    /// buttons are left to the user (56 P2-11), and even an
+    /// allow-once button must sit inside a permission-approval
+    /// card/banner/dialog whose copy describes a low-risk
+    /// read-only action; permanent /
     /// always / session-wide grants are NEVER auto-tapped (a
     /// standing permission is the user's own decision, not an
     /// automation default);
     /// deny/negation-type buttons (Disallow, Don't allow, 不允许)
     /// are never tapped and take priority over allow patterns;
-    /// allow/approve/review labels are only tapped inside a
+    /// allow-once labels are only tapped inside a
     /// permission-approval card, banner or dialog context, never
     /// as arbitrary page buttons; record/history areas are
     /// untouched; every candidate is re-checked right before tapping;
@@ -2522,7 +2525,7 @@ enum InjectedScripts {
         debounce: null,
         lastTapAt: 0,
         allowMenuUntil: 0,
-        // Risk tier of the card whose review/menu button we last
+        // Risk tier of the card whose allow-once menu button we last
         // tapped; a portal menu loses the card text, so its items
         // inherit this tier instead of qualifying on label alone.
         menuRisk: "unknown",
@@ -2550,8 +2553,6 @@ enum InjectedScripts {
       var STRONG_DENY = /(\\bdisallow\\w*\\b|\\bdisapprove\\w*\\b|\\bdeny\\b|\\breject\\w*\\b|\\bdecline\\w*\\b|\\brefuse\\w*\\b|\\bdon'?t allow\\b|\\bdo not allow\\b|\\bnever allow\\b|拒绝|不允许|不要允许|不同意|不批准|驳回)/i;
       var PERMANENT = /(^.{0,16}?\\b(always allow|allow always|always approve|approve always|allow permanently|permanently allow|permanent allow|allow all|approve all|allow for (this|the) (session|conversation|chat)|for (this|the) (session|conversation|chat)|don'?t ask again|do not ask again|never ask|remember (this|my choice|my decision|and allow))\\b|永久允许|始终允许|总是允许|一直允许|以后都允许|全部允许|允许全部|本次会话|本会话|不要再问|不再询问|记住选择|记住并允许)/i;
       var ALLOW_ONCE = /(^.{0,12}?\\b(allow once|only once|just once|allow this time|this time only|allow for now)\\b|允许一次|只允许一次|只允许本次|仅一次|仅本次|本次允许)/i;
-      var ALLOW = /(^.{0,12}?\\b(allow|approve|grant)\\b|^.{0,6}(确认允许|允许|批准|同意|授权))/i;
-      var REVIEW = /(^.{0,12}?\\breview\\b|^.{0,6}(审核|查看请求|查看权限|查看申请|查看审批))/i;
       // Labels granting something other than a Muse tool permission
       // are never auto-tapped, whatever context they sit in.
       var EXCLUDE_LABEL = /(\\b(notifications?|cookies?|location|camera|microphone|tracking|marketing|newsletter|subscribe|subscription|analytics|advertis\\w*)\\b|通知|定位|摄像头|麦克风|订阅)/i;
@@ -2664,7 +2665,7 @@ enum InjectedScripts {
         return false;
       }
 
-      // Allow/approve/review labels are only tapped inside a real
+      // Allow-once labels are only tapped inside a real
       // permission-approval card/banner/dialog: a bounded ancestor
       // (never body/main/nav/header/footer/aside) must carry
       // permission/approval copy or attributes, dialog semantics,
@@ -2801,16 +2802,14 @@ enum InjectedScripts {
           if (inRecordArea(el)) continue;
           if (!isVisible(el)) continue;
           // A matching label alone is not enough: arbitrary page
-          // Allow/Review buttons are never tapped, and a grant
-          // (categories 1-3) additionally requires the card text
-          // to describe an explicitly low-risk read-only action.
-          // High-risk and unknown-risk cards are left for the
-          // user. Review (4) grants nothing by itself, so it may
-          // open any card's details; the recorded tier then
-          // governs whatever menu it opens.
+          // Allow/Review buttons are never tapped, and only an
+          // explicit allow-once label qualifies; it also requires
+          // the card text to describe an explicitly low-risk
+          // read-only action. High-risk and unknown-risk cards
+          // are left for the user.
           var card = approvalCard(el);
           if (!card) continue;
-          if (category !== 4 && card.risk !== "low") continue;
+          if (card.risk !== "low") continue;
           result.push({ el: el, category: category, risk: card.risk });
         }
         result.sort(function (a, b) { return a.category - b.category; });
@@ -2843,15 +2842,14 @@ enum InjectedScripts {
         if (!isVisible(el)) return false;
         var card = approvalCard(el);
         if (!card) return false;
-        if (category !== 4 && card.risk !== "low") return false;
+        if (card.risk !== "low") return false;
         state.attempts.set(el, attempts + 1);
         state.lastTapAt = now;
         // A menu this verified tap opens may render in a portal
         // without the card context; let its items qualify briefly,
         // inheriting this card's risk tier (a high/unknown card's
         // menu items still cannot auto-grant).
-        if (category === 4 ||
-            el.getAttribute("aria-haspopup") === "menu" ||
+        if (el.getAttribute("aria-haspopup") === "menu" ||
             el.getAttribute("aria-haspopup") === "true") {
           state.allowMenuUntil = now + 6000;
           state.menuRisk = card.risk;
@@ -3144,11 +3142,39 @@ enum InjectedScripts {
         lastSendAt: 0,
         observer: null,
         debounce: null,
+        pushTimer: null,
+        lastPushedStatus: null,
         originalFetch: window.fetch,
         originalEventSource: window.EventSource
       };
       window.__mlTaskProbe = state;
-      function touch() { state.lastActivityAt = Date.now(); }
+      function touch() {
+        state.lastActivityAt = Date.now();
+        schedulePush();
+      }
+      // P2-2 event push: fetch/EventSource/send activity
+      // debounces (1.2s) into one snapshot read; only a status
+      // CHANGE crosses to native, so streaming traffic does not
+      // become a message stream. Native polling remains as a
+      // low-frequency fallback (waiting-approval can appear
+      // with no fetch activity at all).
+      function schedulePush() {
+        if (state.pushTimer || !state.running) return;
+        state.pushTimer = setTimeout(function () {
+          state.pushTimer = null;
+          try {
+            if (!window.__mlTaskProbeSnapshot) return;
+            var json = window.__mlTaskProbeSnapshot();
+            var parsed = JSON.parse(json);
+            if (!parsed || parsed.status === state.lastPushedStatus) return;
+            state.lastPushedStatus = parsed.status;
+            if (window.webkit && window.webkit.messageHandlers
+                && window.webkit.messageHandlers.mlTaskBoard) {
+              window.webkit.messageHandlers.mlTaskBoard.postMessage(json);
+            }
+          } catch (e) {}
+        }, 1200);
+      }
       try {
         if (typeof state.originalFetch === "function") {
           window.fetch = function () {
@@ -3321,6 +3347,7 @@ enum InjectedScripts {
       state.running = false;
       try { if (state.observer) state.observer.disconnect(); } catch (e) {}
       try { if (state.debounce) clearTimeout(state.debounce); } catch (e) {}
+      try { if (state.pushTimer) clearTimeout(state.pushTimer); } catch (e) {}
       try { document.removeEventListener("click", state.clickHandler, true); } catch (e) {}
       try { if (state.originalFetch) window.fetch = state.originalFetch; } catch (e) {}
       try { if (state.originalEventSource) window.EventSource = state.originalEventSource; } catch (e) {}
@@ -6175,4 +6202,40 @@ enum InjectedScripts {
         return String(encoded.dropFirst().dropLast())
     }
 
+}
+
+extension InjectedScripts {
+    /// P2-1: one bundled IIFE per injection time instead of nine
+    /// separate WKUserScripts. Module order is preserved, each
+    /// module keeps its own IIFE + internal host gate, and the
+    /// bundle adds a location.host dispatch (muse-only modules
+    /// are skipped wholesale off muse.ai) plus per-module
+    /// try/catch so one module throwing at install cannot stop
+    /// the rest -- the isolation separate scripts used to give.
+    /// Not merged across injection times: ime/download must run
+    /// atDocumentStart (composition + click capture before page
+    /// script), the rest atDocumentEnd (DOM exists); merging
+    /// those would change semantics, so two bundles remain.
+    static func bundleSource(
+        modules: [(name: String, source: String, museOnly: Bool)]
+    ) -> String {
+        var parts = [
+            "(function () {",
+            "  var isMuseHost = /(^|\\.)muse\\.ai$/i"
+                + ".test(location.hostname);"
+        ]
+        for module in modules {
+            // Module names are our own literals, never page data.
+            parts.append("  // module: \(module.name)")
+            if module.museOnly {
+                parts.append("  if (isMuseHost) { try {")
+            } else {
+                parts.append("  try {")
+            }
+            parts.append(module.source)
+            parts.append(module.museOnly ? "  } catch (e) {} }" : "  } catch (e) {}")
+        }
+        parts.append("})();")
+        return parts.joined(separator: "\n")
+    }
 }

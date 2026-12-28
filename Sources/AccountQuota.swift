@@ -477,7 +477,7 @@ enum AccountQuotaProbe {
         return parsed
     }
 
-    private static func parseResetDate(_ raw: Any?) -> Date? {
+    static func parseResetDate(_ raw: Any?) -> Date? {
         let now = Date()
         let horizon = now.addingTimeInterval(366 * 24 * 3600)
         func valid(_ date: Date) -> Date? {

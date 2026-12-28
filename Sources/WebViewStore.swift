@@ -19,6 +19,61 @@ final class NavigationProgressModel: ObservableObject {
     }
 }
 
+/// P1-3: selected-account navigation state in its own small
+/// store. It used to be @Published on WebViewStore, which
+/// ContentView observes whole -- every back/forward/loading/
+/// URL flip (and, before the progress split, every 10Hz
+/// progress tick) re-evaluated the entire root tree. Now only
+/// the forward button, external bar, page overlay and the
+/// progress bar subscribe here; ContentView reads the state
+/// imperatively in handlers, which does not subscribe.
+/// Also owns the P1-2 last-frame snapshots (memory only,
+/// capped) so the overlay can paint one without observing
+/// WebViewStore.
+@MainActor
+final class NavigationStateStore: ObservableObject {
+    @Published private(set) var state = BrowserNavigationState()
+    let progressModel = NavigationProgressModel()
+    @Published private(set) var snapshots: [UUID: UIImage] = [:]
+    private var snapshotOrder: [UUID] = []
+    /// At most 3 last-frame images (~400pt wide each); the
+    /// oldest is dropped on insert. Memory warning clears all.
+    static let maxSnapshots = 3
+
+    func publish(state newState: BrowserNavigationState) {
+        var pinned = newState
+        let progress = pinned.progress
+        pinned.progress = 0
+        if state != pinned { state = pinned }
+        progressModel.update(
+            pinned.isLoading && progress < 1
+                ? min(1, max(0, progress.isFinite ? progress : 0))
+                : nil
+        )
+    }
+
+    func setSnapshot(_ image: UIImage, for accountID: UUID) {
+        snapshots[accountID] = image
+        snapshotOrder.removeAll { $0 == accountID }
+        snapshotOrder.append(accountID)
+        while snapshotOrder.count > Self.maxSnapshots {
+            snapshots.removeValue(
+                forKey: snapshotOrder.removeFirst()
+            )
+        }
+    }
+
+    func removeSnapshot(for accountID: UUID) {
+        snapshots.removeValue(forKey: accountID)
+        snapshotOrder.removeAll { $0 == accountID }
+    }
+
+    func clearSnapshots() {
+        if !snapshots.isEmpty { snapshots = [:] }
+        snapshotOrder = []
+    }
+}
+
 struct BrowserNavigationState: Equatable {
     var canGoBack = false
     var canGoForward = false
@@ -79,30 +134,63 @@ extension WKWebView {
 
     struct EvaluationTimeoutError: Error {}
 
+    /// Bridges task cancellation into the resume-once box:
+    /// a cancelled probe (background/account switch) must
+    /// not stay parked in an evaluate until its 10-20s
+    /// timeout, keeping the hidden WebContent alive.
+    @MainActor
+    private final class EvaluationCancelHolder {
+        private var box: EvaluationTimeoutBox<Any?>?
+        private var cancelled = false
+        func setBox(_ box: EvaluationTimeoutBox<Any?>) {
+            self.box = box
+            if cancelled {
+                box.resume(throwing: CancellationError())
+            }
+        }
+        func cancel() {
+            cancelled = true
+            box?.resume(throwing: CancellationError())
+        }
+    }
+
     @MainActor
     func evaluateJavaScript(
         _ script: String, timeout: TimeInterval
     ) async throws -> Any? {
-        try await withCheckedThrowingContinuation { continuation in
-            let box = EvaluationTimeoutBox(continuation)
-            evaluateJavaScript(script) { result, error in
-                MainActor.assumeIsolated {
-                    if let error {
-                        box.resume(throwing: error)
-                    } else {
-                        box.resume(returning: result)
+        // A cancelled task (probe cancelled on account switch /
+        // background) must not dispatch more JS or hold a
+        // WebContent evaluation slot just to time out.
+        try Task.checkCancellation()
+        let holder = EvaluationCancelHolder()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let box = EvaluationTimeoutBox(continuation)
+                holder.setBox(box)
+                evaluateJavaScript(script) { result, error in
+                    MainActor.assumeIsolated {
+                        if let error {
+                            box.resume(throwing: error)
+                        } else {
+                            box.resume(returning: result)
+                        }
                     }
                 }
-            }
-            let work = DispatchWorkItem {
-                MainActor.assumeIsolated {
-                    box.resume(throwing: EvaluationTimeoutError())
+                let work = DispatchWorkItem {
+                    MainActor.assumeIsolated {
+                        box.resume(
+                            throwing: EvaluationTimeoutError()
+                        )
+                    }
                 }
+                box.timeoutWorkItem = work
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + max(0.1, timeout),
+                    execute: work
+                )
             }
-            box.timeoutWorkItem = work
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + max(0.1, timeout), execute: work
-            )
+        } onCancel: {
+            Task { @MainActor in holder.cancel() }
         }
     }
 
@@ -110,29 +198,41 @@ extension WKWebView {
     func callAsyncJavaScript(
         _ script: String, timeout: TimeInterval
     ) async throws -> Any? {
-        try await withCheckedThrowingContinuation { continuation in
-            let box = EvaluationTimeoutBox(continuation)
-            callAsyncJavaScript(
-                script, arguments: [:], in: nil, in: .page
-            , completionHandler: { result in
-                MainActor.assumeIsolated {
-                    switch result {
-                    case .success(let value):
-                        box.resume(returning: value)
-                    case .failure(let error):
-                        box.resume(throwing: error)
+        // Same cancellation gate as evaluateJavaScript above.
+        try Task.checkCancellation()
+        let holder = EvaluationCancelHolder()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let box = EvaluationTimeoutBox(continuation)
+                holder.setBox(box)
+                callAsyncJavaScript(
+                    script, arguments: [:], in: nil, in: .page,
+                    completionHandler: { result in
+                        MainActor.assumeIsolated {
+                            switch result {
+                            case .success(let value):
+                                box.resume(returning: value)
+                            case .failure(let error):
+                                box.resume(throwing: error)
+                            }
+                        }
+                    }
+                )
+                let work = DispatchWorkItem {
+                    MainActor.assumeIsolated {
+                        box.resume(
+                            throwing: EvaluationTimeoutError()
+                        )
                     }
                 }
-            })
-            let work = DispatchWorkItem {
-                MainActor.assumeIsolated {
-                    box.resume(throwing: EvaluationTimeoutError())
-                }
+                box.timeoutWorkItem = work
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + max(0.1, timeout),
+                    execute: work
+                )
             }
-            box.timeoutWorkItem = work
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + max(0.1, timeout), execute: work
-            )
+        } onCancel: {
+            Task { @MainActor in holder.cancel() }
         }
     }
 }
@@ -147,12 +247,19 @@ final class WebViewStore: ObservableObject {
     /// entire ContentView (toolbar included) on each tick. Only
     /// the selected account's state is published below.
     private var navigationStates: [UUID: BrowserNavigationState] = [:]
-    /// Selected account's navigation state WITHOUT live progress:
-    /// `progress` in the published copy is pinned to 0 and the
-    /// real value flows through `progressModel`, so a progress-only
-    /// tick never republishes this (and never redraws ContentView).
-    @Published private(set) var selectedNavigationState = BrowserNavigationState()
-    let progressModel = NavigationProgressModel()
+    /// P1-3: navigation state lives in NavigationStateStore;
+    /// this computed read is for imperative callers only and
+    /// subscribes nobody. Views that render it observe
+    /// `navigationStore` directly.
+    let navigationStore = NavigationStateStore()
+    var selectedNavigationState: BrowserNavigationState {
+        navigationStore.state
+    }
+    var progressModel: NavigationProgressModel {
+        navigationStore.progressModel
+    }
+    /// P2-2: task-board probe push sink, wired by ContentView.
+    var onTaskBoardEvent: ((UUID, String) -> Void)?
     @Published private(set) var terminatedAccountIDs: Set<UUID> = []
     /// Why an account's first load was withheld (pending-cookie
     /// cleanup / store migration). Set in makeWebView, cleared
@@ -341,6 +448,16 @@ final class WebViewStore: ObservableObject {
     var selectedAccountID: UUID? {
         didSet {
             guard oldValue != selectedAccountID else { return }
+            // P1-2/P0-2: last frame of the outgoing page for
+            // the switch back, and the switch-to-first-screen
+            // interval (ended in publish on commit/error, or
+            // immediately below if already committed).
+            if let oldValue {
+                captureSnapshot(for: oldValue)
+            }
+            if selectedAccountID != nil {
+                AppMetrics.begin("AccountSwitchToFirstScreen")
+            }
             // Resign-input + pause-media for the outgoing page
             // live ONLY in BrowserWebView's hide/unhost (57
             // P1-13): doing it here too meant every switch paid
@@ -416,20 +533,119 @@ final class WebViewStore: ObservableObject {
     /// Republishes the selected account's stored navigation state
     /// (empty when nothing is selected / it has no state yet).
     private func publishSelectedNavigationState() {
-        var state = selectedAccountID.flatMap { navigationStates[$0] }
+        let state = selectedAccountID.flatMap { navigationStates[$0] }
             ?? BrowserNavigationState()
-        // Progress goes to the isolated model; the published
-        // state only changes on back/forward/loading/URL flips.
-        let progress = state.progress
-        state.progress = 0
-        if selectedNavigationState != state {
-            selectedNavigationState = state
+        navigationStore.publish(state: state)
+        if state.hasCommitted || state.loadError != nil {
+            AppMetrics.end("AccountSwitchToFirstScreen")
         }
-        progressModel.update(
-            state.isLoading && progress < 1
-                ? min(1, max(0, progress.isFinite ? progress : 0))
-                : nil
+    }
+
+    /// P1-2: capture the page's last frame before it leaves
+    /// the screen / is torn down, so switching back (or a
+    /// rebuild) can paint the static frame while the live
+    /// page reloads instead of a blank/spinner. Bounded:
+    /// 400pt-wide snapshot, max 3 kept (NavigationStateStore),
+    /// memory only, cleared on memory warning. Any failure
+    /// (no URL yet, zero bounds, snapshot error) is silent --
+    /// the live page / spinner path is unchanged.
+    func captureSnapshot(for accountID: UUID) {
+        guard let webView = webViews[accountID],
+              webView.url != nil,
+              webView.bounds.width > 0,
+              webView.bounds.height > 0 else { return }
+        let configuration = WKSnapshotConfiguration()
+        configuration.snapshotWidth = 400
+        webView.takeSnapshot(with: configuration) {
+            [weak self] image, _ in
+            guard let image else { return }
+            Task { @MainActor [weak self] in
+                // Deleted accounts must not regain a snapshot
+                // from an in-flight capture (forgetAccount
+                // removed it synchronously; this completion
+                // lands after). Live or resumable pages only.
+                guard let self,
+                      self.webViews[accountID] != nil
+                        || self.resumeURLs[accountID] != nil
+                else { return }
+                self.navigationStore.setSnapshot(
+                    image, for: accountID
+                )
+            }
+        }
+    }
+
+    /// Short background grace for in-flight blob writes only
+    /// (chunk decode/write on the serial queue, final
+    /// close/move): without it, backgrounding mid-transfer
+    /// could suspend the process before queued writes land.
+    /// This is NOT WebView keep-alive -- no page is retained
+    /// or reloaded for it, the grace ends after 8s (well
+    /// before the system cap) or on foreground return, and
+    /// it is only taken when a blob transfer/confirmation
+    /// is actually in flight.
+    private var backgroundGraceTask: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundGraceWorkItem: DispatchWorkItem?
+
+    private func beginBackgroundGraceIfNeeded() {
+        guard backgroundGraceTask == .invalid,
+              delegates.values.contains(
+                  where: { $0.hasActiveBlobTransfers }
+              ) else { return }
+        let task = UIApplication.shared.beginBackgroundTask(
+            withName: "MuseLauncher.blob-grace"
+        ) { [weak self] in
+            Task { @MainActor in self?.endBackgroundGrace() }
+        }
+        guard task != .invalid else { return }
+        backgroundGraceTask = task
+        let work = DispatchWorkItem { [weak self] in
+            self?.backgroundGraceWorkItem = nil
+            self?.endBackgroundGrace()
+        }
+        backgroundGraceWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 8, execute: work
         )
+    }
+
+    func endBackgroundGrace() {
+        backgroundGraceWorkItem?.cancel()
+        backgroundGraceWorkItem = nil
+        guard backgroundGraceTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundGraceTask)
+        backgroundGraceTask = .invalid
+    }
+
+    /// App entered the background (ke diff, adopted over the
+    /// broader shed-all-non-selected variant: visited pages
+    /// keep draft/scroll/history, only expendable pages go).
+    /// The hidden Meta probe and prewarmed pages are
+    /// WebContent processes the user is not looking at, but
+    /// they still count against iOS' background memory
+    /// budget: under pressure the system reclaims them --
+    /// and can reclaim the selected page (or the app) with
+    /// them. Shed only the expendable ones here so the
+    /// visible page has the best chance to survive; a
+    /// removed prewarm page is recreated from its resume
+    /// URL when selected. A prewarm page with an active
+    /// blob download stays (blob chunks need the page
+    /// alive; WKDownload does not).
+    func handleEnterBackground() {
+        AppMetrics.begin("BackgroundRelease")
+        defer { AppMetrics.end("BackgroundRelease") }
+        cancelHiddenMeta(reason: "background")
+        for id in Array(prewarmedAccountIDs) {
+            guard id != selectedAccountID,
+                  delegates[id]?.hasActiveBlobTransfers != true,
+                  let webView = webViews[id] else { continue }
+            if let url = webView.url {
+                resumeURLs[id] = url
+            }
+            removeWebView(for: id)
+            recentAccountIDs.removeAll { $0 == id }
+        }
+        beginBackgroundGraceIfNeeded()
     }
 
     /// Pauses media in every live page (app backgrounding). JS
@@ -836,14 +1052,17 @@ final class WebViewStore: ObservableObject {
     }
 
     private func makeWebView(for account: Account, initialURL: URL) -> WKWebView {
+        AppMetrics.begin(
+            "MakeWebViewToDidFinish",
+            key: "makeWebView:\(account.id.uuidString)"
+        )
         if lowPowerObserver == nil {
             // Low Power Mode dropping the cap to 1 only took
             // effect on the NEXT page creation (57 P2): evict
             // down to the new cap the moment it engages.
             lowPowerObserver = NotificationCenter.default
                 .addObserver(
-                    forName: Notification.Name
-                        .NSProcessInfoPowerStateDidChange,
+                    forName: ProcessInfo.powerStateDidChangeNotification,
                     object: nil, queue: .main
                 ) { [weak self] _ in
                     Task { @MainActor [weak self] in
@@ -862,12 +1081,13 @@ final class WebViewStore: ObservableObject {
             // to 1 (see maxLiveWebViews): evict down the
             // moment it engages, same as Low Power Mode,
             // instead of waiting for the next page creation.
-            // 69 thermal fix.
+            // Apple requires thermalState to be read before
+            // registering for this notification, otherwise the
+            // system never posts it.
             _ = ProcessInfo.processInfo.thermalState
             thermalObserver = NotificationCenter.default
                 .addObserver(
-                    forName: ProcessInfo
-                        .thermalStateDidChangeNotification,
+                    forName: ProcessInfo.thermalStateDidChangeNotification,
                     object: nil, queue: .main
                 ) { [weak self] _ in
                     Task { @MainActor [weak self] in
@@ -893,6 +1113,7 @@ final class WebViewStore: ObservableObject {
                     // The hidden identity probe is expendable:
                     // abandon it first under memory pressure.
                     self.cancelHiddenMeta(reason: "memory-warning")
+                    self.navigationStore.clearSnapshots()
                     // Shed every non-selected web view under pressure.
                     for id in Array(self.webViews.keys) where id != self.selectedAccountID {
                         if let url = self.webViews[id]?.url { self.resumeURLs[id] = url }
@@ -1009,6 +1230,11 @@ final class WebViewStore: ObservableObject {
             }
         )
         delegate.onTerminated = { [weak self] id in Task { @MainActor in self?.terminatedAccountIDs.insert(id) } }
+        delegate.onTaskBoardEvent = { [weak self] id, json in
+            Task { @MainActor in
+                self?.onTaskBoardEvent?(id, json)
+            }
+        }
         delegate.languageMode = languageMode
         // blob:/data: download hook posts here; registered before
         // the initial-load task navigates, removed in
@@ -1017,6 +1243,10 @@ final class WebViewStore: ObservableObject {
         webView.configuration.userContentController.add(
             delegate,
             name: BrowserWebViewDelegate.downloadMessageHandlerName
+        )
+        webView.configuration.userContentController.add(
+            delegate,
+            name: BrowserWebViewDelegate.taskBoardMessageHandlerName
         )
         // A block may already be set before the delegate
         // exists; later changes sync via the setter.
@@ -1514,6 +1744,15 @@ final class WebViewStore: ObservableObject {
         for accountID: UUID,
         hiddenMetaCancelReason: String = "source-removed"
     ) {
+        // P1-2: last frame before teardown (eviction/rebuild/
+        // background shed); async completion stores it even
+        // though the page is gone by then. P0-2: an unfinished
+        // makeWebView interval ends here, not never.
+        captureSnapshot(for: accountID)
+        AppMetrics.end(
+            "MakeWebViewToDidFinish",
+            key: "makeWebView:\(accountID.uuidString)"
+        )
         // The hidden Meta probe is bound to this account's live
         // page and data store: tearing the source down (rebuild,
         // eviction, deletion) abandons the probe now instead of
@@ -1568,6 +1807,10 @@ final class WebViewStore: ObservableObject {
             webView.configuration.userContentController
                 .removeScriptMessageHandler(
                     forName: BrowserWebViewDelegate.downloadMessageHandlerName
+                )
+            webView.configuration.userContentController
+                .removeScriptMessageHandler(
+                    forName: BrowserWebViewDelegate.taskBoardMessageHandlerName
                 )
             webView.removeFromSuperview()
         }
@@ -1636,6 +1879,7 @@ final class WebViewStore: ObservableObject {
         // migration run concurrently with the old one. The
         // account UUID is never reused, so no new task will
         // ever register under it.
+        navigationStore.removeSnapshot(for: accountID)
         resumeURLs.removeValue(forKey: accountID)
         queuedLoadURLs.removeValue(forKey: accountID)
         initialLoadPending.remove(accountID)
@@ -1680,6 +1924,10 @@ final class WebViewStore: ObservableObject {
     // MARK: - Theme / auto-approve application
 
     private func handlePageFinished(accountID: UUID) {
+        AppMetrics.end(
+            "MakeWebViewToDidFinish",
+            key: "makeWebView:\(accountID.uuidString)"
+        )
         terminatedAccountIDs.remove(accountID)
         // No theme re-injection here: the atDocumentEnd user
         // script already applied it to this document, and
@@ -1756,113 +2004,68 @@ final class WebViewStore: ObservableObject {
         }
     }
 
-    /// Shared WKUserScript instances: immutable, and
-    /// installUserScripts runs on every web-view creation
-    /// and theme change, so rebuilding five script objects
-    /// (and re-generating the theme source) each time was
-    /// repeated allocation on the cold-start path.
-    private static let imeTrackerUserScript = WKUserScript(
-        source: InjectedScripts.imeTrackerScript,
-        injectionTime: .atDocumentStart,
-        forMainFrameOnly: true
-    )
-    private static let downloadHookUserScript = WKUserScript(
-        source: InjectedScripts.downloadHookScript,
-        injectionTime: .atDocumentStart,
-        forMainFrameOnly: true
-    )
-    private static let themeDarkUserScript = WKUserScript(
-        source: InjectedScripts.themeScript(dark: true),
-        injectionTime: .atDocumentEnd,
-        forMainFrameOnly: true
-    )
-    private static let themeLightUserScript = WKUserScript(
-        source: InjectedScripts.themeScript(dark: false),
-        injectionTime: .atDocumentEnd,
-        forMainFrameOnly: true
-    )
-    private static let mutationHubUserScript = WKUserScript(
-        source: InjectedScripts.mutationHubScript,
-        injectionTime: .atDocumentEnd,
-        forMainFrameOnly: true
-    )
-    private static let headerAvatarRepairUserScript = WKUserScript(
-        source: InjectedScripts.headerAvatarRepairScript,
-        injectionTime: .atDocumentEnd,
-        forMainFrameOnly: true
-    )
-    private static let generalPageFixUserScript = WKUserScript(
-        source: InjectedScripts.generalPageFixScript,
-        injectionTime: .atDocumentEnd,
-        forMainFrameOnly: true
-    )
-    private static let attachmentPreviewUserScript = WKUserScript(
-        source: InjectedScripts.attachmentPreviewRepairScript,
-        injectionTime: .atDocumentEnd,
-        forMainFrameOnly: true
-    )
-    /// Labels come from the central L10n table (zh + en);
-    /// the script picks by page language when it shows.
-    private static let undeliveredResendUserScript: WKUserScript = {
+    /// P2-1: the nine persistent user scripts are installed
+    /// as two bundled IIFEs (see InjectedScripts.bundleSource):
+    /// documentStart (IME tracker + blob download hook, which
+    /// must precede page script) and documentEnd (theme,
+    /// mutation hub, header-avatar repair, general page fix,
+    /// attachment preview, undelivered resend, reading
+    /// position -- in the original install order, hub before
+    /// its subscribers). WKUserScript is immutable, so the
+    /// three bundle instances are shared and rebuilt never;
+    /// theme change swaps the documentEnd bundle variant.
+    /// Avatar-repair module source is byte-identical to the
+    /// initial logic; only its packaging changed.
+    private static let undeliveredResendSource: String = {
         let keys = [
             "resend_undelivered", "resend_action",
             "resend_retrying", "resend_draft_present",
             "resend_failed_final"
         ]
-        return WKUserScript(
-            source: InjectedScripts.undeliveredResendScript(
-                zhLabels: keys.map {
-                    L10n.text($0, language: .zh)
-                },
-                enLabels: keys.map {
-                    L10n.text($0, language: .en)
-                }
-            ),
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
+        return InjectedScripts.undeliveredResendScript(
+            zhLabels: keys.map { L10n.text($0, language: .zh) },
+            enLabels: keys.map { L10n.text($0, language: .en) }
         )
     }()
 
+    private static func documentEndBundle(
+        dark: Bool
+    ) -> WKUserScript {
+        WKUserScript(
+            source: InjectedScripts.bundleSource(modules: [
+                ("theme", InjectedScripts.themeScript(dark: dark), false),
+                ("mutationHub", InjectedScripts.mutationHubScript, true),
+                ("headerAvatarRepair", InjectedScripts.headerAvatarRepairScript, true),
+                ("generalPageFix", InjectedScripts.generalPageFixScript, true),
+                ("attachmentPreview", InjectedScripts.attachmentPreviewRepairScript, true),
+                ("undeliveredResend", undeliveredResendSource, true),
+                ("readingPosition", ReadingPosition.scriptSource, true)
+            ]),
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
+    }
+
+    private static let documentStartBundle = WKUserScript(
+        source: InjectedScripts.bundleSource(modules: [
+            ("imeTracker", InjectedScripts.imeTrackerScript, false),
+            ("downloadHook", InjectedScripts.downloadHookScript, false)
+        ]),
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: true
+    )
+    private static let documentEndDarkBundle =
+        documentEndBundle(dark: true)
+    private static let documentEndLightBundle =
+        documentEndBundle(dark: false)
+
     private func installUserScripts(on controller: WKUserContentController) {
         controller.removeAllUserScripts()
-        controller.addUserScript(Self.imeTrackerUserScript)
-        // blob:/data: a[download] hook; must be reinstalled here
-        // because removeAllUserScripts above wipes it on every
-        // theme change. Click-only, no input observers.
-        controller.addUserScript(Self.downloadHookUserScript)
-        // Apply the current theme as early as possible on each document.
+        controller.addUserScript(Self.documentStartBundle)
         controller.addUserScript(
-            themeDark ? Self.themeDarkUserScript
-                : Self.themeLightUserScript
+            themeDark ? Self.documentEndDarkBundle
+                : Self.documentEndLightBundle
         )
-        // Blank header-avatar repair; must be reinstalled here
-        // because removeAllUserScripts above wipes it on every
-        // theme change. Muse-host only, debounced scans, no
-        // input observers (see InjectedScripts).
-        // Shared mutation hub first: header-avatar /
-        // attachment / auto-approve subscribe to it instead
-        // of each running a whole-document observer.
-        controller.addUserScript(Self.mutationHubUserScript)
-        controller.addUserScript(Self.headerAvatarRepairUserScript)
-        // Settings/general narrow-viewport CSS + undelivered
-        // resend guard; both muse-host gated inside, and both
-        // reinstalled here for the same removeAllUserScripts
-        // reason as above.
-        controller.addUserScript(Self.generalPageFixUserScript)
-        // Composer attachment preview repair (68): wakes
-        // only on an image file-input change, bounded watch.
-        controller.addUserScript(
-            Self.attachmentPreviewUserScript
-        )
-        controller.addUserScript(
-            Self.undeliveredResendUserScript
-        )
-        // B2 reading-position restore; installed here (not
-        // one-off) because removeAllUserScripts above wipes
-        // everything on every theme change. Muse-host gated
-        // inside the script; per-account localStorage keeps
-        // positions isolated by the data store.
-        controller.addUserScript(ReadingPosition.userScript())
     }
 
     private func applyThemeToAll() {
@@ -2207,23 +2410,68 @@ final class WebViewStore: ObservableObject {
         return normalizedPath(lhs) == normalizedPath(rhs)
     }
 
+    /// Total keyboard-wait budget shared by one fill/feed
+    /// call. Each waitUntilIdle is capped at 5 s, but the
+    /// old outer `while isVisible` loop was unbounded: a
+    /// keyboard held up by continuous typing parked the
+    /// (non-structured, never-cancelled) share/feed task
+    /// indefinitely. 30 s of cumulative keyboard waiting,
+    /// then the caller abandons and reports failure instead
+    /// of lingering.
+    private static let keyboardWaitBudget: TimeInterval = 30
+
+    /// Waits for the keyboard to hide within the caller's
+    /// cumulative deadline. Returns false when the budget
+    /// is exhausted (keyboard still up) or the task was
+    /// cancelled; true once the keyboard is down.
+    private func waitForKeyboardIdle(
+        deadline: Date
+    ) async -> Bool {
+        while KeyboardActivityCenter.shared.isVisible {
+            if Task.isCancelled { return false }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return false }
+            await KeyboardActivityCenter.shared.waitUntilIdle(
+                timeout: min(5, remaining)
+            )
+        }
+        return !Task.isCancelled
+    }
+
     /// Fills the account page composer without sending. Retries briefly
     /// while the page is still loading/hydrating.
-    func fillComposer(accountID: UUID, text: String) async -> Bool {
-        guard let webView = webViews[accountID] else { return false }
+    /// `stillSelected` is re-checked every round, immediately
+    /// before injecting: callers used to verify the target
+    /// was still the selected account only once before the
+    /// call, so switching accounts during the retry/keyboard
+    /// waits still wrote the text into the now-background
+    /// account's composer.
+    func fillComposer(
+        accountID: UUID,
+        text: String,
+        stillSelected: @MainActor () -> Bool
+    ) async -> Bool {
+        guard stillSelected(),
+              let webView = webViews[accountID] else {
+            return false
+        }
+        let keyboardDeadline = Date().addingTimeInterval(
+            Self.keyboardWaitBudget
+        )
         for attempt in 0..<12 {
             if attempt > 0 {
                 try? await Task.sleep(nanoseconds: 700_000_000)
             }
-            while KeyboardActivityCenter.shared.isVisible, !Task.isCancelled {
-                await KeyboardActivityCenter.shared.waitUntilIdle(timeout: 5)
-            }
+            guard await waitForKeyboardIdle(
+                deadline: keyboardDeadline
+            ) else { return false }
             // Re-check AFTER every wait, immediately before
             // injecting: the sleep/keyboard wait above is
-            // exactly when the user can navigate away, and
-            // the old entry-only check then filled whatever
-            // page replaced the chat.
+            // exactly when the user can navigate away or
+            // switch accounts, and the old entry-only check
+            // then filled whatever page replaced the chat.
             guard !Task.isCancelled,
+                  stillSelected(),
                   webViews[accountID] === webView,
                   URLPolicy.isMuseHost(webView.url?.host) else {
                 return false
@@ -2249,12 +2497,17 @@ final class WebViewStore: ObservableObject {
         accountID: UUID,
         fileName: String,
         mimeType: String,
-        data: Data
+        data: Data,
+        stillSelected: @MainActor () -> Bool
     ) async -> String? {
-        guard let webView = webViews[accountID],
+        guard stillSelected(),
+              let webView = webViews[accountID],
               Int64(data.count) <= SharedSpaceStore.maxFeedSize else {
             return nil
         }
+        let keyboardDeadline = Date().addingTimeInterval(
+            Self.keyboardWaitBudget
+        )
         // Raw chunk size is a multiple of 3 so base64 chunks join
         // without padding in the middle.
         let chunkSize = 384 * 1024
@@ -2262,13 +2515,25 @@ final class WebViewStore: ObservableObject {
         // navigation (especially to an external site) aborts
         // instead of streaming file chunks into that page.
         func stillBoundPage(_ boundURL: URL?) -> Bool {
-            webViews[accountID] === webView
+            // stillSelected() every round/chunk/assemble
+            // attempt: switching accounts mid-transfer stops
+            // the feed instead of attaching the file to the
+            // now-background account's composer (callers only
+            // checked selection once, before the call).
+            stillSelected()
+                && webViews[accountID] === webView
                 && URLPolicy.isMuseHost(webView.url?.host)
                 && Self.sameHostPath(webView.url, boundURL)
         }
         for round in 0..<3 {
             if round > 0 {
                 try? await Task.sleep(nanoseconds: 900_000_000)
+            }
+            // Switched away / cancelled: stop outright, do
+            // not burn the remaining rounds waiting for a
+            // selection that may never come back.
+            guard !Task.isCancelled, stillSelected() else {
+                return nil
             }
             guard webViews[accountID] === webView,
                   let host = webView.url?.host,
@@ -2283,8 +2548,12 @@ final class WebViewStore: ObservableObject {
             var sent = true
             var offset = 0
             while offset < data.count {
-                while KeyboardActivityCenter.shared.isVisible, !Task.isCancelled {
-                    await KeyboardActivityCenter.shared.waitUntilIdle(timeout: 5)
+                guard await waitForKeyboardIdle(
+                    deadline: keyboardDeadline
+                ) else {
+                    // Keyboard budget exhausted / cancelled:
+                    // abandon the whole feed, no lingering.
+                    return nil
                 }
                 guard stillBoundPage(boundURL) else {
                     sent = false
@@ -2333,7 +2602,8 @@ final class WebViewStore: ObservableObject {
                 }
             }
         }
-        if webViews[accountID] === webView,
+        if stillSelected(),
+           webViews[accountID] === webView,
            URLPolicy.isMuseHost(webView.url?.host) {
             _ = try? await webView.evaluateJavaScript(
                 InjectedScripts.feedCleanupScript, timeout: 5
@@ -3447,6 +3717,15 @@ final class WebViewStore: ObservableObject {
         accountID: UUID, sourceWebView: WKWebView,
         generation: Int
     ) -> String? {
+        // A cancelled probe task (background / account switch)
+        // must abort here too: the loops below swallow
+        // CancellationError with `try? await sleep`, so without
+        // this check a cancelled probe keeps the hidden
+        // WebContent alive until its deadline (and spins the
+        // main actor while doing so).
+        if Task.isCancelled {
+            return "task-cancelled"
+        }
         if let reason = hiddenMetaCancelReason(generation: generation) {
             return reason
         }

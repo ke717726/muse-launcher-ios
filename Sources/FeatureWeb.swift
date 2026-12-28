@@ -269,23 +269,11 @@ enum LastChatURLStore {
 /// the bottom is not restored (top is the default, bottom is
 /// where the page lands on its own).
 ///
-/// Integration: add `ReadingPosition.userScript()` inside
-/// WebViewStore.installUserScripts(on:) alongside the existing
-/// scripts. Installing it anywhere else is futile: that
+/// Integration: `scriptSource` is a module of the
+/// documentEnd bundle in WebViewStore.installUserScripts(on:)
+/// (P2-1). Installing it anywhere else is futile: that
 /// function calls removeAllUserScripts() on every theme change.
 enum ReadingPosition {
-    /// One shared instance: WKUserScript is immutable, and
-    /// installUserScripts re-adds it on every web-view
-    /// creation and theme change.
-    private static let cachedUserScript = WKUserScript(
-        source: scriptSource,
-        injectionTime: .atDocumentEnd,
-        forMainFrameOnly: true
-    )
-
-    static func userScript() -> WKUserScript {
-        cachedUserScript
-    }
 
     // The script is deliberately dependency-free and defensive:
     // every storage/DOM access is guarded, because it runs on
