@@ -118,6 +118,22 @@ struct CredentialActionsView: View {
                 )
             }
             .disabled(isWorking)
+            .sheet(item: $activeSheet, onDismiss: handleSheetDismissed) { sheet in
+                sheetContent(sheet)
+                    .opaqueSheetBackground()
+            }
+            .fileImporter(
+                isPresented: $showingFileImporter,
+                allowedContentTypes: Self.importContentTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                handlePickedFile(result)
+            }
+            .alert(resultTitle, isPresented: $showingResult) {
+                Button(store.t("ok"), role: .cancel) {}
+            } message: {
+                Text(resultMessage)
+            }
             // Merged in 1.5.7 (64): the former standalone
             // Cookie Tools section is gone; multi-format
             // cookie import (JSON array / Netscape
@@ -150,24 +166,6 @@ struct CredentialActionsView: View {
                     Text(store.t("feature_no_account_selected"))
                         .foregroundColor(.secondary)
                 }
-            }
-            // The single presenter for every sheet/alert/picker in
-            // this view; see the type comment.
-            .sheet(item: $activeSheet, onDismiss: handleSheetDismissed) { sheet in
-                sheetContent(sheet)
-                    .opaqueSheetBackground()
-            }
-            .fileImporter(
-                isPresented: $showingFileImporter,
-                allowedContentTypes: Self.importContentTypes,
-                allowsMultipleSelection: false
-            ) { result in
-                handlePickedFile(result)
-            }
-            .alert(resultTitle, isPresented: $showingResult) {
-                Button(store.t("ok"), role: .cancel) {}
-            } message: {
-                Text(resultMessage)
             }
             if isWorking {
                 HStack(spacing: 8) {
