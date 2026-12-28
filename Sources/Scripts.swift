@@ -358,49 +358,19 @@ enum InjectedScripts {
     /// renders as a blank white disc (seen on iPhone 15 /
     /// iOS 17.1.2: the ~60pt circle above the name plate stays
     /// empty while the rest of the page, including the native
-    /// account-bar avatar, is fine). The frame is the FIRST
-    /// (original, 61) style ke chose: an opaque page-coloured
-    /// pill backdrop (border-radius 999, 12px side padding
-    /// when floating and not full-width), floating avatar
-    /// capped at 56px -- NOT the transparent frame tried
-    /// earlier in 68. Only a strictly identified header
+    /// account-bar avatar, is fine). The size/position are the
+    /// page's own header design — nothing here shrinks a
+    /// healthy avatar. Only a strictly identified header
     /// avatar (top of page, horizontally centred, square,
     /// labelled muse/avatar, inside header/nav/banner, or
     /// with a short name label directly underneath) is
-    /// touched. A loaded image is NEVER hidden, faded or
-    /// pixel-judged (68 avatar fix: a mostly-white/light
-    /// real avatar sampled as "blank", was retried through
-    /// a mutated signed URL, then faded/hidden -- a white
-    /// disc is a better outcome than a missing avatar).
-    /// Loaded-but-invisible (a fade-in that never
-    /// completed) is forced visible; a genuinely failed
-    /// load (naturalWidth 0) is retried once, keeping any
-    /// existing query string byte-for-byte (signed CDN
-    /// URLs) and cache-busting only a query-less URL; a
-    /// still-broken avatar is left as-is and latched,
-    /// never display:none'd. A healthy avatar does NOT
-    /// latch inside the scan window (68 white-disc
-    /// follow-up): React re-renders replaced the wrapper
-    /// after the old healthy latch and the white disc
-    /// returned, so fixed scans + header class/style
-    /// mutations re-apply the original pill frame until
-    /// the window ends or the route re-arms it. The
-    /// ancestor chain is recoloured to the page
-    /// background up to 10 levels (the white disc
-    /// container sat beyond the old 3-level cap when no
-    /// plate wrapper was recognised, which is why the
-    /// disc survived), a disc carrying only an
-    /// SVG/initials placeholder keeps its glyph on the
-    /// page-coloured disc, and the name plate keeps its
-    /// font untouched on the same pill.
-    /// Only frame backgrounds are recoloured: the avatar
-    /// picture itself is never erased (its picture may
-    /// be a CSS background-image on the IMG/div, which
-    /// background-image:none would erase), so the real
-    /// avatar displays inside the original frame, and
-    /// the name plate text below it is never hidden --
-    /// its opacity/visibility/display/color are restored
-    /// if a fade-in left them invisible.
+    /// touched, and only when it is actually broken:
+    /// loaded-but-invisible (a fade-in that never completed)
+    /// is forced visible; a failed load is retried once with
+    /// a cache-busting URL (srcset cleared so the retry is
+    /// not overridden); a still-broken avatar's empty
+    /// placeholder container is hidden so no white disc
+    /// covers the header, leaving the name plate alone.
     /// A rendered size beyond any plausible header avatar
     /// (>180px, i.e. unconstrained natural size) is capped.
     /// Scans are debounced off DOM mutations, bounded to
@@ -409,67 +379,15 @@ enum InjectedScripts {
     /// and streaming never pay for layout reads. The direct
     /// load/error repair path defers the same way and lets a
     /// later scan pick the avatar up once editing ends.
-    /// The repair latches off for the document's lifetime
-    /// once the avatar is healthy or terminally repaired
-    /// (forced visible, placeholder hidden), disconnecting
-    /// the mutation observer and load/error listeners, and
-    /// scans are confined to a 30s window after injection
-    /// (re-armed once per SPA route change, 62)
-    /// either way: a header avatar settles at page load, so
-    /// nothing here may keep waking on streaming mutations.
     static let headerAvatarRepairScript = """
     (function () {
       if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
       if (window.__mlHeaderAvatarRepair) return;
       window.__mlHeaderAvatarRepair = true;
-      var retried = new Set();
-      var watched = new Set();
+      var retried = new WeakSet();
+      var watched = new WeakSet();
       var debounce = null;
       var lastScanAt = 0;
-      var observer = null;
-      var settled = false;
-      var dirty = false;
-      var injectedAt = Date.now();
-      var scanWindowMs = 30000;
-      var lastRearmAt = 0;
-      var rearmTimer = null;
-      var latchToken = 0;
-      function armLatchTimer() {
-        var token = ++latchToken;
-        setTimeout(function () {
-          if (token === latchToken) latch();
-        }, scanWindowMs);
-      }
-      var lastRearmURL = location.pathname + location.search;
-
-      // Terminal state reached (healthy, forced visible,
-      // or broken-and-retried) or the 30s scan window expired:
-      // disconnect everything so streaming mutations and
-      // image loads never wake this script again. A fresh
-      // document re-injects it via the user script.
-      function latch() {
-        if (settled) return;
-        settled = true;
-        dirty = false;
-        retried.clear();
-        watched.clear();
-        if (debounce) { clearTimeout(debounce); debounce = null; }
-        if (observer) { observer.disconnect(); observer = null; }
-        document.removeEventListener("load", onLoad, true);
-        document.removeEventListener("error", onError, true);
-      }
-
-      function onLoad(event) {
-        if (event.target && event.target.tagName === "IMG") {
-          repair(event.target);
-        }
-      }
-
-      function onError(event) {
-        if (event.target && event.target.tagName === "IMG") {
-          repair(event.target);
-        }
-      }
 
       function ownLabel(img) {
         return ((img.getAttribute("alt") || "") + " "
@@ -477,40 +395,28 @@ enum InjectedScripts {
           + (img.getAttribute("title") || "")).toLowerCase();
       }
 
-      function nameLabelBelow(img, rect) {
+      function hasNameLabelBelow(img, rect) {
         var host = img;
-        for (var up = 0; up < 4 && host.parentElement; up++) {
+        for (var up = 0; up < 3 && host.parentElement; up++) {
           var siblings = host.parentElement.children || [];
-          for (var i = 0; i < siblings.length && i < 12; i++) {
+          for (var i = 0; i < siblings.length && i < 10; i++) {
             var sib = siblings[i];
             if (sib === host || sib === img) continue;
-            if (sib.contains && sib.contains(img)) continue;
-            var sibRect = sib.getBoundingClientRect();
-            if (sibRect.width > 260 || sibRect.height > 80) {
-              continue;
-            }
             var text = (sib.textContent || "").trim();
-            // Name plates may contain spaces ("Muse
-            // Spark"); the old single-token rule never
-            // recognised them, so neither the disc nor
-            // the plate frame was ever applied.
-            if (!text || text.length > 40) continue;
+            if (!text || text.length > 24 || /\\s/.test(text)) continue;
+            var sibRect = sib.getBoundingClientRect();
             var centerX = rect.left + rect.width / 2;
             var sibCenterX = sibRect.left + sibRect.width / 2;
             if (sibRect.top >= rect.bottom - 12
                 && sibRect.top <= rect.bottom + 64
                 && Math.abs(sibCenterX - centerX)
                   <= Math.max(56, rect.width)) {
-              return sib;
+              return true;
             }
           }
           host = host.parentElement;
         }
-        return null;
-      }
-
-      function hasNameLabelBelow(img, rect) {
-        return !!nameLabelBelow(img, rect);
+        return false;
       }
 
       // Strict identity: geometry alone could match a message
@@ -523,11 +429,7 @@ enum InjectedScripts {
         }
         var rect = img.getBoundingClientRect();
         var width = rect.width, height = rect.height;
-        // 62: small header avatars (20-35pt) also float over
-        // messages; below 36pt the
-        // identity check below must be strong (label or
-        // header ancestor), never geometry/name-plate alone.
-        if (width < 20 || height < 20) return false;
+        if (width < 36 || height < 36) return false;
         if (Math.max(width, height) / Math.min(width, height) > 1.4) {
           return false;
         }
@@ -538,365 +440,40 @@ enum InjectedScripts {
         if (Math.abs(centerX - viewportWidth / 2)
             > viewportWidth * 0.18) return false;
         var label = ownLabel(img);
-        if (/(^|[^a-z])(muse|avatar)([^a-z]|$)/
-              .test(label)) return true;
+        if (label.indexOf("muse") !== -1
+            || label.indexOf("avatar") !== -1) return true;
         if (img.closest("header, nav, [role='banner']")) return true;
-        if (width < 36 || height < 36) return false;
         return hasNameLabelBelow(img, rect);
       }
 
-      // Original (first) frame style, restored at ke's
-      // request: opaque page-coloured pill backdrop,
-      // floating avatar capped at 56px, 12px side
-      // padding -- the 61 design, not a transparent
-      // frame. Floating is judged on every ancestor,
-      // not just the header host: a static header can
-      // still contain a fixed/absolute avatar overlay
-      // (the 68 screenshot: ~60px white disc + name
-      // plate over the bubble, cap and backdrop both
-      // missed). The white disc itself is recoloured
-      // to the page background through the whole
-      // ancestor chain so the real avatar picture --
-      // never erased -- displays inside the pill.
-      function pageBackground() {
-        var vars = ["--background", "--bg",
-                    "--color-background", "--surface"];
-        var rootStyle = window.getComputedStyle(
-          document.documentElement);
-        for (var i = 0; i < vars.length; i++) {
-          var value = rootStyle.getPropertyValue(vars[i]).trim();
-          if (!value) continue;
-          if (/^-?[\\d.]+(deg)?\\s+[\\d.]+%\\s+[\\d.]+%(\\s*\\/\\s*[\\d.%]+)?$/
-                .test(value)) {
-            return "hsl(var(" + vars[i] + "))";
-          }
-          if (/^[\\d.]+\\s+[\\d.]+\\s+[\\d.]+(\\s*\\/\\s*[\\d.%]+)?$/
-                .test(value)) {
-            var first = parseFloat(value);
-            return (first <= 1 ? "oklch(var(" : "rgb(var(")
-              + vars[i] + "))";
-          }
-          return "var(" + vars[i] + ")";
-        }
-        var nodes = [document.body, document.documentElement];
-        for (var j = 0; j < nodes.length; j++) {
-          if (!nodes[j]) continue;
-          var bg = window.getComputedStyle(nodes[j])
-            .backgroundColor;
-          if (bg && bg !== "transparent"
-              && bg !== "rgba(0, 0, 0, 0)") return bg;
-        }
-        return window.matchMedia
-          && window.matchMedia(
-               "(prefers-color-scheme: dark)").matches
-          ? "#111114" : "#ffffff";
-      }
-      function plateWrapper(el) {
-        var candidate = null;
-        var node = el.parentElement;
-        for (var d = 0; node && d < 6; d++) {
-          var r = node.getBoundingClientRect();
-          if (r.width <= 340 && r.height <= 280) {
-            var text = (node.textContent || "").trim();
-            if (text.length > 0 && text.length <= 48) {
-              candidate = node;
-            }
-          }
+      function hidePlaceholder(img) {
+        // Hide the highest empty, avatar-sized ancestor (the
+        // white disc), never an ancestor carrying text such
+        // as the name plate.
+        var rect = img.getBoundingClientRect();
+        var target = img;
+        var node = img.parentElement;
+        for (var depth = 0; node && depth < 4; depth++) {
+          var nodeRect = node.getBoundingClientRect();
+          var text = (node.textContent || "").trim();
+          if (text.length > 0) break;
+          if (nodeRect.width > rect.width * 1.7 + 16
+              || nodeRect.height > rect.height * 1.7 + 16) break;
+          target = node;
           node = node.parentElement;
         }
-        return candidate;
-      }
-
-      // Pseudo-element backdrops cannot be styled inline;
-      // one shared class rule covers ::before/::after.
-      function ensurePseudoStyle() {
-        var style = document.getElementById(
-          "ml-header-frame-style");
-        if (!style) {
-          style = document.createElement("style");
-          style.id = "ml-header-frame-style";
-          (document.head || document.documentElement)
-            .appendChild(style);
-        }
-        // Rewritten each apply so a light/dark switch
-        // recolours pseudo backdrops with the page.
-        style.textContent =
-          ".ml-header-frame::before,"
-          + ".ml-header-frame::after{"
-          + "background:" + pageBackground() + " !important;"
-          + "box-shadow:none !important;"
-          + "border-color:transparent !important;}";
-      }
-
-      // Frame backgrounds only: never color, opacity,
-      // display or visibility, so avatar/name-plate
-      // content cannot be hidden by this helper.
-      // keepPseudo spares ::before/::after (they may carry
-      // the avatar glyph or the name text itself).
-      function makeFrameBackground(node, keepPseudo, keepImage) {
-        if (!node || !node.style) return;
-        if (!keepPseudo && node.classList) {
-          node.classList.add("ml-header-frame");
-        }
-        node.style.setProperty(
-          "background-color", pageBackground(), "important");
-        // keepImage: the picture itself is a CSS
-        // background-image; only the disc colour behind
-        // it is recoloured, the image is never removed.
-        if (!keepImage) {
-          node.style.setProperty(
-            "background-image", "none", "important");
-        }
-        node.style.setProperty(
-          "box-shadow", "none", "important");
-        node.style.setProperty(
-          "border-color", "transparent", "important");
-        node.style.setProperty(
-          "backdrop-filter", "none", "important");
-        node.style.setProperty(
-          "-webkit-backdrop-filter", "none", "important");
-      }
-
-      function pseudoHasContent(node) {
         try {
-          var parts = ["::before", "::after"];
-          for (var i = 0; i < parts.length; i++) {
-            var ps = window.getComputedStyle(node, parts[i]);
-            if (!ps) continue;
-            var content = ps.content || "";
-            if (content && content !== "none"
-                && content !== "normal"
-                && content !== '""' && content !== "''") {
-              return true;
-            }
-            if (ps.backgroundImage
-                && ps.backgroundImage !== "none") return true;
-          }
-        } catch (e) {}
-        return false;
-      }
-
-      // discMode: false for a real IMG avatar (only its
-      // disc colour/border/shadow are recoloured; a
-      // picture in its own background-image is never
-      // removed), "full" for a placeholder disc whose
-      // glyph/text/SVG stays on the page-coloured disc,
-      // "color" for a CSS background-image avatar disc
-      // (colour recoloured, image stays).
-      function applyHeaderFrame(el, discMode) {
-        try {
-          ensurePseudoStyle();
-          var host = el.closest(
-            "header, nav, [role='banner']");
-          makeFrameBackground(host, host && pseudoHasContent(host));
-          var wrapper = plateWrapper(el);
-          makeFrameBackground(
-            wrapper, wrapper && pseudoHasContent(wrapper));
-          // Chain from the avatar up to the wrapper: any
-          // white disc container in between takes the
-          // page colour, but never recolour a large
-          // container and never erase the avatar picture
-          // itself.
-          var node = el;
-          for (var d = 0; node && d < 10; d++) {
-            if (node === el) {
-              if (discMode === "full") {
-                makeFrameBackground(node);
-              } else if (discMode === "color") {
-                makeFrameBackground(node, false, true);
-              } else if (el.tagName === "IMG") {
-                // Only the disc colour behind a (possibly
-                // transparent-PNG) IMG is recoloured; its
-                // background-image, if that is where the
-                // picture lives, is never removed. Border
-                // and shadow are disc chrome, not picture.
-                el.style.setProperty(
-                  "background-color", pageBackground(),
-                  "important");
-                el.style.setProperty(
-                  "border-color", "transparent",
-                  "important");
-                el.style.setProperty(
-                  "box-shadow", "none", "important");
-                el.style.setProperty(
-                  "outline", "none", "important");
-                // Loaded-but-blank hardening (ke:真头像
-                // 必须显示不空白）: a stuck fade-in, a
-                // whitening filter, or a backdrop sibling
-                // painting over the IMG all leave a white
-                // disc with a perfectly loaded picture
-                // underneath. Force the picture visible
-                // and above the frame backdrop; position
-                // relative with no offsets does not move
-                // it in layout.
-                el.style.setProperty(
-                  "opacity", "1", "important");
-                el.style.setProperty(
-                  "visibility", "visible", "important");
-                el.style.setProperty(
-                  "filter", "none", "important");
-                // Only a static IMG gains relative (an
-                // absolutely centred avatar must keep
-                // its positioning); z-index then lifts
-                // it over any backdrop sibling.
-                if (window.getComputedStyle(el).position
-                    === "static") {
-                  el.style.setProperty(
-                    "position", "relative", "important");
-                }
-                el.style.setProperty(
-                  "z-index", "2", "important");
-              }
-            } else if (node === wrapper) {
-              makeFrameBackground(node, pseudoHasContent(node));
-            } else {
-              if (node === document.body
-                  || node === document.documentElement
-                  || node.tagName === "MAIN") break;
-              var nr = node.getBoundingClientRect();
-              var npos = window.getComputedStyle(node).position;
-              var floatingHost = (npos === "fixed"
-                  || npos === "sticky" || npos === "absolute")
-                && nr.top < 220;
-              // A fade-in stuck on an ancestor hides the
-              // whole avatar+plate while a sibling disc
-              // stays white; restore chain visibility.
-              var chainStyle = window.getComputedStyle(node);
-              if (parseFloat(chainStyle.opacity) < 0.99) {
-                node.style.setProperty(
-                  "opacity", "1", "important");
-              }
-              if (chainStyle.visibility === "hidden") {
-                node.style.setProperty(
-                  "visibility", "visible", "important");
-              }
-              if ((nr.width <= 440 && nr.height <= 360)
-                  || floatingHost) {
-                // An ancestor carrying a background-image
-                // may be the avatar layer itself: clear
-                // its colour only, keep the image.
-                var nstyle = window.getComputedStyle(node);
-                makeFrameBackground(node, pseudoHasContent(node),
-                  !!(nstyle.backgroundImage
-                     && nstyle.backgroundImage !== "none"));
-              }
-            }
-            if (node === wrapper) break;
-            node = node.parentElement;
-          }
-          var rect = el.getBoundingClientRect();
-          // Name plate (ke): page-coloured pill background,
-          // font untouched, text always visible -- restore
-          // a stuck fade-in and
-          // a transparent text colour (inherit keeps the
-          // page's light/dark colour), never hide it.
-          var plate = nameLabelBelow(el, rect);
-          if (plate) {
-            makeFrameBackground(plate, pseudoHasContent(plate));
-            var plateStyle = window.getComputedStyle(plate);
-            if (parseFloat(plateStyle.opacity) < 0.99) {
-              plate.style.setProperty(
-                "opacity", "1", "important");
-            }
-            if (plateStyle.visibility === "hidden") {
-              plate.style.setProperty(
-                "visibility", "visible", "important");
-            }
-            if (plateStyle.display === "none") {
-              plate.style.setProperty(
-                "display", "block", "important");
-            }
-            if (plateStyle.color === "transparent"
-                || plateStyle.color === "rgba(0, 0, 0, 0)") {
-              plate.style.setProperty(
-                "color", "inherit", "important");
-            }
-          }
-          // Sibling backdrop discs/pills overlapping the
-          // avatar (empty, no media) join the pill colour.
-          [el.parentElement,
-           wrapper ? wrapper.parentElement : null
-          ].forEach(function (parent) {
-            if (!parent) return;
-            var kids = parent.children || [];
-            for (var k = 0; k < kids.length && k < 12; k++) {
-              var kid = kids[k];
-              if (kid === el || kid === wrapper) continue;
-              if (kid.contains && kid.contains(el)) continue;
-              var kr = kid.getBoundingClientRect();
-              if (kr.width > 320 || kr.height > 260) continue;
-              if (kr.right < rect.left - 24
-                  || kr.left > rect.right + 24
-                  || kr.bottom < rect.top - 24
-                  || kr.top > rect.bottom + 80) continue;
-              if ((kid.textContent || "").trim()) continue;
-              if (kid.querySelector
-                  && kid.querySelector(
-                       "img, canvas, video")) continue;
-              // A sibling carrying a background-image may
-              // BE the avatar layer: clear its disc colour
-              // only. An SVG-only sibling keeps its glyph
-              // and loses its opaque disc background.
-              var kidStyle = window.getComputedStyle(kid);
-              if (pseudoHasContent(kid)) continue;
-              makeFrameBackground(kid, false,
-                !!(kidStyle.backgroundImage
-                   && kidStyle.backgroundImage !== "none"));
-            }
-          });
-          var floating = false;
-          var up = el;
-          for (var f = 0; up && f < 8; f++) {
-            var pos = window.getComputedStyle(up).position;
-            if (pos === "fixed" || pos === "sticky") {
-              floating = true;
-              break;
-            }
-            if (pos === "absolute") {
-              var ur = up.getBoundingClientRect();
-              if (ur.top < 160 && ur.width <= 320) {
-                floating = true;
-                break;
-              }
-            }
-            up = up.parentElement;
-          }
-          // Original pill: floating, not full-width ->
-          // capsule radius + 12px side padding on the
-          // plate wrapper (or header host).
-          var pill = wrapper || host;
-          if (floating && pill) {
-            var pillRect = pill.getBoundingClientRect();
-            if (pillRect.width < window.innerWidth * 0.92) {
-              pill.style.setProperty(
-                "border-radius", "999px", "important");
-              pill.style.setProperty(
-                "padding-left", "12px", "important");
-              pill.style.setProperty(
-                "padding-right", "12px", "important");
-            }
-          }
-          if (floating && el.tagName === "IMG"
-              && rect.width > 56) {
-            el.style.setProperty(
-              "width", "56px", "important");
-            el.style.setProperty(
-              "height", "56px", "important");
-            el.style.setProperty(
-              "object-fit", "cover", "important");
-          }
+          target.style.setProperty("display", "none", "important");
         } catch (e) {}
       }
 
       function retryLoad(img) {
-        applyHeaderFrame(img);
         retried.add(img);
         var src = img.currentSrc || img.src || "";
         if (src.indexOf("https:") !== 0) {
-          // blob:/data: cannot be re-fetched. Leave the
-          // element exactly as-is (never hide an avatar
-          // we could not prove empty) and latch.
-          latch();
+          // blob:/data: cannot be re-fetched; a broken one
+          // stays broken, so drop the placeholder.
+          hidePlaceholder(img);
           return;
         }
         try {
@@ -905,24 +482,15 @@ enum InjectedScripts {
               && img.parentElement.tagName === "PICTURE") {
             var sources = img.parentElement
               .querySelectorAll("source[srcset]");
-            for (var i = 0; i < sources.length && i < 500; i++) {
+            for (var i = 0; i < sources.length; i++) {
               sources[i].removeAttribute("srcset");
             }
           }
           var url = new URL(src, location.href);
-          // Signed/versioned CDN URLs: keep the query
-          // byte-for-byte -- appending a parameter can
-          // invalidate the signature and turn a working
-          // avatar into a 403. Cache-bust only a
-          // query-less URL, and only here, where the
-          // load has already genuinely failed.
-          if (!url.search) {
-            url.searchParams.set(
-              "ml_avatar_retry", String(Date.now()));
-          }
+          url.searchParams.set("ml_avatar_retry", String(Date.now()));
           img.src = url.href;
         } catch (e) {
-          latch();
+          hidePlaceholder(img);
           return;
         }
         setTimeout(function () { repair(img); }, 8000);
@@ -940,7 +508,6 @@ enum InjectedScripts {
       }
 
       function repair(img) {
-        if (settled) return false;
         // Load/error events (and the retry/watch timers) call
         // repair() directly, bypassing scan()'s guard: each call
         // does several getBoundingClientRect reads, and a page
@@ -951,45 +518,10 @@ enum InjectedScripts {
         // so a deferred header avatar is still repaired.
         if (editingActive()) {
           schedule(4000);
-          return false;
+          return;
         }
         try {
-          if (!isHeaderAvatar(img)) return false;
-          applyHeaderFrame(img);
-          // Lazy-load placeholder patterns leave a blank
-          // disc with the real picture never requested:
-          // data-src/data-original not yet swapped in, or
-          // a 1x1 transparent placeholder pixel in src
-          // while srcset carries the real candidate.
-          // Point the IMG at the real URL once; a loaded
-          // real avatar (natural size > 2px) is never
-          // pixel-judged or re-sourced.
-          var lazySrc = img.getAttribute("data-src")
-            || img.getAttribute("data-original") || "";
-          var placeholderPixel = img.complete
-            && img.naturalWidth > 0 && img.naturalWidth <= 2
-            && img.naturalHeight <= 2;
-          if ((!img.src && lazySrc)
-              || (placeholderPixel && lazySrc)) {
-            img.src = lazySrc;
-            return true;
-          }
-          if (placeholderPixel && !retried.has(img)) {
-            var srcset = img.getAttribute("srcset") || "";
-            var candidates = srcset.split(",");
-            var best = "";
-            for (var ci = 0; ci < candidates.length; ci++) {
-              var urlPart = candidates[ci].trim()
-                .split(/\\s+/)[0];
-              if (urlPart) best = urlPart;
-            }
-            if (best && best !== img.src) {
-              retried.add(img);
-              img.removeAttribute("srcset");
-              img.src = best;
-              return true;
-            }
-          }
+          if (!isHeaderAvatar(img)) return;
           var rect = img.getBoundingClientRect();
           if (rect.width > 180 || rect.height > 180) {
             // Unconstrained natural size, not header design.
@@ -997,76 +529,43 @@ enum InjectedScripts {
             img.style.setProperty("max-height", "128px", "important");
             img.style.setProperty("object-fit", "cover", "important");
           }
-          // No pixel/blank judgement here, ever: a real
-          // light/white avatar must not be retried through
-          // a mutated URL or faded out for looking blank.
           if (img.complete && img.naturalWidth > 0) {
-            // Loaded but invisible: the page's fade-in never
+            // Loaded but blank: the page's fade-in never
             // completed (onLoad raced hydration/cache).
             var style = window.getComputedStyle(img);
-            if (parseFloat(style.opacity) < 0.99) {
+            if (parseFloat(style.opacity) < 0.99
+                || style.visibility === "hidden") {
               img.style.setProperty("opacity", "1", "important");
-            }
-            if (style.visibility === "hidden") {
               img.style.setProperty(
                 "visibility", "visible", "important");
             }
-            if (style.display === "none") {
-              img.style.setProperty(
-                "display", "block", "important");
-            }
-            applyHeaderFrame(img);
-            // Healthy (or just forced visible): do NOT
-            // latch inside the scan window. A React
-            // re-render replacing the wrapper after the
-            // old healthy latch brought the white disc
-            // back for the rest of the document; the
-            // fixed scans and header class/style
-            // mutations re-apply the frame until the
-            // window ends (latch timer) or a route
-            // change re-arms it.
-            return true;
+            return;
           }
           if (img.complete && img.naturalWidth === 0
               && (img.currentSrc || img.src)) {
-            // Broken avatar: retry once; if it stays
-            // broken leave it in place (alt/placeholder)
-            // and latch -- never hide it.
-            applyHeaderFrame(img);
-            if (retried.has(img)) latch();
+            if (retried.has(img)) hidePlaceholder(img);
             else retryLoad(img);
-            return true;
+            return;
           }
           // Still loading: give a slow network time, then treat
           // a never-completing load like a failed one.
           if (!watched.has(img)) {
             watched.add(img);
             setTimeout(function () {
-              if (settled || !img.isConnected) return;
-              if (img.complete) {
+              if (!img.isConnected) return;
+              if (img.complete && img.naturalWidth > 0) {
                 repair(img);
+              } else if (!retried.has(img)) {
+                retryLoad(img);
+              } else {
+                hidePlaceholder(img);
               }
-              // Still incomplete after 15s: a slow load is
-              // left alone -- restarting or hiding it is
-              // how a real avatar disappears on 4G. The
-              // load listener / scan window settle it.
             }, 15000);
           }
-          return true;
         } catch (e) {}
-        return false;
       }
 
       function scan() {
-        dirty = false;
-        if (settled) return;
-        // Scans are confined to 30s after injection: past
-        // that the avatar has settled one way or another,
-        // and the observer/listeners come down with the latch.
-        if (Date.now() - injectedAt > scanWindowMs) {
-          latch();
-          return;
-        }
         if (document.hidden) return;
         // Min interval: streaming mutations used to re-run the
         // layout-reading scan every 900ms for the page's whole
@@ -1084,344 +583,57 @@ enum InjectedScripts {
         lastScanAt = now;
         var seen = new Set();
         var candidates = [];
+        // Separate caps per source: the old shared cap let
+        // 24 header/nav images starve document.images
+        // entirely (a body avatar was never scanned), and
+        // vice versa. 16 + 16 keeps the total repair budget
+        // bounded while each source gets its own allowance.
         function collect(list, cap) {
-          for (var i = 0; i < list.length && i < 2000
-               && candidates.length < cap; i++) {
+          var added = 0;
+          for (var i = 0; i < list.length && added < cap; i++) {
             if (!seen.has(list[i])) {
               seen.add(list[i]);
               candidates.push(list[i]);
+              added += 1;
             }
           }
         }
         collect(document.querySelectorAll(
-          "header img, nav img, [role='banner'] img"), 24);
-        // The header avatar is not always among the
-        // first 24 images in DOM order (message media
-        // can precede it); geometry in isHeaderAvatar
-        // rejects the rest.
-        collect(document.images || [], 60);
-        var identified = false;
-        for (var i = 0; i < candidates.length && i < 500; i++) {
-          if (settled) break;
-          if (repair(candidates[i])) identified = true;
+          "header img, nav img, [role='banner'] img"), 16);
+        collect(document.images || [], 16);
+        for (var i = 0; i < candidates.length; i++) {
+          repair(candidates[i]);
         }
-        if (!settled && !identified) scanPlaceholderDiscs();
-      }
-
-      // Non-IMG placeholder: the blank disc may be an
-      // empty rounded div/span/button with no image at
-      // all, which the IMG scan can never see. Strict
-      // identity (centred, top, square 36-96px, fully
-      // rounded, opaque background, no text, no media
-      // child, name plate directly below) and only
-      // after 8s, so a slow-mounting real avatar on 4G
-      // is not hidden before its image arrives. Roots
-      // are header/nav/banner plus fixed/sticky/absolute
-      // top-level overlays, all bounded.
-      function scanPlaceholderDiscs() {
-        // 2.5s: recolouring a disc background cannot hide
-        // a late-mounting real avatar (IMG/SVG/text/
-        // background-image all stay), so the old 8s
-        // wait only left the white disc up longer.
-        if (Date.now() - injectedAt < 2500) return;
-        try {
-          var roots = [];
-          var headerRoots = document.querySelectorAll(
-            "header, nav, [role='banner']");
-          for (var h = 0; h < headerRoots.length && h < 8; h++) {
-            roots.push(headerRoots[h]);
-          }
-          var bodyChildren = document.body
-            ? document.body.children : [];
-          for (var b = 0; b < bodyChildren.length && b < 50; b++) {
-            var child = bodyChildren[b];
-            var pos = window.getComputedStyle(child).position;
-            if (pos === "fixed" || pos === "sticky"
-                || pos === "absolute") {
-              if (child.getBoundingClientRect().top <= 220) {
-                roots.push(child);
-              }
-            }
-            // The floating overlay is often nested one
-            // level below a static body child; the old
-            // direct-children-only roots never saw it.
-            var grand = child.children || [];
-            for (var g = 0; g < grand.length && g < 24; g++) {
-              var gpos = window.getComputedStyle(grand[g])
-                .position;
-              if (gpos !== "fixed" && gpos !== "sticky"
-                  && gpos !== "absolute") continue;
-              if (grand[g].getBoundingClientRect().top > 220) {
-                continue;
-              }
-              roots.push(grand[g]);
-            }
-          }
-          var seenRoots = new Set();
-          var checked = 0;
-          for (var r = 0; r < roots.length; r++) {
-            if (seenRoots.has(roots[r])) continue;
-            seenRoots.add(roots[r]);
-            if (roots[r].getElementsByTagName
-                && roots[r].getElementsByTagName("*").length
-                   > 800
-                && !roots[r].closest(
-                     "header, nav, [role='banner']")) {
-              continue;
-            }
-            var found = roots[r].querySelectorAll(
-              "div, span, button, a");
-            var nodes = [roots[r]];
-            for (var q = 0; q < found.length && q < 400; q++) {
-              nodes.push(found[q]);
-            }
-            for (var i = 0; i < nodes.length && checked < 300;
-                 i++, checked++) {
-              var el = nodes[i];
-              var elText = (el.textContent || "").trim();
-              if (elText.length > 2) continue;
-              if (el.querySelector(
-                    "img, canvas, video")) continue;
-              var hasSVG = !!el.querySelector("svg");
-              var rect = el.getBoundingClientRect();
-              if (rect.width < 24 || rect.width > 120
-                  || rect.height < 24 || rect.height > 120) {
-                continue;
-              }
-              if (Math.max(rect.width, rect.height)
-                  / Math.min(rect.width, rect.height) > 1.25) {
-                continue;
-              }
-              if (rect.top < -20 || rect.top > 140) continue;
-              var viewportWidth = window.innerWidth || 0;
-              if (!viewportWidth) return;
-              if (Math.abs(rect.left + rect.width / 2
-                    - viewportWidth / 2)
-                  > viewportWidth * 0.18) continue;
-              var style = window.getComputedStyle(el);
-              var radiusRaw = style.borderTopLeftRadius || "";
-              var radius = parseFloat(radiusRaw) || 0;
-              var radiusOK = radiusRaw.indexOf("%") !== -1
-                ? radius >= 35
-                : radius >= Math.min(rect.width, rect.height)
-                    * 0.35;
-              if (!radiusOK) continue;
-              // No opaque-background requirement: a disc
-              // already recoloured by an earlier scan must
-              // still recolour a wrapper a re-render
-              // restored around it.
-              if (!hasNameLabelBelow(el, rect)) continue;
-              // A background-image disc IS the avatar:
-              // recolour behind it only. Every other disc
-              // (empty, initials, SVG placeholder glyph)
-              // takes the page-coloured pill background
-              // while its glyph/text stays -- the old
-              // ownVisual rule kept the white disc behind
-              // exactly those placeholders. No latch:
-              // re-renders inside the window get recoloured.
-              var hasImage = !!(style.backgroundImage
-                && style.backgroundImage !== "none");
-              applyHeaderFrame(
-                el, hasImage ? "color" : "full");
-              return;
-            }
-          }
-        } catch (e) {}
       }
 
       function schedule(delay) {
-        if (settled) return;
-        // Never arm a scan past the 30s window: cap the
-        // delay at the window's end, where scan() latches.
-        var remaining = injectedAt + scanWindowMs - Date.now();
-        if (remaining <= 0) { latch(); return; }
         if (debounce) clearTimeout(debounce);
-        debounce = setTimeout(
-          scan, Math.min(delay || 900, remaining));
+        debounce = setTimeout(scan, delay || 900);
       }
 
       // A load finishing after a scan (slow avatar CDN) gets
-      // the loaded-but-invisible check immediately. Named
-      // handlers so latch() can remove them.
-      document.addEventListener("load", onLoad, true);
-      document.addEventListener("error", onError, true);
-      // Narrow + dirty-flagged: streaming text/class
-      // mutations must not wake this script or churn its
-      // timer. Only an added IMG/header/nav subtree (or
-      // an img src swap) marks dirty, and only the first
-      // dirty mark schedules a scan. Factored into
-      // makeObserver (63): latch() nulls `observer`, so
-      // rearm() must be able to build a fresh one instead
-      // of re-observing through a dead reference.
-      function makeObserver() {
-        return new MutationObserver(function (records) {
-          if (settled || dirty) return;
-          // Record budget (57 P1-15): a streaming reply can
-          // deliver thousands of records per batch; scanning
-          // them all for a header avatar is pure burn. The
-          // first 200 decide; a real header change re-fires.
-          var recordCap = Math.min(records.length, 200);
-          for (var i = 0; i < recordCap; i++) {
-            var record = records[i];
-            if (record.type === "attributes") {
-              // A re-render restoring the white disc
-              // changes class/style inside the header;
-              // our own inline writes also land here,
-              // but scan() is rate-limited and the
-              // re-apply is idempotent, so it settles.
-              if (record.target && (record.target.tagName === "IMG"
-                  || (record.target.closest
-                      && record.target.closest(
-                           "header, nav, [role='banner']")))) {
-                dirty = true;
-                break;
-              }
-              continue;
-            }
-            if (record.target && record.target.closest
-                && record.target.closest(
-                  "header, nav, [role='banner']")) {
-              dirty = true;
-              break;
-            }
-            var added = record.addedNodes || [];
-            for (var j = 0; j < added.length; j++) {
-              var node = added[j];
-              if (!node || node.nodeType !== 1) continue;
-              if (node.tagName === "IMG"
-                  || node.tagName === "HEADER"
-                  || node.tagName === "NAV"
-                  || (node.querySelector
-                      && node.querySelector(
-                        "header img, nav img, [role='banner'] img"))) {
-                dirty = true;
-                break;
-              }
-            }
-            if (dirty) break;
-          }
-          if (dirty) {
-            narrowObserverIfHeaderAppeared();
-            schedule(4000);
-          }
-        });
-      }
-      // Narrowed observation (57 P1-15): src-attribute
-      // watching on the whole document woke this observer
-      // for every streamed image swap. Attributes are
-      // watched only inside header/nav/banner roots;
-      // childList on the document still catches a header
-      // that mounts late.
-      var observingDocumentFallback = false;
-      function observeHeaderRoots() {
-        // Narrowed to header roots (68 audit P2): the whole
-        // document subtree woke this observer on every
-        // streamed message mutation. Only while NO header
-        // root exists yet do we watch the document, and the
-        // first header sighting (scan/rearm) re-observes
-        // roots only.
-        var roots = document.querySelectorAll(
-          "header, nav, [role='banner']");
-        if (!roots.length) {
-          observingDocumentFallback = true;
-          observer.observe(document.documentElement, {
-            childList: true, subtree: true
-          });
-          return;
+      // the loaded-but-invisible check immediately.
+      document.addEventListener("load", function (event) {
+        if (event.target && event.target.tagName === "IMG") {
+          repair(event.target);
         }
-        observingDocumentFallback = false;
-        for (var r = 0; r < roots.length && r < 8; r++) {
-          observer.observe(roots[r], {
-            childList: true, subtree: true,
-            attributes: true,
-            attributeFilter: ["src", "class", "style"]
-          });
+      }, true);
+      document.addEventListener("error", function (event) {
+        if (event.target && event.target.tagName === "IMG") {
+          repair(event.target);
         }
-      }
-      function narrowObserverIfHeaderAppeared() {
-        if (!observingDocumentFallback || !observer) return;
-        if (!document.querySelector(
-              "header, nav, [role='banner']")) return;
-        observer.disconnect();
-        observeHeaderRoots();
-      }
+      }, true);
       try {
-        observer = makeObserver();
-        observeHeaderRoots();
+        var observer = new MutationObserver(function () {
+          schedule(4000);
+        });
+        observer.observe(document.documentElement, {
+          childList: true, subtree: true
+        });
       } catch (e) {}
-      // SPA remount after the latch (62): the scan window /
-      // healthy latch used to disconnect for the document's
-      // life, so a header remounted by a later in-app
-      // navigation floated unrepaired again. A route
-      // change re-arms one fresh 30s window (rate-limited,
-      // URL-change only); streaming on one route never does.
-      function rearm() {
-        var url = location.pathname + location.search;
-        if (url === lastRearmURL) return;
-        var waitMs = 2000 - (Date.now() - lastRearmAt);
-        if (waitMs > 0) {
-          // Rate-limited (63): do not swallow this
-          // navigation -- schedule one retry just past
-          // the window; it re-reads the then-current URL,
-          // so rapid A->B->C hops still re-arm for C.
-          if (!rearmTimer) {
-            rearmTimer = setTimeout(function () {
-              rearmTimer = null;
-              rearm();
-            }, waitMs + 50);
-          }
-          return;
-        }
-        if (rearmTimer) { clearTimeout(rearmTimer); rearmTimer = null; }
-        lastRearmURL = url;
-        lastRearmAt = Date.now();
-        retried.clear();
-        watched.clear();
-        settled = false;
-        dirty = false;
-        injectedAt = Date.now();
-        lastScanAt = 0;
-        document.removeEventListener("load", onLoad, true);
-        document.removeEventListener("error", onError, true);
-        document.addEventListener("load", onLoad, true);
-        document.addEventListener("error", onError, true);
-        try {
-          // latch() nulled the observer; rebuild it (63).
-          if (!observer) observer = makeObserver();
-          observeHeaderRoots();
-        } catch (e) {}
-        schedule(900);
-        setTimeout(scan, 4100);
-        setTimeout(scan, 9000);
-        setTimeout(scan, 16000);
-        setTimeout(scan, 26000);
-        armLatchTimer();
-      }
-      window.addEventListener("popstate", function () {
-        setTimeout(rearm, 0);
-      });
-      ["pushState", "replaceState"].forEach(function (name) {
-        var original = history[name];
-        history[name] = function () {
-          var result = original.apply(this, arguments);
-          setTimeout(rearm, 0);
-          return result;
-        };
-      });
-      // Late mounts on slow networks (4G screenshot):
-      // fixed scans across the 30s window, no observer
-      // wake-ups in between; min-interval + editing
-      // guards inside scan() keep typing/streaming free.
       scan();
       setTimeout(scan, 4100);
-      setTimeout(scan, 9000);
-      setTimeout(scan, 16000);
-      setTimeout(scan, 26000);
-      // Hard stop at the window's end even if no further
-      // mutation or scan ever arrives to notice the expiry.
-      // Token-guarded so a stale timer cannot latch a
-      // re-armed (SPA) window early.
-      armLatchTimer();
+      setTimeout(scan, 6000);
     })();
     """
 
@@ -1527,7 +739,13 @@ enum InjectedScripts {
       var pendingFiles = [];
       var baselineImgs = new Set();
       var repairedImgs = new WeakSet();
-      var repairedURLs = [];
+      // {img, url} pairs: a repaired preview is DISPLAYING
+      // our object URL, so revoking it in clearAll (the old
+      // behaviour, hit as soon as the repair read healthy)
+      // broke the preview again. URLs are revoked only
+      // once the img no longer shows them.
+      var repairedPairs = [];
+      var repairedPruneTimer = null;
       var generation = 0;
       var selectedAt = 0;
       var stripEl = null;
@@ -1581,14 +799,22 @@ enum InjectedScripts {
       // composer zone, so an old healthy image can never
       // mask a missing attachment preview and an old
       // broken image is never re-sourced.
+      function composerImgs() {
+        var composer = composerEl();
+        if (!composer) return [];
+        var root = composerRoot(composer);
+        if (!root || !root.querySelectorAll) return [];
+        return root.querySelectorAll("img");
+      }
       function pagePreviewImgs() {
         var result = [];
-        var composer = composerEl();
-        if (!composer) return result;
-        var cRect = composer.getBoundingClientRect();
-        var root = composerRoot(composer);
-        var imgs = document.images || [];
-        for (var i = 0; i < imgs.length && i < 400; i++) {
+        // Composer zone only: scanning document.images (up
+        // to 400, layout read each) per check janked long
+        // threads and could match message media near the
+        // composer. The page's attachment preview lives in
+        // the composer root by construction.
+        var imgs = composerImgs();
+        for (var i = 0; i < imgs.length && i < 100; i++) {
           var img = imgs[i];
           if (baselineImgs.has(img)) continue;
           if (stripEl && stripEl.contains(img)) continue;
@@ -1596,10 +822,6 @@ enum InjectedScripts {
           if (src.indexOf("blob:") !== 0
               && src.indexOf("data:image/") !== 0) continue;
           var rect = img.getBoundingClientRect();
-          var inRoot = root.contains && root.contains(img);
-          var nearComposer = rect.bottom >= cRect.top - 280
-            && rect.top <= cRect.bottom + 40;
-          if (!inRoot && !nearComposer) continue;
           var style = window.getComputedStyle(img);
           var invisible = style.display === "none"
             || style.visibility === "hidden"
@@ -1636,16 +858,31 @@ enum InjectedScripts {
           hardTimer = null;
         }
       }
+      function pruneRepairedURLs() {
+        repairedPairs = repairedPairs.filter(function (pair) {
+          var inUse = pair.img && pair.img.isConnected
+            && (pair.img.currentSrc === pair.url
+                || pair.img.src === pair.url);
+          if (!inUse) {
+            try { URL.revokeObjectURL(pair.url); } catch (e) {}
+          }
+          return inUse;
+        });
+        if (repairedPairs.length && !repairedPruneTimer) {
+          repairedPruneTimer = setTimeout(function () {
+            repairedPruneTimer = null;
+            pruneRepairedURLs();
+          }, 60000);
+        }
+      }
       function clearAll() {
         generation += 1;
         pendingFiles = [];
         baselineImgs = new Set();
         removeStrip();
         stopWatch();
-        for (var i = 0; i < repairedURLs.length; i++) {
-          try { URL.revokeObjectURL(repairedURLs[i]); } catch (e) {}
-        }
-        repairedURLs = [];
+        // Never revoke a repaired URL still on screen.
+        pruneRepairedURLs();
       }
       function showStrip() {
         if (stripEl && stripEl.isConnected) return;
@@ -1720,7 +957,7 @@ enum InjectedScripts {
           repairedImgs.add(img);
           try {
             var url = URL.createObjectURL(file);
-            repairedURLs.push(url);
+            repairedPairs.push({ img: img, url: url });
             img.removeAttribute("srcset");
             img.src = url;
           } catch (e) {}
@@ -1777,7 +1014,7 @@ enum InjectedScripts {
         var gen = generation;
         pendingFiles = files;
         selectedAt = Date.now();
-        baselineImgs = new Set(document.images || []);
+        baselineImgs = new Set(composerImgs());
         try {
           observer = new MutationObserver(function () {
             if (Date.now() - lastCheckAt < 350) return;
@@ -1789,16 +1026,23 @@ enum InjectedScripts {
         } catch (e) {}
         hardTimer = setTimeout(function () {
           if (gen !== generation) return;
-          pendingFiles = [];
-          baselineImgs = new Set();
-          stopWatch();
+          // Full clearAll, not a partial reset: the old
+          // hard timeout left the preview strip (and its
+          // object URLs) on screen forever.
+          clearAll();
         }, 30000);
         schedule(gen, 600);
         setTimeout(function () { check(gen); }, 2000);
         setTimeout(function () { check(gen); }, 6500);
       }, true);
       function clearAfterSend() {
-        setTimeout(clearAll, 800);
+        // Generation fence: a NEW selection made within the
+        // 800ms window must not be cleared by the previous
+        // send's timer.
+        var gen = generation;
+        setTimeout(function () {
+          if (gen === generation) clearAll();
+        }, 800);
       }
       document.addEventListener("click", function (event) {
         if (!stripEl && !pendingFiles.length) return;
@@ -1937,6 +1181,20 @@ enum InjectedScripts {
           // so a send capture never rescans the whole DOM.
           var cachedComposer = null;
           var cachedSendButton = null;
+          // Per-tick scan snapshot: one confirm tick used to
+          // re-run userNodes/assistantNodes/activity/alert
+          // querySelectorAll + textContent normalization up
+          // to five times (failure check, delivered check,
+          // restored-draft check, deadline extension). Leaf
+          // scans memoize into tickCache while a tick runs;
+          // outside a tick (capture/retry) they run fresh.
+          var tickCache = null;
+          var buttonViewportHandler = null;
+          function memo(key, fn) {
+            if (!tickCache) return fn();
+            if (!(key in tickCache)) tickCache[key] = fn();
+            return tickCache[key];
+          }
 
           function labels() {
             var lang = (document.documentElement.lang
@@ -2114,6 +1372,11 @@ enum InjectedScripts {
                            bareText(bare)) === 0));
           }
           function matchingNewNodes() {
+            return memo("matching", function () {
+              return matchingNewNodesScan();
+            });
+          }
+          function matchingNewNodesScan() {
             var found = [];
             var items = userNodes();
             var start = Math.max(0, items.length - 40);
@@ -2174,6 +1437,11 @@ enum InjectedScripts {
           // Aria-label coarse screen first: no innerText/layout read
           // for the hundreds of unrelated buttons on the page.
           function activityElements() {
+            return memo("activityEls", function () {
+              return activityElementsScan();
+            });
+          }
+          function activityElementsScan() {
             var found = [];
             var busy = document.querySelectorAll(
               'main [aria-busy="true"]');
@@ -2215,6 +1483,11 @@ enum InjectedScripts {
             return set;
           }
           function activityPresent() {
+            return memo("activityPres", function () {
+              return activityPresentScan();
+            });
+          }
+          function activityPresentScan() {
             var els = activityElements();
             for (var i = 0; i < els.length; i++) {
               if (isVisible(els[i])) return true;
@@ -2229,6 +1502,11 @@ enum InjectedScripts {
           // generation entirely (68 false positive): an
           // off->on transition after capture also counts.
           function activityNew() {
+            return memo("activityNew", function () {
+              return activityNewScan();
+            });
+          }
+          function activityNewScan() {
             if (!pending) return false;
             if (!activityPresent()) {
               if (pending.baselineActivityPresent) {
@@ -2280,6 +1558,11 @@ enum InjectedScripts {
             };
           }
           function assistantEvidence() {
+            return memo("assistantEv", function () {
+              return assistantEvidenceScan();
+            });
+          }
+          function assistantEvidenceScan() {
             if (!pending || !pending.baselineAssistant) {
               return false;
             }
@@ -2320,6 +1603,11 @@ enum InjectedScripts {
             return set;
           }
           function failureVisible() {
+            return memo("failureVis", function () {
+              return failureVisibleScan();
+            });
+          }
+          function failureVisibleScan() {
             // Budget (68): [role=alert] only, last 20. The old
             // toast/banner/error class sweep matched hundreds
             // of streaming nodes per tick.
@@ -2413,6 +1701,7 @@ enum InjectedScripts {
             return false;
           }
           function clearPending() {
+            removeButtonViewportHandler();
             if (!pending) return;
             if (pending.timer) clearInterval(pending.timer);
             if (pending.autoTimer) clearTimeout(pending.autoTimer);
@@ -2470,8 +1759,40 @@ enum InjectedScripts {
             host.appendChild(dismiss);
             document.body.appendChild(host);
             pending.buttonHost = host;
+            // Follow the keyboard via visualViewport: the
+            // fixed 104px bottom sits in the layout viewport,
+            // so with the software keyboard up the button was
+            // hidden behind it. Offset by the occluded height.
+            removeButtonViewportHandler();
+            if (window.visualViewport) {
+              var vv = window.visualViewport;
+              buttonViewportHandler = function () {
+                if (!host.isConnected) return;
+                var occluded = Math.max(0,
+                  window.innerHeight - vv.height - vv.offsetTop);
+                host.style.bottom = "calc("
+                  + (104 + Math.round(occluded))
+                  + "px + env(safe-area-inset-bottom,0px))";
+              };
+              vv.addEventListener(
+                "resize", buttonViewportHandler);
+              vv.addEventListener(
+                "scroll", buttonViewportHandler);
+              buttonViewportHandler();
+            }
+          }
+          function removeButtonViewportHandler() {
+            if (buttonViewportHandler
+                && window.visualViewport) {
+              window.visualViewport.removeEventListener(
+                "resize", buttonViewportHandler);
+              window.visualViewport.removeEventListener(
+                "scroll", buttonViewportHandler);
+            }
+            buttonViewportHandler = null;
           }
           function hideButton() {
+            removeButtonViewportHandler();
             if (pending && pending.buttonHost
                 && pending.buttonHost.parentElement) {
               pending.buttonHost.remove();
@@ -2557,7 +1878,7 @@ enum InjectedScripts {
             if (pending.timer) clearInterval(pending.timer);
             var deadline = Date.now() + CONFIRM_MS;
             var tick = 0;
-            pending.timer = setInterval(function () {
+            function tickBody() {
               if (!pending) return;
               tick++;
               if (!urlBound()) {
@@ -2566,6 +1887,22 @@ enum InjectedScripts {
                 // view's document entirely -- state is memory-only,
                 // never persisted or shared).
                 clearPending();
+                return;
+              }
+              // Failed-state total cap: the late-delivery
+              // watch stops after 10 minutes instead of
+              // scanning every ~2.8s for the page's lifetime.
+              // The button itself stays (manual retry/dismiss
+              // still work, and retry re-checks delivery at
+              // the last moment), so a genuinely failed send
+              // is never silently dropped.
+              if (pending.state === "failed"
+                  && pending.failedAt
+                  && Date.now() - pending.failedAt > 600000) {
+                if (pending.timer) {
+                  clearInterval(pending.timer);
+                  pending.timer = null;
+                }
                 return;
               }
               // Hidden page: no DOM scans at all. The wall-clock
@@ -2711,6 +2048,14 @@ enum InjectedScripts {
                 // silently; only a confirmed failure above
                 // may raise the resend button.
                 clearPending();
+              }
+            }
+            pending.timer = setInterval(function () {
+              tickCache = {};
+              try {
+                tickBody();
+              } finally {
+                tickCache = null;
               }
             }, 700);
           }

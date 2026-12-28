@@ -1034,6 +1034,18 @@ final class GroupDispatchCoordinator: ObservableObject {
     /// lowest sequence. A ready Review step therefore never jumps ahead
     /// of older jobs' queued executors.
     private func nextReadyStep() -> (job: Int, step: Int)? {
+        // Per-account lease: two steps for the SAME account
+        // (parallel job, or a second job submitted while the
+        // first runs) must never send concurrently into one
+        // page/composer -- the second fill would overwrite or
+        // duplicate the first. Same-account steps queue FIFO
+        // behind the running one; other accounts still run
+        // up to maxConcurrent.
+        let runningAccountIDs = Set(
+            jobs.flatMap(\.steps)
+                .filter { $0.state == .running }
+                .map { $0.step.accountID }
+        )
         for jobIndex in jobs.indices {
             let job = jobs[jobIndex]
             if cancelledJobIDs.contains(job.id) { continue }
@@ -1043,6 +1055,11 @@ final class GroupDispatchCoordinator: ObservableObject {
             )
             for stepIndex in job.steps.indices
             where job.steps[stepIndex].state == .queued {
+                if runningAccountIDs.contains(
+                       job.steps[stepIndex].step.accountID
+                   ) {
+                    continue
+                }
                 if isReady(job.steps[stepIndex].step, states: states) {
                     return (jobIndex, stepIndex)
                 }

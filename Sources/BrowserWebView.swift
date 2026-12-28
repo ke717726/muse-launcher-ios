@@ -215,6 +215,34 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// nothing" failure.
     private static let maxDownloadPresentationAttempts = 120
 
+    /// Lock-protected KVO dispatch throttle (KVO fires off
+    /// the main thread; the delegate's state is main-only).
+    private final class DownloadProgressThrottle:
+        @unchecked Sendable
+    {
+        private let lock = NSLock()
+        private var lastDispatchAt = Date.distantPast
+        private var lastCompleted: Int64 = 0
+        private var capDispatched = false
+
+        func shouldDispatch(completed: Int64, cap: Int64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            let isFirstByte = lastCompleted == 0 && completed > 0
+            let overCap = completed > cap && !capDispatched
+            let now = Date()
+            guard isFirstByte || overCap
+                    || now.timeIntervalSince(lastDispatchAt) >= 0.25
+            else {
+                return false
+            }
+            if overCap { capDispatched = true }
+            lastCompleted = max(lastCompleted, completed)
+            lastDispatchAt = now
+            return true
+        }
+    }
+
     private struct ActiveDownload {
         let download: WKDownload
         var destinationURL: URL?
@@ -261,6 +289,38 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     /// is in flight so finish/failure (picker, partial cleanup)
     /// still runs. Cleared when the last download ends.
     private var downloadSelfRetain: BrowserWebViewDelegate?
+    private var downloadRetainTimeoutWorkItem: DispatchWorkItem?
+
+    /// Arm the self-retain with a hard timeout. The retain is
+    /// taken BEFORE startDownload (whose completion may never
+    /// fire if the page/process dies) and in adopt(); without
+    /// a bound, a download that never adopts/finishes/fails
+    /// retained this delegate (and its web view references)
+    /// for the process lifetime. The watchdog cancels any
+    /// adopted download within first-byte/stall windows, so
+    /// 240s only ever fires for a never-adopted retain or a
+    /// download whose terminal callback never arrived; it
+    /// clears only when no download is active.
+    private func armDownloadSelfRetain() {
+        downloadSelfRetain = self
+        downloadRetainTimeoutWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.downloadRetainTimeoutWorkItem = nil
+            if self.activeDownloads.isEmpty {
+                self.downloadSelfRetain = nil
+            } else {
+                // Still active past every watchdog window:
+                // re-arm once more rather than dropping the
+                // retain under a live download.
+                self.armDownloadSelfRetain()
+            }
+        }
+        downloadRetainTimeoutWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 240, execute: work
+        )
+    }
     /// In-flight download destinations are reserved in
     /// DownloadFileStore's process-wide set, not per delegate:
     /// two accounts downloading the same filename at once must
@@ -887,7 +947,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 )
             ) { [self] allowed in
                 guard allowed, !loadBlocked else { return }
-                downloadSelfRetain = self
+                armDownloadSelfRetain()
                 webView.startDownload(using: request) {
                     [weak self] download in
                     self?.adopt(download)
@@ -1008,7 +1068,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     private func adopt(_ download: WKDownload) {
         download.delegate = self
-        downloadSelfRetain = self
+        armDownloadSelfRetain()
         // Idempotent: startDownload's completion and a
         // didBecome can both reach here for one download;
         // re-adopting would reset the destination, the
@@ -1033,11 +1093,21 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         // bytes pass the cap instead of filling the disk and
         // only noticing at finish. The flag makes didFail report
         // the cap rather than swallow our own cancellation.
+        // Throttle BEFORE hopping to main: KVO can fire per
+        // chunk on a background queue, and every fire used to
+        // enqueue a main-actor block even though the stamp
+        // itself is 1s-throttled. First byte and size-cap
+        // crossing always pass immediately.
+        let progressThrottle = DownloadProgressThrottle()
         active.progressObservation = download.progress.observe(
             \.completedUnitCount,
             options: [.new]
         ) { [weak self, weak download] progress, _ in
             let completed = progress.completedUnitCount
+            guard progressThrottle.shouldDispatch(
+                completed: completed,
+                cap: Self.maxServerDownloadSize
+            ) else { return }
             DispatchQueue.main.async { [weak self, weak download] in
                 guard let self, let download,
                       var current = self.activeDownloads[
@@ -1141,6 +1211,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     private func releaseDownloadSelfRetainIfIdle() {
         if activeDownloads.isEmpty {
             downloadSelfRetain = nil
+            downloadRetainTimeoutWorkItem?.cancel()
+            downloadRetainTimeoutWorkItem = nil
         }
     }
 
@@ -1537,7 +1609,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 )
             ) { [self] allowed in
                 guard allowed, !loadBlocked else { return }
-                downloadSelfRetain = self
+                armDownloadSelfRetain()
                 webView.startDownload(
                     using: navigationAction.request
                 ) { [weak self] download in
@@ -1609,6 +1681,24 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         }
         presenter.present(alert, animated: true) {
             if alert.presentingViewController == nil {
+                fallback()
+            }
+        }
+        // Hard timeout: a JS panel nobody answers (user
+        // switched account/app, alert buried under a sheet)
+        // blocks the page's script thread forever. After
+        // 120s dismiss and run the fallback; the callers'
+        // once-box makes a late tap vs timeout race resolve
+        // exactly once. Already-answered alerts have no
+        // presenting controller and are left alone.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 120
+        ) { [weak alert] in
+            guard let alert,
+                  alert.presentingViewController != nil else {
+                return
+            }
+            alert.dismiss(animated: true) {
                 fallback()
             }
         }
@@ -1928,13 +2018,13 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             }
             return
         }
+        // Concurrency FIRST, rate admission second: a busy
+        // rejection must not consume one of the external
+        // host's 3-per-minute download starts.
         // Two concurrent for Muse, one for external hosts:
         // the JS gesture gate is bypassable by direct
         // handler posts, so external concurrency is the
         // native hard bound (see userContentController).
-        if isExternal, !admitNonMuseDownload(host: nil) {
-            return
-        }
         let externalInFlight = blobTransfers.values
             .filter { $0.isExternal }.count
         guard blobTransfers.count < 2,
@@ -1945,6 +2035,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                     message: t("download_busy")
                 )
             }
+            return
+        }
+        if isExternal, !admitNonMuseDownload(host: nil) {
             return
         }
         let tempURL = FileManager.default.temporaryDirectory
@@ -2464,7 +2557,14 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         guard let top = topViewController(),
               !(top is UIAlertController),
               !(top is UIDocumentPickerViewController),
-              !top.isBeingPresented, !top.isBeingDismissed else {
+              !top.isBeingPresented, !top.isBeingDismissed,
+              // Actually in a visible window: a top controller
+              // from a hidden/evicted account's window (or a
+              // detached presented chain) silently drops
+              // present(); returning nil lets callers retry
+              // against the key window instead.
+              let window = top.view.window,
+              !window.isHidden else {
             return nil
         }
         return top

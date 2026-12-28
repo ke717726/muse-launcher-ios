@@ -280,7 +280,20 @@ final class KeyboardActivityCenter: ObservableObject {
         duration: TimeInterval = 0,
         curveRawValue: Int = 0
     ) {
-        guard isVisible != visible else { return }
+        if isVisible == visible {
+            // Focus can move sheet <-> main page while the
+            // keyboard stays up (no visibility flip): the
+            // sheet flag must still be recomputed, or the
+            // account bar stays collapsed/restored wrongly.
+            if visible {
+                let inSheet = Self.firstResponderInSheet()
+                if inSheet != keyboardInSheet {
+                    keyboardInSheet = inSheet
+                    objectWillChange.send()
+                }
+            }
+            return
+        }
         // Publish the transition parameters BEFORE the flip,
         // in the same main-actor turn: KeyboardCollapsibleBar
         // reads both in one body pass, so its height animation

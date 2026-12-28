@@ -117,7 +117,31 @@ struct CredentialActionsView: View {
                     systemImage: "square.and.arrow.down"
                 )
             }
-            .disabled(isWorking) .sheet(item: $activeSheet, onDismiss: { handleSheetDismissed() }) { (presentedSheet: ActiveSheet) in sheetContent(presentedSheet).opaqueSheetBackground() } .fileImporter(isPresented: $showingFileImporter, allowedContentTypes: Self.importContentTypes, allowsMultipleSelection: false) { result in handlePickedFile(result) } .alert(resultTitle, isPresented: $showingResult) { Button(store.t("ok"), role: .cancel) {} } message: { Text(resultMessage) }
+            .disabled(isWorking)
+            // Single presenter hung off this always-present
+            // import button (see type comment); never after a
+            // conditional branch, where it binds to a possibly
+            // absent view and fails to compile/present.
+            .sheet(
+                item: $activeSheet,
+                onDismiss: { handleSheetDismissed() },
+                content: { (presentedSheet: ActiveSheet) in
+                    sheetContent(presentedSheet)
+                        .opaqueSheetBackground()
+                }
+            )
+            .fileImporter(
+                isPresented: $showingFileImporter,
+                allowedContentTypes: Self.importContentTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                handlePickedFile(result)
+            }
+            .alert(resultTitle, isPresented: $showingResult) {
+                Button(store.t("ok"), role: .cancel) {}
+            } message: {
+                Text(resultMessage)
+            }
             // Merged in 1.5.7 (64): the former standalone
             // Cookie Tools section is gone; multi-format
             // cookie import (JSON array / Netscape
@@ -151,7 +175,6 @@ struct CredentialActionsView: View {
                         .foregroundColor(.secondary)
                 }
             }
-            
             if isWorking {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -210,9 +233,9 @@ struct CredentialActionsView: View {
         }
     }
 
-    private func presentSheet(_ presentedSheet: ActiveSheet) {
-        lastPresentedSheet = presentedSheet
-        activeSheet = presentedSheet
+    private func presentSheet(_ sheet: ActiveSheet) {
+        lastPresentedSheet = sheet
+        activeSheet = sheet
     }
 
     private func handleSheetDismissed() {

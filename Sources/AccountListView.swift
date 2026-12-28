@@ -19,6 +19,10 @@ struct AccountListView: View {
     @State private var editMode: EditMode = .inactive
     @State private var showingCreateGroup = false
     @State private var editingGroup: WorkGroup?
+    /// Multi-select delete (edit mode): tapping a row toggles
+    /// its check instead of selecting/dismissing.
+    @State private var selectedIDs: Set<UUID> = []
+    @State private var showingDeleteSelected = false
 
     var onSelect: (Account) -> Void
     var onDelete: (Account) -> Void
@@ -105,14 +109,24 @@ struct AccountListView: View {
                                     store: store,
                                     account: account,
                                     isSelected: account.id == store.selectedAccountID,
+                                    isMultiSelecting: editMode == .active,
+                                    isChecked: selectedIDs.contains(account.id),
                                     loginStateText: loginStateText(for: account),
                                     deleteText: store.t("delete"),
                                     editText: store.t("edit"),
                                     editAccountText: store.t("edit_account"),
                                     deleteAccountText: store.t("delete_account"),
                                     onSelect: {
-                                        onSelect(account)
-                                        dismiss()
+                                        if editMode == .active {
+                                            if selectedIDs.contains(account.id) {
+                                                selectedIDs.remove(account.id)
+                                            } else {
+                                                selectedIDs.insert(account.id)
+                                            }
+                                        } else {
+                                            onSelect(account)
+                                            dismiss()
+                                        }
                                     },
                                     onEdit: { editingAccount = account },
                                     onDelete: { deletingAccount = account }
@@ -157,6 +171,9 @@ struct AccountListView: View {
                     HStack(spacing: 16) {
                         Button(editMode == .active ? store.t("done") : store.t("edit")) {
                             withAnimation {
+                                if editMode == .active {
+                                    selectedIDs.removeAll()
+                                }
                                 editMode = editMode == .active ? .inactive : .active
                             }
                         }
@@ -180,10 +197,27 @@ struct AccountListView: View {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                Text(store.t("reorder_hint"))
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
+                if editMode == .active {
+                    Button(role: .destructive) {
+                        showingDeleteSelected = true
+                    } label: {
+                        Text(
+                            store.t("delete_selected")
+                                + " (\(selectedIDs.count))"
+                        )
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                    }
+                    .disabled(selectedIDs.isEmpty)
+                    .padding(.horizontal, 16)
                     .padding(.vertical, 6)
+                } else {
+                    Text(store.t("reorder_hint"))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .padding(.vertical, 6)
+                }
             }
             .sheet(isPresented: $showingAdd) {
                 AccountEditView(store: store, webViewStore: webViewStore, account: nil)
@@ -218,6 +252,37 @@ struct AccountListView: View {
                 Button(store.t("cancel"), role: .cancel) {
                     deletingAccount = nil
                 }
+            } message: {
+                Text(store.t("delete_account_message"))
+            }
+            .confirmationDialog(
+                store.t("delete_selected_title"),
+                isPresented: $showingDeleteSelected,
+                titleVisibility: .visible
+            ) {
+                Button(
+                    store.t("delete_selected")
+                        + " (\(selectedIDs.count))",
+                    role: .destructive
+                ) {
+                    // Snapshot first: onDelete mutates the
+                    // store (and selection) per account. Each
+                    // deletion keeps its own commit/failure
+                    // semantics; survivors stay checked.
+                    let targets = store.accounts.filter {
+                        selectedIDs.contains($0.id)
+                    }
+                    for account in targets {
+                        onDelete(account)
+                    }
+                    selectedIDs = selectedIDs.intersection(
+                        Set(store.accounts.map(\.id))
+                    )
+                    if selectedIDs.isEmpty {
+                        withAnimation { editMode = .inactive }
+                    }
+                }
+                Button(store.t("cancel"), role: .cancel) {}
             } message: {
                 Text(store.t("delete_account_message"))
             }
@@ -297,6 +362,8 @@ private struct AccountListRow: View, Equatable {
     var store: AccountStore
     var account: Account
     var isSelected: Bool
+    var isMultiSelecting: Bool = false
+    var isChecked: Bool = false
     var loginStateText: String
     var deleteText: String
     var editText: String
@@ -309,6 +376,8 @@ private struct AccountListRow: View, Equatable {
     static func == (lhs: AccountListRow, rhs: AccountListRow) -> Bool {
         lhs.account == rhs.account
             && lhs.isSelected == rhs.isSelected
+            && lhs.isMultiSelecting == rhs.isMultiSelecting
+            && lhs.isChecked == rhs.isChecked
             && lhs.loginStateText == rhs.loginStateText
             && lhs.deleteText == rhs.deleteText
             && lhs.editText == rhs.editText
@@ -321,6 +390,15 @@ private struct AccountListRow: View, Equatable {
             onSelect()
         } label: {
             HStack(spacing: 12) {
+                if isMultiSelecting {
+                    Image(
+                        systemName: isChecked
+                            ? "checkmark.circle.fill" : "circle"
+                    )
+                    .foregroundColor(
+                        isChecked ? .accentColor : .secondary
+                    )
+                }
                 AccountAvatarView(store: store, account: account, size: 42)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(account.displayName)
@@ -345,7 +423,7 @@ private struct AccountListRow: View, Equatable {
                         .foregroundColor(.secondary)
                 }
                 Spacer()
-                if isSelected {
+                if isSelected && !isMultiSelecting {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(.accentColor)
                 }

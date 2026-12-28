@@ -100,6 +100,13 @@ struct ContentView: View {
     @State private var coldSkeletonSettleTask: Task<Void, Never>?
     @State private var pendingColdSelectID: UUID?
     @State private var feedNotice: FeedNotice?
+    @State private var feedNoticeTask: Task<Void, Never>?
+    @State private var feedNoticeGeneration = 0
+    /// Switch-delayed work handles: a rapid re-switch cancels
+    /// the previous account's delayed probe/refresh instead
+    /// of stacking sleeping tasks that each wake and bail.
+    @State private var switchProbeTask: Task<Void, Never>?
+    @State private var switchRefreshTask: Task<Void, Never>?
     @State private var prewarmTask: Task<Void, Never>?
     @State private var pageProbeBox = PageProbeTaskBox()
     @State private var prewarmScheduledID: UUID?
@@ -125,6 +132,27 @@ struct ContentView: View {
         var message: String
         var stagedURL: URL?
         var stagedIsImage: Bool = false
+    }
+
+    /// Present a feed notice AFTER any sheet dismissal
+    /// settles. performFeed closes the shared-spaces sheet
+    /// and its synchronous error paths used to set feedNotice
+    /// in the same turn: SwiftUI drops a confirmationDialog
+    /// presented while a sheet is dismissing, so the failure
+    /// was silent. 450ms covers the dismissal animation;
+    /// generation-fenced so a newer notice supersedes.
+    private func showFeedNotice(_ notice: FeedNotice) {
+        feedNoticeGeneration += 1
+        let generation = feedNoticeGeneration
+        feedNoticeTask?.cancel()
+        feedNoticeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled,
+                  generation == feedNoticeGeneration else {
+                return
+            }
+            feedNotice = notice
+        }
     }
 
     init(
@@ -272,9 +300,11 @@ struct ContentView: View {
                     // page swap for the main thread and the new
                     // page's JS. A rapid re-switch supersedes this
                     // probe (selection re-checked after the wait).
-                    Task { @MainActor in
+                    switchProbeTask?.cancel()
+                    switchProbeTask = Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 450_000_000)
-                        if accountStore.selectedAccountID == newID,
+                        if !Task.isCancelled,
+                           accountStore.selectedAccountID == newID,
                            scenePhase == .active {
                             probeIdentity(accountID: newID)
                         }
@@ -1088,7 +1118,7 @@ struct ContentView: View {
                 if coldSkeletonAccountID == account.id {
                     ColdSkeletonView(
                         accountName: account.displayName,
-                        avatarText: account.avatarText,
+                        avatarDisplayText: account.avatarDisplayText,
                         color: account.color,
                         dark: effectiveDark,
                         loadingText: accountStore.t(
@@ -1961,9 +1991,11 @@ struct ContentView: View {
         // competing with page creation/teardown. 450ms,
         // still-selected + foreground re-checked.
         let refreshID = account.id
-        Task { @MainActor in
+        switchRefreshTask?.cancel()
+        switchRefreshTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 450_000_000)
-            if accountStore.selectedAccountID == refreshID,
+            if !Task.isCancelled,
+               accountStore.selectedAccountID == refreshID,
                scenePhase == .active {
                 accountStore.refreshLoginState(id: refreshID)
             }
@@ -2062,10 +2094,10 @@ struct ContentView: View {
     private func performFeed(spaceID: UUID, entryIDs: [UUID], target: Account) {
         sheetState.showingSharedSpaces = false
         guard feedBindingValid(spaceID: spaceID, targetID: target.id) else {
-            feedNotice = FeedNotice(
+            showFeedNotice(FeedNotice(
                 title: accountStore.t("shared_spaces"),
                 message: accountStore.t("space_not_bound")
-            )
+            ))
             return
         }
         let entries = sharedSpaceStore.entries(for: spaceID)
@@ -2074,10 +2106,10 @@ struct ContentView: View {
         // subset of the picked entries is a failure.
         guard !entries.isEmpty,
               entries.count == Set(entryIDs).count else {
-            feedNotice = FeedNotice(
+            showFeedNotice(FeedNotice(
                 title: accountStore.t("shared_spaces"),
                 message: accountStore.t("space_feed_unavailable")
-            )
+            ))
             return
         }
         let prompt = accountStore.t("space_handoff_prompt")
@@ -2091,10 +2123,10 @@ struct ContentView: View {
                 entryIDs: entryIDs,
                 handoffPrompt: prompt
             ) else {
-                feedNotice = FeedNotice(
+                showFeedNotice(FeedNotice(
                     title: accountStore.t("shared_spaces"),
                     message: accountStore.t("space_feed_unavailable")
-                )
+                ))
                 return
             }
             // The payload build awaited: the target account may
@@ -2110,10 +2142,10 @@ struct ContentView: View {
                       .filter({ entryIDs.contains($0.id) }).count
                       == Set(entryIDs).count
             else {
-                feedNotice = FeedNotice(
+                showFeedNotice(FeedNotice(
                     title: accountStore.t("shared_spaces"),
                     message: accountStore.t("space_not_bound")
-                )
+                ))
                 return
             }
             selectAccount(target)
@@ -2121,12 +2153,12 @@ struct ContentView: View {
             guard let data = payload.data else {
                 // Over the in-page limit: manual path with staged file.
                 LocalPasteboard.setString(prompt)
-                feedNotice = FeedNotice(
+                showFeedNotice(FeedNotice(
                     title: accountStore.t("shared_spaces"),
                     message: accountStore.t("space_feed_too_large"),
                     stagedURL: payload.stagedURL,
                     stagedIsImage: isImage
-                )
+                ))
                 return
             }
             // Let the target account page settle after the switch.
@@ -2140,12 +2172,12 @@ struct ContentView: View {
                       where: { $0.id == target.id }
                   ) else {
                 LocalPasteboard.setString(prompt)
-                feedNotice = FeedNotice(
+                showFeedNotice(FeedNotice(
                     title: accountStore.t("shared_spaces"),
                     message: accountStore.t("space_feed_failed"),
                     stagedURL: payload.stagedURL,
                     stagedIsImage: isImage
-                )
+                ))
                 return
             }
             let verdict = await webViewStore.feedFile(
@@ -2163,17 +2195,17 @@ struct ContentView: View {
                accountStore.accounts.contains(
                    where: { $0.id == target.id }
                ) {
-                feedNotice = FeedNotice(
+                showFeedNotice(FeedNotice(
                     title: accountStore.t("shared_spaces"),
                     message: accountStore.t("space_feed_attached")
-                )
+                ))
             } else {
-                feedNotice = FeedNotice(
+                showFeedNotice(FeedNotice(
                     title: accountStore.t("shared_spaces"),
                     message: accountStore.t("space_feed_failed"),
                     stagedURL: payload.stagedURL,
                     stagedIsImage: isImage
-                )
+                ))
             }
         }
     }
@@ -2212,12 +2244,12 @@ struct ContentView: View {
         let text = share.composerText
         guard let account = selectedAccount else {
             LocalPasteboard.setString(text, sensitive: true)
-            feedNotice = FeedNotice(
+            showFeedNotice(FeedNotice(
                 title: accountStore.t("feature_share_received"),
                 message: accountStore.t(
                     "feature_share_fill_failed"
                 )
-            )
+            ))
             return
         }
         activatedAccountIDs.insert(account.id)
@@ -2235,14 +2267,14 @@ struct ContentView: View {
                       where: { $0.id == account.id }
                   ) else {
                 LocalPasteboard.setString(text, sensitive: true)
-                feedNotice = FeedNotice(
+                showFeedNotice(FeedNotice(
                     title: accountStore.t(
                         "feature_share_received"
                     ),
                     message: accountStore.t(
                         "feature_share_fill_failed"
                     )
-                )
+                ))
                 return
             }
             let filled = await webViewStore.fillComposer(
@@ -2252,22 +2284,22 @@ struct ContentView: View {
                accountStore.accounts.contains(
                    where: { $0.id == account.id }
                ) {
-                feedNotice = FeedNotice(
+                showFeedNotice(FeedNotice(
                     title: accountStore.t(
                         "feature_share_received"
                     ),
                     message: accountStore.t("feature_share_filled")
-                )
+                ))
             } else {
                 LocalPasteboard.setString(text)
-                feedNotice = FeedNotice(
+                showFeedNotice(FeedNotice(
                     title: accountStore.t(
                         "feature_share_received"
                     ),
                     message: accountStore.t(
                         "feature_share_fill_failed"
                     )
-                )
+                ))
             }
         }
     }
@@ -2531,7 +2563,7 @@ private struct ToolbarSheetHost: View {
             .sheet(isPresented: $state.showingSettings) {
                 SettingsView(
                     store: accountStore, spaceStore: sharedSpaceStore,
-                    webViewStore: webViewStore,
+                    webViewStore: webViewStore
                 )
                 .opaqueSheetBackground()
             }

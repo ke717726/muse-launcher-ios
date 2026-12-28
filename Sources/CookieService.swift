@@ -499,7 +499,7 @@ enum CookieService {
                 CookieIdentityValue(
                     name: cookie.name,
                     domain: cookie.domain.lowercased(),
-                    path: cookie.path,
+                    path: normalizedPath(cookie.path),
                     value: cookie.value
                 )
             }

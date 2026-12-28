@@ -27,6 +27,28 @@ import WebKit
 /// newest usable backup generation and kept aside; if every copy is
 /// damaged, loading stops with an explicit error instead of silently
 /// pretending to be a first run.
+/// Lock-protected commit generation, readable on the IO
+/// queue (file scope, not nested in the @MainActor store,
+/// so its methods carry no actor isolation).
+private final class AccountCommitGenerationBox:
+    @unchecked Sendable
+{
+    private let lock = NSLock()
+    private var value = 0
+    func bump() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        value += 1
+        return value
+    }
+    var current: Int {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+    func isLatest(_ generation: Int) -> Bool {
+        current == generation
+    }
+}
+
 @MainActor
 final class AccountStore: ObservableObject {
     @Published private(set) var accounts: [Account] = [] {
@@ -1335,6 +1357,10 @@ final class AccountStore: ObservableObject {
 
     struct CommitOutcome {
         var success: Bool
+        /// Async write aborted on the IO queue because a newer
+        /// commit superseded it before it wrote (see
+        /// AccountCommitGenerationBox): nothing was written.
+        var superseded: Bool = false
         var serializedData: Data?
         var serializedList: String?
         var droppedListCorrupt: Bool
@@ -1464,7 +1490,16 @@ final class AccountStore: ObservableObject {
     /// Bumped by every commit (sync or async flush). An async
     /// outcome whose generation was superseded must not
     /// publish its cache/listPrev over the newer commit's.
-    private var commitGeneration = 0
+    /// Lock-protected and readable ON the IO queue: an async
+    /// candidate/flush checks it immediately before writing,
+    /// so a write superseded while queued (a manual edit or
+    /// a second import landed meanwhile) never writes its
+    /// stale candidate over newer state -- the old code wrote
+    /// first and checked divergence after, so killing the app
+    /// in that window left the stale import on disk with the
+    /// interleaved edit lost.
+    private let commitGenerationBox = AccountCommitGenerationBox()
+    private var commitGeneration: Int { commitGenerationBox.current }
     private var pendingAutoCommit: Task<Void, Never>?
     /// Replaced avatar files awaiting a successful write that
     /// no longer references them before deletion.
@@ -1526,8 +1561,8 @@ final class AccountStore: ObservableObject {
             listCorrupt: pendingListCorrupt,
             backupFreeze: frozen
         )
-        commitGeneration += 1
-        let generation = commitGeneration
+        let generation = commitGenerationBox.bump()
+        let generationBox = commitGenerationBox
         let mainURL = mainFileURL
         let backupURLs = backupFileURLs
         let cachedBefore = cachedDiskMain
@@ -1544,6 +1579,14 @@ final class AccountStore: ObservableObject {
         let threadScanGenerationAtCapture = threadScanCommitGeneration
         let avatarCleanupCountAtCapture = pendingAvatarCleanups.count
         Self.ioQueue.async { [weak self] in
+            // Superseded while queued: writing this captured
+            // memory now would roll disk back over the newer
+            // commit. The newer commit captured current memory
+            // (including this flush's change) or schedules its
+            // own flush, so aborting loses nothing.
+            guard generationBox.isLatest(generation) else {
+                return
+            }
             let outcome = Self.performCommitIO(
                 input: input,
                 mainURL: mainURL,
@@ -1767,10 +1810,10 @@ final class AccountStore: ObservableObject {
             listCorrupt: pendingListCorrupt,
             backupFreeze: frozen
         )
-        commitGeneration += 1
+        let generation = commitGenerationBox.bump()
         return PreparedCommit(
             input: input,
-            generation: commitGeneration,
+            generation: generation,
             frozen: frozen,
             candidateAccounts: candidateAccounts,
             selectedID: selectedID,
@@ -1978,14 +2021,47 @@ final class AccountStore: ObservableObject {
         baseSelectedID: UUID?,
         baseNextSeq: Int64
     ) async -> AsyncCommitResult {
+        // Divergence check BEFORE any write: memory must still
+        // be the base this candidate was derived from.
+        guard accounts == baseAccounts,
+              selectedAccountID == baseSelectedID,
+              nextSeq == baseNextSeq else {
+            return .diverged
+        }
         guard let prepared = prepareCommit(
             accounts: candidateAccounts,
             selectedID: selectedID,
             nextSeq: candidateNextSeq
         ) else { return .failed }
+        let generationBox = commitGenerationBox
         let outcome: CommitOutcome =
             await withCheckedContinuation { continuation in
                 Self.ioQueue.async {
+                    // Fence on the IO queue, immediately before
+                    // writing: if a newer commit was prepared
+                    // while this write queued, this candidate is
+                    // stale -- do not write it at all. The
+                    // caller rebases onto current memory and
+                    // retries. (A write already in flight when
+                    // the newer commit prepares is followed on
+                    // this serial queue by that commit's write,
+                    // exactly like two sync commits.)
+                    guard generationBox.isLatest(
+                        prepared.generation
+                    ) else {
+                        continuation.resume(returning: CommitOutcome(
+                            success: false,
+                            superseded: true,
+                            serializedData: nil,
+                            serializedList: nil,
+                            droppedListCorrupt: false,
+                            droppedListPrev: false,
+                            updatedListPrev: nil,
+                            cache: prepared.cachedBefore,
+                            lastRotated: prepared.rotatedBefore
+                        ))
+                        return
+                    }
                     continuation.resume(returning: Self.performCommitIO(
                         input: prepared.input,
                         mainURL: prepared.mainURL,
@@ -2000,10 +2076,17 @@ final class AccountStore: ObservableObject {
                     ))
                 }
             }
+        if outcome.superseded {
+            return .diverged
+        }
         guard accounts == baseAccounts,
               selectedAccountID == baseSelectedID,
               nextSeq == baseNextSeq else {
-            // Diverged: publish nothing from the stale
+            // Diverged after the write started (selection-only
+            // or memory-only change; any commit-bearing edit
+            // either superseded us pre-write above or writes
+            // after us on the serial queue): publish nothing
+            // from the stale
             // candidate. The disk caches still describe this
             // write while it is the latest generation (a
             // memory-only change has not written yet); a
@@ -3314,23 +3397,6 @@ final class AccountStore: ObservableObject {
         )
         guard let size = fileSize(at: url) else { return false }
         return size > 0 && size <= 5 * 1024 * 1024
-    }
-
-    func avatarImageData(fileName: String) -> Data? {
-        let url = avatarsDirectory.appendingPathComponent(
-            (fileName as NSString).lastPathComponent
-        )
-        // Avatars are capped at 5MB everywhere they are written;
-        // refuse to load anything larger (replaced/corrupt file)
-        // into memory for display or export.
-        if let size = fileSize(at: url), size > 5 * 1024 * 1024 {
-            return nil
-        }
-        guard let data = try? Data(contentsOf: url),
-              data.count <= 5 * 1024 * 1024 else {
-            return nil
-        }
-        return data
     }
 
     /// Avatar bytes + base64 for credential export, read and

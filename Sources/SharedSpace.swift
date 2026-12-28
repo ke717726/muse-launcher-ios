@@ -708,8 +708,11 @@ final class SharedSpaceStore: ObservableObject {
 
     func setEnabled(_ enabled: Bool) {
         guard isLoaded, isEnabled != enabled else { return }
+        let old = isEnabled
         isEnabled = enabled
-        persistIndex()
+        if !persistIndex() {
+            isEnabled = old
+        }
     }
 
     // MARK: Space management
@@ -792,7 +795,13 @@ final class SharedSpaceStore: ObservableObject {
         }
         spaces.append(space)
         entriesBySpace[space.id] = []
-        guard persistIndex(), persistManifest(spaceID: space.id) else {
+        // Manifest BEFORE index: if the index landed first and
+        // the manifest then failed, rollback deleted the
+        // directory but the on-disk index still listed the
+        // space, resurrecting it (degraded) on next launch.
+        // Manifest-first failure leaves only an unindexed
+        // directory, which rollback removes and nothing reads.
+        guard persistManifest(spaceID: space.id), persistIndex() else {
             spaces.removeAll { $0.id == space.id }
             entriesBySpace.removeValue(forKey: space.id)
             try? fileManager.removeItem(at: spaceDirectory(space.id))
@@ -1374,6 +1383,7 @@ final class SharedSpaceStore: ObservableObject {
             return false
         }
         let old = entries[index].fileName
+        let oldKind = entries[index].kind
         // Renaming onto a sibling's name would make feed/export
         // bundles carry two entries under one path; uniquify the
         // same way imports do instead of allowing the collision.
@@ -1386,6 +1396,7 @@ final class SharedSpaceStore: ObservableObject {
         entriesBySpace[spaceID] = entries
         if persistManifest(spaceID: spaceID) { return true }
         entries[index].fileName = old
+        entries[index].kind = oldKind
         entriesBySpace[spaceID] = entries
         return false
     }

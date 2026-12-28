@@ -250,6 +250,9 @@ enum ColdStartPreconnect {
             func finish(_ value: Bool) {
                 guard !resumed else { return }
                 resumed = true
+                // Break monitor -> handler -> finish -> monitor
+                // retain cycle; cancel() alone keeps the handler.
+                monitor.pathUpdateHandler = nil
                 monitor.cancel()
                 continuation.resume(returning: value)
             }
@@ -527,10 +530,6 @@ final class AvatarPredecodeCache: ObservableObject {
         version += 1
     }
 
-    func removeAll() {
-        cache.removeAllObjects()
-        version += 1
-    }
 }
 
 // MARK: - B1 First-screen account bar
@@ -593,7 +592,7 @@ struct ColdStartAccountBarView: View {
 /// bar shows), never from the network.
 struct ColdSkeletonView: View {
     var accountName: String
-    var avatarText: String
+    var avatarDisplayText: String
     var color: Color
     var dark: Bool
     var loadingText: String
@@ -605,9 +604,7 @@ struct ColdSkeletonView: View {
                 : Color(red: 0.957, green: 0.965, blue: 0.976))
                 .ignoresSafeArea()
             VStack(spacing: 18) {
-                Text(avatarText.isEmpty
-                    ? String(accountName.prefix(1))
-                    : avatarText)
+                Text(avatarDisplayText)
                     .font(.title2.bold())
                     .foregroundColor(.white)
                     .frame(width: 56, height: 56)
