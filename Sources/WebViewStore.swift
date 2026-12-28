@@ -862,10 +862,12 @@ final class WebViewStore: ObservableObject {
             // to 1 (see maxLiveWebViews): evict down the
             // moment it engages, same as Low Power Mode,
             // instead of waiting for the next page creation.
+            // 69 thermal fix.
+            _ = ProcessInfo.processInfo.thermalState
             thermalObserver = NotificationCenter.default
                 .addObserver(
-                    forName: Notification.Name
-                        .NSProcessInfoThermalStateDidChange,
+                    forName: ProcessInfo
+                        .thermalStateDidChangeNotification,
                     object: nil, queue: .main
                 ) { [weak self] _ in
                     Task { @MainActor [weak self] in
