@@ -97,10 +97,27 @@ extension View {
     /// plus system padding, so nine-plus buttons overflowed the
     /// iPhone width and the strip had to scroll with the last
     /// icon half-cut (真机录屏). A fixed 36pt circle lets the
-    /// whole toolbar fit one row at 393pt with no scrolling:
-    /// 9 x 36 + 8 x 5 spacing + divider + padding <= 393.
+    /// whole toolbar fit one row at 393pt with no scrolling.
+    /// 1.5.7 (61): the circle is centred in an equal flexible
+    /// cell (full row height, cell width = hit area), so the
+    /// nine buttons distribute across the row with the same
+    /// 12pt insets / 48pt height / ~6pt visual rhythm as the
+    /// account bar instead of packing left and crowding.
     func toolbarIconButton() -> some View {
         buttonStyle(ToolbarIconButtonStyle())
+    }
+
+    /// Opaque sheet background (1.5.7 (61)): several sheet
+    /// roots are plain VStacks with no background of their
+    /// own, so during open/close the chat page showed through
+    /// and around them (overlap flicker). An explicit opaque
+    /// presentation background makes every sheet a solid card
+    /// for the whole animation; grouped Form/List content
+    /// still paints its own grouped background above it.
+    func opaqueSheetBackground() -> some View {
+        presentationBackground(
+            Color(uiColor: .systemBackground)
+        )
     }
 }
 
@@ -118,6 +135,8 @@ private struct ToolbarIconButtonStyle: ButtonStyle {
                 !isEnabled ? 0.35
                     : (configuration.isPressed ? 0.55 : 1)
             )
-            .contentShape(Circle())
+            .frame(maxWidth: .infinity)
+            .frame(height: 48)
+            .contentShape(Rectangle())
     }
 }

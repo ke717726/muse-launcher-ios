@@ -56,6 +56,20 @@ final class BrowserWebViewContainerView: UIView {
     /// instance, so the swap below cannot be fooled.
     private weak var hostedWebView: WKWebView?
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // Report the real container size (66) so the next
+        // cold/prewarmed page is created at shown size,
+        // not full-screen height. Cheap: a size compare
+        // in the store, no publishing.
+        if bounds.width > 0, bounds.height > 0 {
+            let size = bounds.size
+            MainActor.assumeIsolated {
+                WebViewStore.noteContainerSize(size)
+            }
+        }
+    }
+
     func host(_ webView: WKWebView, isActive: Bool) {
         if hostedWebView !== webView || webView.superview !== self {
             // Instance changed (rebuild), or the same instance
@@ -225,10 +239,16 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         var timedOut = false
     }
     /// No received-byte progress for this long = stalled.
-    /// 60 s with zero new bytes is a dead connection, not a
-    /// slow one; 300 s left the page spinner turning for five
-    /// minutes before any failure surfaced.
-    private static let downloadStallTimeout: TimeInterval = 60
+    /// Adaptive (67) for slow cellular links: before the
+    /// first byte the server may still be generating the
+    /// file and the radio may be waking / renegotiating, so
+    /// that window is 180 s; once bytes are flowing, 90 s
+    /// with zero new bytes is a dead connection, not a slow
+    /// one (the old flat 60 s cancelled healthy cellular
+    /// downloads whose throughput merely paused). Both stay
+    /// finite so a hung download never spins forever.
+    private static let downloadFirstByteTimeout: TimeInterval = 180
+    private static let downloadStallTimeout: TimeInterval = 90
     /// Retained until finish/failure so the download and its
     /// chosen destination outlive the navigation that spawned it.
     private var activeDownloads: [ObjectIdentifier: ActiveDownload] = [:]
@@ -953,6 +973,15 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                 // chunk); lastCompletedUnitCount always tracks
                 // the high-water mark.
                 if completed > current.lastCompletedUnitCount {
+                    // First byte (67): shrink the watchdog from
+                    // the 180 s first-byte window to the 90 s
+                    // stall window now, instead of letting the
+                    // already-armed 180 s timer be the first
+                    // chance to notice a later stall. Also
+                    // covers resumed downloads, whose first KVO
+                    // fire reports the resumed byte count.
+                    let isFirstByte =
+                        current.lastCompletedUnitCount == 0
                     current.lastCompletedUnitCount = completed
                     let now = Date()
                     if now.timeIntervalSince(
@@ -963,6 +992,11 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                     self.activeDownloads[
                         ObjectIdentifier(download)
                     ] = current
+                    if isFirstByte {
+                        self.scheduleDownloadWatchdog(
+                            for: download
+                        )
+                    }
                 }
                 guard completed > Self.maxServerDownloadSize,
                       !current.exceededSizeCap else { return }
@@ -980,7 +1014,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
 
     /// Stall watchdog: re-arms itself while the download is
     /// making progress; cancels (flagged, so didFail reports
-    /// it) after `downloadStallTimeout` with no new bytes.
+    /// it) after the first-byte / stall window with no new
+    /// bytes (see downloadFirstByteTimeout).
     private func scheduleDownloadWatchdog(for download: WKDownload) {
         let key = ObjectIdentifier(download)
         activeDownloads[key]?.watchdogWorkItem?.cancel()
@@ -992,7 +1027,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             let stalledFor = Date().timeIntervalSince(
                 current.lastProgressAt
             )
-            if stalledFor >= Self.downloadStallTimeout {
+            let window = current.lastCompletedUnitCount == 0
+                ? Self.downloadFirstByteTimeout
+                : Self.downloadStallTimeout
+            if stalledFor >= window {
                 current.timedOut = true
                 self.activeDownloads[key] = current
                 download.cancel { _ in }
@@ -1002,17 +1040,19 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         }
         activeDownloads[key]?.watchdogWorkItem = work
         // Fire when the stall window actually expires, not on
-        // a fixed 60 s poll: progress just before it re-armed for
+        // a fixed poll: progress just before it re-armed for
         // another full poll and the cancel landed up to
-        // ~2x the timeout after the last byte.
-        let lastProgressAt = activeDownloads[key]?.lastProgressAt
-            ?? Date()
-        let remaining = Self.downloadStallTimeout
+        // ~2x the timeout after the last byte. The window is
+        // the first-byte one until any byte has landed.
+        let entry = activeDownloads[key]
+        let lastProgressAt = entry?.lastProgressAt ?? Date()
+        let window = (entry?.lastCompletedUnitCount ?? 0) == 0
+            ? Self.downloadFirstByteTimeout
+            : Self.downloadStallTimeout
+        let remaining = window
             - Date().timeIntervalSince(lastProgressAt)
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + min(
-                Self.downloadStallTimeout, max(0.5, remaining)
-            ),
+            deadline: .now() + min(window, max(0.5, remaining)),
             execute: work
         )
     }
@@ -1138,8 +1178,17 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         if let destination = context?.destinationURL {
             DownloadFileStore.releaseReservedDestination(destination)
             fileName = destination.lastPathComponent
-            // No resume UI, so a partial file is just a corrupt
-            // file in Downloads; remove it.
+            // Remove the partial at our destination: it is a
+            // corrupt file in Downloads either way. This does
+            // not invalidate resumeData (67) -- that blob
+            // references WebKit/CFNetwork's own temporary file,
+            // not this destination -- so the failure alert can
+            // still offer resumeDownload(fromResumeData:),
+            // whose decideDestination reserves a fresh path
+            // (the reservation above is already released, so
+            // it normally re-takes this same name). If the
+            // resume itself fails, didFail fires again and the
+            // alert reappears; nothing fails silently.
             try? FileManager.default.removeItem(at: destination)
         }
         // Cancellations we initiated for a reportable reason
@@ -1157,9 +1206,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             presentDownloadAlert(
                 title: t("download_failed"),
                 message: localized(
-                    zh: "下载长时间无进展，已中断，未保存完整文件。请重新点击下载。",
-                    en: "The download stalled and was interrupted; no complete file was saved. Tap download again."
-                )
+                    zh: "下载长时间无进展，已中断，未保存完整文件。",
+                    en: "The download stalled and was interrupted; no complete file was saved."
+                ),
+                resumeData: resumeData
             )
             return
         }
@@ -1196,16 +1246,20 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             presentDownloadAlert(
                 title: t("download_failed"),
                 message: localized(
-                    zh: "下载已中断，未保存完整文件。请重新点击下载。",
-                    en: "The download was interrupted and no complete file was saved. Tap download again."
-                )
+                    zh: "下载已中断，未保存完整文件。",
+                    en: "The download was interrupted and no complete file was saved."
+                ),
+                resumeData: resumeData
             )
             return
         }
         let detail = fileName.isEmpty
             ? error.localizedDescription
             : "\(fileName)\n\(error.localizedDescription)"
-        presentDownloadAlert(title: t("download_failed"), message: detail)
+        presentDownloadAlert(
+            title: t("download_failed"), message: detail,
+            resumeData: resumeData
+        )
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -1678,8 +1732,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             presentDownloadAlert(
                 title: t("download_failed"),
                 message: localized(
-                    zh: "读取页面生成的文件超时（30 秒），未保存。可点「重试」，或重新点击页面上的下载。",
-                    en: "Reading the file generated by the page timed out (30 s); nothing was saved. Tap Retry, or tap the download on the page again."
+                    zh: "读取页面生成的文件超时（120 秒），未保存。可点「重试」，或重新点击页面上的下载。",
+                    en: "Reading the file generated by the page timed out (120 s); nothing was saved. Tap Retry, or tap the download on the page again."
                 ),
                 retryHost: frameHost
             )
@@ -2176,11 +2230,43 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         }
     }
 
+    /// Resume a failed server download from didFail's
+    /// resumeData (67). resumeDownload(fromResumeData:) is
+    /// WKWebView API since iOS 15, so it is available on the
+    /// iOS 17.1.2 target. The resumed WKDownload goes through
+    /// the same adopt() path as a fresh one (concurrency cap,
+    /// size cap, stall watchdog, destination reservation in
+    /// decideDestination), so no download bound is bypassed.
+    /// If this account's web view is gone (evicted while the
+    /// alert was up), say so instead of silently dropping
+    /// the tap.
+    private func resumeFailedDownload(resumeData: Data) {
+        guard let webView else {
+            presentDownloadAlert(
+                title: t("download_failed"),
+                message: localized(
+                    zh: "页面已关闭，无法继续下载。请重新打开页面后点击下载。",
+                    en: "The page is closed, so the download cannot resume. Reopen the page and tap download again."
+                )
+            )
+            return
+        }
+        webView.resumeDownload(fromResumeData: resumeData) {
+            [weak self] download in
+            guard let self else {
+                download.cancel { _ in }
+                return
+            }
+            adopt(download)
+        }
+    }
+
     private func presentDownloadAlert(
         title: String,
         message: String,
         attempt: Int = 0,
-        retryHost: String? = nil
+        retryHost: String? = nil,
+        resumeData: Data? = nil
     ) {
         DispatchQueue.main.async { [self] in
             guard let presenter = downloadPresenter() else {
@@ -2191,7 +2277,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                             title: title,
                             message: message,
                             attempt: attempt + 1,
-                            retryHost: retryHost
+                            retryHost: retryHost,
+                            resumeData: resumeData
                         )
                     }
                 }
@@ -2208,6 +2295,22 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
                     style: .default
                 ) { [self] _ in
                     retryFailedBlobDownload(host: retryHost)
+                })
+            }
+            // Server-download resume (67): only set when
+            // didFail handed us resumeData for a transient
+            // failure (stall / interruption / network error);
+            // deterministic failures (size cap, HTTP status,
+            // busy, unreservable destination) never pass it,
+            // so they keep the plain OK-only alert.
+            if let resumeData {
+                alert.addAction(UIAlertAction(
+                    title: localized(
+                        zh: "重新下载", en: "Download again"
+                    ),
+                    style: .default
+                ) { [self] _ in
+                    resumeFailedDownload(resumeData: resumeData)
                 })
             }
             alert.addAction(UIAlertAction(title: t("ok"), style: .default))

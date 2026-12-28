@@ -156,6 +156,72 @@ final class WebViewStore: ObservableObject {
     /// blank page.
     @Published private(set) var loadBlockedReasons: [UUID: LoadBlockedReason] = [:]
     private var recentAccountIDs: [UUID] = []
+    /// Evictions scheduled for the next runloop (66): the
+    /// victim teardown (stop scripts, KVO detach, process
+    /// release) used to run synchronously inside the cold
+    /// switch that created the replacement page. Pending
+    /// victims count as already evicted for cap purposes
+    /// but stay live until the deferred teardown runs.
+    private var pendingEvictionIDs: Set<UUID> = []
+    /// Prewarmed pages whose load was stopped for the
+    /// keyboard (66); selecting one reloads it instead of
+    /// showing the half-loaded stop point.
+    private var stoppedPrewarmIDs: Set<UUID> = []
+    /// Rule-list prewarm is deferred until after the first
+    /// page finish (66), not run in init against the first
+    /// frame / first load.
+    private var rulePrewarmScheduled = false
+    /// Last real container size reported by the hosting
+    /// view (66), so a prewarmed/cold page is created at
+    /// the size it will actually be shown at instead of
+    /// full-screen height (wrong breakpoints/images, then
+    /// a visible reflow on switch).
+    private static var cachedContainerSize: CGSize?
+
+    static func noteContainerSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        if let cached = cachedContainerSize,
+           abs(cached.width - size.width) <= 1 {
+            // Same width: keep the tallest height. The
+            // keyboard shrinks the container and banners
+            // shave it temporarily; the keyboard-down,
+            // banner-free height is the size a new page
+            // will be shown at.
+            if size.height > cached.height {
+                cachedContainerSize = size
+            }
+        } else {
+            cachedContainerSize = size
+        }
+    }
+
+    /// Frame for a newly created page: the cached real
+    /// container size when known; otherwise the window
+    /// minus safe areas and the app chrome (48 toolbar +
+    /// 1 divider + 72 account bar) instead of raw screen
+    /// bounds, which overestimated height by ~210pt.
+    private static func estimatedPageBounds() -> CGRect {
+        if let cached = cachedContainerSize {
+            return CGRect(origin: .zero, size: cached)
+        }
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first
+        let window = scene?.windows.first { $0.isKeyWindow }
+            ?? scene?.windows.first
+        let bounds = window?.bounds
+            ?? scene?.screen.bounds
+            ?? CGRect(x: 0, y: 0, width: 390, height: 844)
+        let insets = window?.safeAreaInsets ?? .zero
+        let chrome: CGFloat = 48 + 1 + 72
+        let height = max(
+            200, bounds.height - insets.top - insets.bottom
+                - chrome
+        )
+        return CGRect(
+            x: 0, y: 0, width: bounds.width, height: height
+        )
+    }
     /// Pages created by prewarm and not yet really used: the
     /// hidden identity probe must not evict them (56 P1-5).
     private var prewarmedAccountIDs: Set<UUID> = []
@@ -279,10 +345,13 @@ final class WebViewStore: ObservableObject {
     }
 
     init() {
-        // B3/C4: compile enabled rule lists now so the first
-        // web view can install them synchronously (applyCached)
-        // instead of navigating before the async compile lands.
-        ContentRuleLists.prewarm()
+        // B3/C4 rule-list compile is deferred (66): running
+        // it in init put JSON generation + WebKit compile
+        // against the first frame and first load. The first
+        // page creation already async-applies pending lists
+        // before its gated first navigation; the deferred
+        // prewarm (first page finish, see handlePageFinished)
+        // covers later pages.
         // Stop an already-injected auto-approve scanner the
         // moment the keyboard comes up (its interval/mutation
         // scans otherwise keep running under typing, only
@@ -385,6 +454,25 @@ final class WebViewStore: ObservableObject {
     ) -> WKWebView {
         touch(account.id, recordUse: recordUse)
         if let existingWebView = webViews[account.id] {
+            if recordUse,
+               stoppedPrewarmIDs.remove(account.id) != nil,
+               !initialLoadPending.contains(account.id),
+               loadBlockedReasons[account.id] == nil {
+                // Load was stopped for the keyboard while
+                // prewarmed (66): resume it now that the
+                // user actually opened the account.
+                if existingWebView.url != nil {
+                    existingWebView.reload()
+                } else {
+                    existingWebView.load(URLRequest(
+                        url: resumeURLs[account.id]
+                            ?? LastChatURLStore.load(
+                                accountID: account.id
+                            )
+                            ?? Self.homeURL
+                    ))
+                }
+            }
             return existingWebView
         }
         // A9: seed from the persisted last chat URL when this
@@ -540,7 +628,11 @@ final class WebViewStore: ObservableObject {
     /// and if only protected pages remain the expendable probe is
     /// cancelled rather than exceeding the cap.
     private func evictExcessWebViews(keeping keepID: UUID) {
-        while liveWebViewCount > Self.maxLiveWebViews {
+        // Pending (next-runloop) evictions already count
+        // against the excess, so a burst of creations does
+        // not schedule the same victim twice.
+        while liveWebViewCount - pendingEvictionIDs.count
+                > Self.maxLiveWebViews {
             // Preferred victim: least-recently-used page that
             // is neither the one being kept nor selected.
             // Fallback victim: ANY other live page (least
@@ -554,9 +646,13 @@ final class WebViewStore: ObservableObject {
             let victim = recentAccountIDs.first(where: {
                     $0 != keepID && $0 != selectedAccountID
                         && webViews[$0] != nil
+                        && !pendingEvictionIDs.contains($0)
                 })
                 ?? webViews.keys
-                    .filter { $0 != keepID }
+                    .filter {
+                        $0 != keepID
+                            && !pendingEvictionIDs.contains($0)
+                    }
                     .sorted {
                         let lhs = recentAccountIDs.firstIndex(of: $0)
                             ?? -1
@@ -580,7 +676,8 @@ final class WebViewStore: ObservableObject {
                 break
             }
             if hiddenMetaReservation != nil,
-               liveWebViewCount - 1 <= Self.maxLiveWebViews,
+               liveWebViewCount - pendingEvictionIDs.count - 1
+                   <= Self.maxLiveWebViews,
                victim == selectedAccountID {
                 // Cancelling the probe alone restores the cap;
                 // never evict the selected page for it. Break,
@@ -590,9 +687,34 @@ final class WebViewStore: ObservableObject {
                 cancelHiddenMeta(reason: "live-webview-cap")
                 break
             }
-            if let url = webViews[victim]?.url { resumeURLs[victim] = url }
-            removeWebView(for: victim)
-            recentAccountIDs.removeAll { $0 == victim }
+            // Defer the teardown to the next runloop (66):
+            // stop scripts + KVO detach + WebContent release
+            // no longer run inside the cold-switch turn that
+            // just created the replacement page. The victim
+            // is re-checked at teardown: if it was selected
+            // or really used in between (touched to the LRU
+            // end), or replaced, the eviction is dropped and
+            // the next creation re-evaluates the cap.
+            pendingEvictionIDs.insert(victim)
+            let victimPage = webViews[victim]
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingEvictionIDs.remove(victim)
+                    guard self.webViews[victim] === victimPage,
+                          victim != self.selectedAccountID,
+                          self.recentAccountIDs.last != victim
+                              || self.recentAccountIDs.count <= 1
+                    else { return }
+                    if let url = victimPage?.url {
+                        self.resumeURLs[victim] = url
+                    }
+                    self.removeWebView(for: victim)
+                    self.recentAccountIDs.removeAll {
+                        $0 == victim
+                    }
+                }
+            }
         }
     }
 
@@ -722,14 +844,13 @@ final class WebViewStore: ObservableObject {
                     identifier: ContentRuleLists.trackerBlockingIdentifier
                 ) == nil)
 
-        // Estimated window size, not .zero: a prewarmed page
-        // laid out at 0x0 picks wrong breakpoints/images and
-        // reflows visibly on switch (56 audit P1-4). SwiftUI
-        // resizes to the real frame when the page is shown.
-        let estimatedBounds = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first?.screen.bounds
-            ?? CGRect(x: 0, y: 0, width: 390, height: 844)
+        // Estimated container size, not .zero and not raw
+        // screen bounds (66): a prewarmed page laid out at
+        // 0x0 -- or ~210pt too tall -- picks wrong
+        // breakpoints/images and reflows visibly on switch
+        // (56 audit P1-4). SwiftUI resizes to the real
+        // frame when the page is shown.
+        let estimatedBounds = Self.estimatedPageBounds()
         let webView = WKWebView(
             frame: estimatedBounds, configuration: configuration
         )
@@ -1317,6 +1438,8 @@ final class WebViewStore: ObservableObject {
         // page for this account from hidden-probe eviction
         // accounting and misranked prewarm.
         prewarmedAccountIDs.remove(accountID)
+        pendingEvictionIDs.remove(accountID)
+        stoppedPrewarmIDs.remove(accountID)
         if let webView = webViews.removeValue(forKey: accountID) {
             // Stop the scanner/probe scripts explicitly (57
             // P1-16): the web view may be retained past this
@@ -1464,6 +1587,18 @@ final class WebViewStore: ObservableObject {
         // the apply functions no-op for background finishes.
         applyAutoApprove(restarting: accountID)
         applyTaskProbe(restarting: accountID)
+        if !rulePrewarmScheduled {
+            rulePrewarmScheduled = true
+            // Deferred rule-list compile (66): first screen
+            // is up; warm the cache for later pages off the
+            // finish turn itself.
+            Task { @MainActor in
+                try? await Task.sleep(
+                    nanoseconds: 2_000_000_000
+                )
+                ContentRuleLists.prewarm()
+            }
+        }
         // A9: page-finish is the other reliable save point
         // (covers loads whose state-change URL was transient).
         saveLastChatURL(webViews[accountID]?.url, accountID: accountID)
@@ -1546,6 +1681,32 @@ final class WebViewStore: ObservableObject {
         injectionTime: .atDocumentEnd,
         forMainFrameOnly: true
     )
+    private static let generalPageFixUserScript = WKUserScript(
+        source: InjectedScripts.generalPageFixScript,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
+    /// Labels come from the central L10n table (zh + en);
+    /// the script picks by page language when it shows.
+    private static let undeliveredResendUserScript: WKUserScript = {
+        let keys = [
+            "resend_undelivered", "resend_action",
+            "resend_retrying", "resend_draft_present",
+            "resend_failed_final"
+        ]
+        return WKUserScript(
+            source: InjectedScripts.undeliveredResendScript(
+                zhLabels: keys.map {
+                    L10n.text($0, language: .zh)
+                },
+                enLabels: keys.map {
+                    L10n.text($0, language: .en)
+                }
+            ),
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
+    }()
 
     private func installUserScripts(on controller: WKUserContentController) {
         controller.removeAllUserScripts()
@@ -1564,6 +1725,14 @@ final class WebViewStore: ObservableObject {
         // theme change. Muse-host only, debounced scans, no
         // input observers (see InjectedScripts).
         controller.addUserScript(Self.headerAvatarRepairUserScript)
+        // Settings/general narrow-viewport CSS + undelivered
+        // resend guard; both muse-host gated inside, and both
+        // reinstalled here for the same removeAllUserScripts
+        // reason as above.
+        controller.addUserScript(Self.generalPageFixUserScript)
+        controller.addUserScript(
+            Self.undeliveredResendUserScript
+        )
         // B2 reading-position restore; installed here (not
         // one-off) because removeAllUserScripts above wipes
         // everything on every theme change. Muse-host gated
@@ -1605,6 +1774,20 @@ final class WebViewStore: ObservableObject {
                     completionHandler: nil
                 )
                 autoApprovePausedAccountID = appliedID
+            }
+            // A prewarmed page nobody has opened yet must not
+            // keep loading against the keyboard animation /
+            // typing (66): stop its load in the willShow
+            // turn. It stays live (state, cookies, partial
+            // DOM); selecting it resumes via the normal
+            // creation/selection paths, and a stopped load
+            // simply re-navigates on use if needed.
+            for id in prewarmedAccountIDs
+            where id != selectedAccountID {
+                if let page = webViews[id], page.isLoading {
+                    page.stopLoading()
+                    stoppedPrewarmIDs.insert(id)
+                }
             }
             // Keyboard show/hide is pause/resume only: the
             // scanner instance (observer disconnected,
@@ -4087,6 +4270,17 @@ final class WebViewStore: ObservableObject {
 
     private func downloadAvatar(url: URL) async -> Data? {
         let configuration = URLSessionConfiguration.ephemeral
+        // Explicitly cellular-capable (67): defaults already
+        // allow it, but stating it keeps a future config edit
+        // from silently making avatars Wi-Fi-only. Expensive /
+        // constrained access is allowed because the user is
+        // looking at the account list; waitsForConnectivity is
+        // capped by the 15 s resource timeout, so a dead link
+        // still fails fast instead of hanging the fetch.
+        configuration.allowsCellularAccess = true
+        configuration.allowsExpensiveNetworkAccess = true
+        configuration.allowsConstrainedNetworkAccess = true
+        configuration.waitsForConnectivity = true
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 15
         configuration.httpCookieStorage = nil

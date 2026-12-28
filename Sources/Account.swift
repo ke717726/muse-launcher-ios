@@ -222,6 +222,30 @@ struct Account: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+/// Shared tag-field parsing (63): split on ,/，/、, trim,
+/// clip each tag to 8 characters, dedupe case-insensitively
+/// (first spelling wins), stop after `maxCount` tags.
+enum TagParser {
+    static func parse(_ text: String, maxCount: Int) -> [String] {
+        guard maxCount > 0 else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in text.split(
+            whereSeparator: { $0 == "," || $0 == "，" || $0 == "、" }
+        ) {
+            let tag = String(raw)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tag.isEmpty else { continue }
+            let clipped = String(tag.prefix(8))
+            if seen.insert(clipped.lowercased()).inserted {
+                result.append(clipped)
+                if result.count >= maxCount { break }
+            }
+        }
+        return result
+    }
+}
+
 /// Editable draft used by the add/edit form. Nothing is published to the
 /// running configuration until the candidate state has been persisted.
 struct AccountDraft {
@@ -258,23 +282,11 @@ struct AccountDraft {
     }
 
     var parsedTags: [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for raw in tagsText.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "、" }) {
-            let tag = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !tag.isEmpty else { continue }
-            let clipped = String(tag.prefix(8))
-            let key = clipped.lowercased()
-            if seen.insert(key).inserted {
-                result.append(clipped)
-                // Cap the count too: an unbounded tag list bloats
-                // accounts.json (and its list_prev copy) toward the
-                // load cap and produces exports the importer
-                // (<=100 tags) would reject.
-                if result.count >= 20 { break }
-            }
-        }
-        return result
+        // Cap the count too: an unbounded tag list bloats
+        // accounts.json (and its list_prev copy) toward the
+        // load cap and produces exports the importer
+        // (<=100 tags) would reject.
+        TagParser.parse(tagsText, maxCount: 20)
     }
 
     var trimmedName: String {

@@ -225,6 +225,7 @@ struct AccountEditView: View {
             }
             .sheet(isPresented: $showingDiagnostic) {
                 diagnosticSheet
+                    .opaqueSheetBackground()
             }
         }
     }

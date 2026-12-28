@@ -530,6 +530,7 @@ struct WorkGroupDetailView: View {
             .sheet(isPresented: $showingEdit) {
                 if let currentGroup {
                     WorkGroupEditView(store: store, group: currentGroup)
+                        .opaqueSheetBackground()
                 }
             }
             .sheet(isPresented: $showingManualContinue) {
@@ -541,6 +542,7 @@ struct WorkGroupDetailView: View {
                         candidates: currentMembers.filter { $0.id != source.id },
                         onSwitchTarget: { onSelectAccount($0) }
                     )
+                    .opaqueSheetBackground()
                 }
             }
             .sheet(isPresented: $showingDispatch) {
@@ -561,6 +563,7 @@ struct WorkGroupDetailView: View {
                         }
                     }
                 }
+                .opaqueSheetBackground()
             }
             .onDisappear {
                 scanCancelled = true

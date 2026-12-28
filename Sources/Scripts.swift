@@ -54,8 +54,11 @@ enum InjectedScripts {
     /// retried once, then reported to native code, which
     /// shows a failure alert with a Retry button. The whole
     /// read (both attempts, body included) is bounded by a
-    /// 30 s AbortController deadline: a fetch that never
-    /// settles otherwise left the page spinner turning with
+    /// 120 s AbortController deadline (67, was 30 s: on slow
+    /// cellular a large blob read could still be making
+    /// progress at 30 s and was aborted as if hung): a fetch
+    /// that never settles otherwise left the page spinner
+    /// turning with
     /// no native alert ever. Retry
     /// re-runs the retained href/name exactly once via
     /// window.__mlRetryFailedDownload (cleared on use and
@@ -114,13 +117,16 @@ enum InjectedScripts {
       }
       async function fetchBlob(href) {
         var lastError = null;
-        // 30 s total deadline across both attempts, body read
-        // included: blob:/data: reads are local and settle in
-        // well under a second when healthy, so a fetch still
-        // pending at 30 s is hung, not slow. Aborting turns
+        // 120 s total deadline across both attempts, body
+        // read included (67, was 30 s): blob:/data: reads are
+        // local, but a multi-MB blob on a busy page / slow
+        // cellular device can legitimately take far longer
+        // than 30 s to materialise, and aborting it looked
+        // like "downloads fail off Wi-Fi". A fetch still
+        // pending at 120 s is hung, not slow; aborting turns
         // the infinite spinner into the native failure alert
         // (code "timeout", with Retry).
-        var deadline = Date.now() + 30 * 1000;
+        var deadline = Date.now() + 120 * 1000;
         // Initial attempt plus one retry: a transient read
         // failure should not lose the download, but a revoked
         // blob / bad data: URL fails deterministically and
@@ -377,7 +383,8 @@ enum InjectedScripts {
     /// once the avatar is healthy or terminally repaired
     /// (forced visible, placeholder hidden), disconnecting
     /// the mutation observer and load/error listeners, and
-    /// scans are confined to a 30s window after injection
+    /// scans are confined to a 12s window after injection
+    /// (re-armed once per SPA route change, 62)
     /// either way: a header avatar settles at page load, so
     /// nothing here may keep waking on streaming mutations.
     static let headerAvatarRepairScript = """
@@ -394,6 +401,16 @@ enum InjectedScripts {
       var dirty = false;
       var injectedAt = Date.now();
       var scanWindowMs = 12000;
+      var lastRearmAt = 0;
+      var rearmTimer = null;
+      var latchToken = 0;
+      function armLatchTimer() {
+        var token = ++latchToken;
+        setTimeout(function () {
+          if (token === latchToken) latch();
+        }, scanWindowMs);
+      }
+      var lastRearmURL = location.pathname + location.search;
 
       // Terminal state reached (healthy, forced visible, or
       // placeholder hidden) or the 12s scan window expired:
@@ -462,7 +479,11 @@ enum InjectedScripts {
         }
         var rect = img.getBoundingClientRect();
         var width = rect.width, height = rect.height;
-        if (width < 36 || height < 36) return false;
+        // 62: small header avatars (20-35pt) also float over
+        // messages and need the backdrop; below 36pt the
+        // identity check below must be strong (label or
+        // header ancestor), never geometry/name-plate alone.
+        if (width < 20 || height < 20) return false;
         if (Math.max(width, height) / Math.min(width, height) > 1.4) {
           return false;
         }
@@ -476,7 +497,103 @@ enum InjectedScripts {
         if (label.indexOf("muse") !== -1
             || label.indexOf("avatar") !== -1) return true;
         if (img.closest("header, nav, [role='banner']")) return true;
+        if (width < 36 || height < 36) return false;
         return hasNameLabelBelow(img, rect);
+      }
+
+      // 1.5.7 (61): the centred header avatar + name plate
+      // floats (sticky/fixed) over the scrolling messages
+      // with a transparent background, so message text ran
+      // underneath and through it. Give the floating host an
+      // opaque page-coloured backdrop (a pill when it is not
+      // full-width) and cap an oversized floating avatar, so
+      // text scrolls cleanly behind the header instead of
+      // colliding with it. In-flow headers only gain the
+      // page background colour, which is invisible.
+      function pageBackground() {
+        var vars = ["--background", "--bg",
+                    "--color-background", "--surface"];
+        var rootStyle = window.getComputedStyle(
+          document.documentElement);
+        for (var i = 0; i < vars.length; i++) {
+          var value = rootStyle.getPropertyValue(vars[i]).trim();
+          if (!value) continue;
+          // Component-triple variables (the shadcn pattern):
+          // --background: 0 0% 100% is only a colour inside
+          // hsl(var(--background)); used bare as
+          // background-color it is invalid and the backdrop
+          // silently stayed transparent. Same for rgb and
+          // oklch component triples.
+          if (/^-?[\\d.]+(deg)?\\s+[\\d.]+%\\s+[\\d.]+%(\\s*\\/\\s*[\\d.%]+)?$/
+                .test(value)) {
+            return "hsl(var(" + vars[i] + "))";
+          }
+          if (/^[\\d.]+\\s+[\\d.]+\\s+[\\d.]+(\\s*\\/\\s*[\\d.%]+)?$/
+                .test(value)) {
+            var first = parseFloat(value);
+            return (first <= 1 ? "oklch(var(" : "rgb(var(")
+              + vars[i] + "))";
+          }
+          return "var(" + vars[i] + ")";
+        }
+        var nodes = [document.body, document.documentElement];
+        for (var j = 0; j < nodes.length; j++) {
+          if (!nodes[j]) continue;
+          var bg = window.getComputedStyle(nodes[j])
+            .backgroundColor;
+          if (bg && bg !== "transparent"
+              && bg !== "rgba(0, 0, 0, 0)") return bg;
+        }
+        return window.matchMedia
+          && window.matchMedia(
+               "(prefers-color-scheme: dark)").matches
+          ? "#111114" : "#ffffff";
+      }
+
+      function applyHeaderBackdrop(img) {
+        try {
+          var host = img.closest(
+            "header, nav, [role='banner']");
+          if (!host) {
+            var node = img.parentElement;
+            for (var d = 0; node && d < 3; d++) {
+              var r = node.getBoundingClientRect();
+              if (r.width <= 380
+                  && (node.textContent || "").trim().length > 0) {
+                host = node;
+                break;
+              }
+              node = node.parentElement;
+            }
+          }
+          if (!host) return;
+          var position = window.getComputedStyle(host).position;
+          var floating = position === "fixed"
+            || position === "sticky" || position === "absolute";
+          host.style.setProperty(
+            "background-color", pageBackground(), "important");
+          host.style.setProperty(
+            "backdrop-filter", "none", "important");
+          var rect = host.getBoundingClientRect();
+          if (floating
+              && rect.width < window.innerWidth * 0.92) {
+            host.style.setProperty(
+              "border-radius", "999px", "important");
+            host.style.setProperty(
+              "padding-left", "12px", "important");
+            host.style.setProperty(
+              "padding-right", "12px", "important");
+          }
+          var imgRect = img.getBoundingClientRect();
+          if (floating && imgRect.width > 56) {
+            img.style.setProperty(
+              "width", "56px", "important");
+            img.style.setProperty(
+              "height", "56px", "important");
+            img.style.setProperty(
+              "object-fit", "cover", "important");
+          }
+        } catch (e) {}
       }
 
       function hidePlaceholder(img) {
@@ -501,6 +618,7 @@ enum InjectedScripts {
       }
 
       function retryLoad(img) {
+        applyHeaderBackdrop(img);
         retried.add(img);
         var src = img.currentSrc || img.src || "";
         if (src.indexOf("https:") !== 0) {
@@ -575,12 +693,17 @@ enum InjectedScripts {
               img.style.setProperty(
                 "visibility", "visible", "important");
             }
+            applyHeaderBackdrop(img);
             // Healthy (or just forced visible): latch off.
             latch();
             return;
           }
           if (img.complete && img.naturalWidth === 0
               && (img.currentSrc || img.src)) {
+            // Broken avatar: the name plate still floats over
+            // messages, so the host gets its opaque backdrop
+            // even though the image itself is hidden/retried.
+            applyHeaderBackdrop(img);
             if (retried.has(img)) {
               hidePlaceholder(img);
               latch();
@@ -667,13 +790,16 @@ enum InjectedScripts {
       // handlers so latch() can remove them.
       document.addEventListener("load", onLoad, true);
       document.addEventListener("error", onError, true);
-      try {
-        // Narrow + dirty-flagged: streaming text/class
-        // mutations must not wake this script or churn its
-        // timer. Only an added IMG/header/nav subtree (or
-        // an img src swap) marks dirty, and only the first
-        // dirty mark schedules a scan.
-        observer = new MutationObserver(function (records) {
+      // Narrow + dirty-flagged: streaming text/class
+      // mutations must not wake this script or churn its
+      // timer. Only an added IMG/header/nav subtree (or
+      // an img src swap) marks dirty, and only the first
+      // dirty mark schedules a scan. Factored into
+      // makeObserver (63): latch() nulls `observer`, so
+      // rearm() must be able to build a fresh one instead
+      // of re-observing through a dead reference.
+      function makeObserver() {
+        return new MutationObserver(function (records) {
           if (settled || dirty) return;
           // Record budget (57 P1-15): a streaming reply can
           // deliver thousands of records per batch; scanning
@@ -713,32 +839,979 @@ enum InjectedScripts {
           }
           if (dirty) schedule(4000);
         });
-        // Narrowed observation (57 P1-15): src-attribute
-        // watching on the whole document woke this observer
-        // for every streamed image swap. Attributes are
-        // watched only inside header/nav/banner roots;
-        // childList on the document still catches a header
-        // that mounts late.
+      }
+      // Narrowed observation (57 P1-15): src-attribute
+      // watching on the whole document woke this observer
+      // for every streamed image swap. Attributes are
+      // watched only inside header/nav/banner roots;
+      // childList on the document still catches a header
+      // that mounts late.
+      function observeHeaderRoots() {
         observer.observe(document.documentElement, {
           childList: true, subtree: true
         });
-        var headerRoots = document.querySelectorAll(
+        var roots = document.querySelectorAll(
           "header, nav, [role='banner']");
-        for (var r = 0; r < headerRoots.length && r < 8; r++) {
-          observer.observe(headerRoots[r], {
+        for (var r = 0; r < roots.length && r < 8; r++) {
+          observer.observe(roots[r], {
             childList: true, subtree: true,
             attributes: true, attributeFilter: ["src"]
           });
         }
+      }
+      try {
+        observer = makeObserver();
+        observeHeaderRoots();
       } catch (e) {}
+      // SPA remount after the latch (62): the 12s window /
+      // healthy latch used to disconnect for the document's
+      // life, so a header remounted by a later in-app
+      // navigation floated with no backdrop again. A route
+      // change re-arms one fresh 12s window (rate-limited,
+      // URL-change only); streaming on one route never does.
+      function rearm() {
+        var url = location.pathname + location.search;
+        if (url === lastRearmURL) return;
+        var waitMs = 2000 - (Date.now() - lastRearmAt);
+        if (waitMs > 0) {
+          // Rate-limited (63): do not swallow this
+          // navigation -- schedule one retry just past
+          // the window; it re-reads the then-current URL,
+          // so rapid A->B->C hops still re-arm for C.
+          if (!rearmTimer) {
+            rearmTimer = setTimeout(function () {
+              rearmTimer = null;
+              rearm();
+            }, waitMs + 50);
+          }
+          return;
+        }
+        if (rearmTimer) { clearTimeout(rearmTimer); rearmTimer = null; }
+        lastRearmURL = url;
+        lastRearmAt = Date.now();
+        if (!settled) return;
+        settled = false;
+        dirty = false;
+        injectedAt = Date.now();
+        lastScanAt = 0;
+        document.removeEventListener("load", onLoad, true);
+        document.removeEventListener("error", onError, true);
+        document.addEventListener("load", onLoad, true);
+        document.addEventListener("error", onError, true);
+        try {
+          // latch() nulled the observer; rebuild it (63).
+          if (!observer) observer = makeObserver();
+          observeHeaderRoots();
+        } catch (e) {}
+        schedule(900);
+        setTimeout(scan, 4100);
+        armLatchTimer();
+      }
+      window.addEventListener("popstate", function () {
+        setTimeout(rearm, 0);
+      });
+      ["pushState", "replaceState"].forEach(function (name) {
+        var original = history[name];
+        history[name] = function () {
+          var result = original.apply(this, arguments);
+          setTimeout(rearm, 0);
+          return result;
+        };
+      });
       scan();
       setTimeout(scan, 4100);
       setTimeout(scan, 6000);
       // Hard stop at the window's end even if no further
       // mutation or scan ever arrives to notice the expiry.
-      setTimeout(latch, scanWindowMs);
+      // Token-guarded so a stale timer cannot latch a
+      // re-armed (SPA) window early.
+      armLatchTimer();
     })();
     """
+
+
+    /// Settings/general page narrow-viewport fix (1.5.7
+    /// (61)): scoped CSS, settings-like routes only, removed
+    /// on SPA navigation away. See the script body.
+    static let generalPageFixScript = """
+(function () {
+  if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
+  if (window.__mlGeneralPageFix) return;
+  window.__mlGeneralPageFix = true;
+  function apply() {
+    var path = location.pathname || "";
+    var onSettings = /\\/(settings|account|profile)(\\/|$)/
+      .test(path);
+    var existing = document.getElementById(
+      "ml-general-page-fix");
+    if (!onSettings) {
+      if (existing) existing.remove();
+      return;
+    }
+    if (existing || !document.head) return;
+    var style = document.createElement("style");
+    style.id = "ml-general-page-fix";
+    // 1.5.7 (61): the settings/general page lays rows out
+    // for a wider viewport; at 393pt the label column kept
+    // its desktop min-width, so text truncated and painted
+    // over the control beside it. Let flex children shrink,
+    // wrap long labels instead of truncating them, and cap
+    // controls at the row width. Scoped to settings-like
+    // routes and narrow viewports only.
+    // 62: narrowed from main/main-* universals -- only the
+    // layout containers and text elements that actually
+    // truncate on this page are touched, so unrelated
+    // widgets (menus, toggles, avatars) keep their sizing.
+    style.textContent =
+      "@media (max-width: 560px) {"
+      + "body { overflow-x: hidden !important; }"
+      + "main, main div, main section, main form,"
+      + " main li, main label { min-width: 0 !important;"
+      + " box-sizing: border-box; }"
+      + "main p, main label, main li, main h1, main h2,"
+      + " main h3 { overflow-wrap: anywhere;"
+      + " white-space: normal; }"
+      + "main select, main input, main textarea,"
+      + " main button { max-width: 100% !important; }"
+      + "main p[class*='truncate' i],"
+      + " main span[class*='truncate' i],"
+      + " main label[class*='truncate' i],"
+      + " main li[class*='truncate' i] {"
+      + " white-space: normal !important;"
+      + " text-overflow: clip !important;"
+      + " overflow: visible !important; }"
+      + "}";
+    document.head.appendChild(style);
+  }
+  apply();
+  // SPA navigation into/out of settings re-evaluates the
+  // scope; no polling timer.
+  window.addEventListener("popstate", apply);
+  ["pushState", "replaceState"].forEach(function (name) {
+    var original = history[name];
+    history[name] = function () {
+      var result = original.apply(this, arguments);
+      setTimeout(apply, 0);
+      return result;
+    };
+  });
+})();
+    """
+
+    /// Undelivered-message resend guard (1.5.7 (62)).
+    ///
+    /// Captures each manual send (enabled send-button click
+    /// or Enter with an enabled send control, IME-safe,
+    /// workflow sends excluded) with the exact composer text
+    /// and a baseline of the user-node identities / running
+    /// generation activity already on the page. Delivery is
+    /// confirmed only by a strong signal persisting ~1.4s
+    /// with no failure marker: composer cleared + a
+    /// baseline-new user node carrying the text (trim-equal
+    /// or prefix, no length window), or composer emptied +
+    /// generation activity that was not running at capture.
+    /// Count growth is not used (virtualised lists unmount
+    /// old identical messages; optimistic echoes grow the
+    /// count before acceptance), and an explicit failure
+    /// marker is checked before any delivered check and
+    /// overrides the optimistic echo. A first send from a
+    /// new-conversation route may rebind once to the created
+    /// conversation URL instead of dropping the watch. Once
+    /// failed, the 700ms confirm scan stops; the scan also
+    /// pauses while hidden and throttles while typing.
+    /// Anti-duplicate rules, all enforced in the script:
+    /// delivered messages are re-checked at the last moment
+    /// before any retry and never resent (a timeout failure
+    /// stays manual-only; an explicit failure may resend);
+    /// auto-retry only on an explicit failure marker, at
+    /// most 2 auto / 3 total retries, 5s/15s backoff and an
+    /// 8s minimum interval, parked while the page is hidden
+    /// and run on return to visible; the retry waits for the
+    /// send button to enable after filling; a non-empty
+    /// different draft is never overwritten; state is
+    /// memory-only per document and keyed to the
+    /// conversation URL, so switching accounts (a different
+    /// web view/document) or threads can never resend into
+    /// the wrong place. Labels are the central L10n table's
+    /// zh/en strings, picked by page language at display
+    /// time.
+    static func undeliveredResendScript(
+        zhLabels: [String], enLabels: [String]
+    ) -> String {
+        func literal(_ labels: [String]) -> String {
+            "[" + labels.map(jsStringLiteral)
+                .joined(separator: ", ") + "]"
+        }
+        let zhLiteral = literal(zhLabels)
+        let enLiteral = literal(enLabels)
+        return """
+(function () {
+  if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;
+  if (window.__mlResendGuard) return;
+  window.__mlResendGuard = true;
+  var ZH = \(zhLiteral);
+  var EN = \(enLiteral);
+  // labels: [undelivered, resend, waitBeforeRetry, draftPresent, failedFinal]
+  var MAX_RETRIES = 3;
+  var AUTO_MAX = 2;
+  var CONFIRM_MS = 15000;
+  var MIN_INTERVAL_MS = 8000;
+  var pending = null;
+  var suppressCaptureUntil = 0;
+
+  function labels() {
+    var lang = (document.documentElement.lang
+      || navigator.language || "").toLowerCase();
+    return lang.indexOf("zh") === 0 ? ZH : EN;
+  }
+  function norm(text) {
+    return (text || "").replace(/\\u00a0/g, " ")
+      .replace(/\\s+/g, " ").trim();
+  }
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    var rects = el.getClientRects();
+    if (!rects || rects.length === 0) return false;
+    var style = window.getComputedStyle(el);
+    return style.display !== "none"
+      && style.visibility !== "hidden" && style.opacity !== "0";
+  }
+  function labelOf(el) {
+    var text = (el.getAttribute
+      && el.getAttribute("aria-label") || "").trim();
+    if (!text) {
+      text = (el.getAttribute
+        && el.getAttribute("title") || "").trim();
+    }
+    if (!text) text = (el.textContent || "").trim();
+    return text.replace(/\\s+/g, " ");
+  }
+  function composerEl() {
+    var candidates = document.querySelectorAll(
+      'textarea, [contenteditable="true"], [role="textbox"]');
+    for (var i = Math.min(candidates.length, 500) - 1;
+         i >= 0; i--) {
+      var el = candidates[i];
+      if (el.disabled || el.readOnly) continue;
+      if (!isVisible(el)) continue;
+      return el;
+    }
+    return null;
+  }
+  function composerText(el) {
+    if (!el) return "";
+    return el.tagName === "TEXTAREA" || el.tagName === "INPUT"
+      ? (el.value || "")
+      : (el.innerText || el.textContent || "");
+  }
+  function inComposerArea(el) {
+    var node = el;
+    while (node && node !== document.body) {
+      var hint = ((node.className
+        && node.className.baseVal !== undefined
+        ? node.className.baseVal : node.className) || "")
+        + " " + (node.getAttribute
+          && node.getAttribute("data-testid") || "");
+      if (/(composer|input-area)/i.test(hint)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+  // User-message nodes. Prefer author-scoped selectors; the
+  // generic message-item selector is only a fallback when the
+  // page exposes no author marking at all.
+  function userNodes() {
+    var scoped = document.querySelectorAll(
+      '[data-role="user"], [data-author="user"], '
+      + '[data-message-author-role="user"], '
+      + '[data-testid*="user-message" i], '
+      + '[data-testid*="message-user" i]');
+    if (scoped.length) return scoped;
+    return document.querySelectorAll(
+      '[data-message-item="true"], '
+      + '[data-testid*="message" i]');
+  }
+  function nodeKey(el) {
+    if (!el || !el.getAttribute) return "";
+    return el.getAttribute("data-message-id")
+      || el.getAttribute("data-id") || el.id || "";
+  }
+  // Baseline = identity of the user nodes (and their stable
+  // keys) that already existed before this send. A delivered
+  // message is a node that is NOT in that baseline -- count
+  // growth is not used: a virtualised list unmounts old
+  // identical messages (count flat, delivered message read as
+  // undelivered -> duplicate resend) and an optimistic echo
+  // grows the count before the server has accepted anything.
+  function snapshotBaseline() {
+    var nodes = new Set();
+    var keys = new Set();
+    var items = userNodes();
+    for (var i = 0; i < items.length && i < 2000; i++) {
+      nodes.add(items[i]);
+      var key = nodeKey(items[i]);
+      if (key) keys.add(key);
+    }
+    return { nodes: nodes, keys: keys };
+  }
+  function isNewNode(el) {
+    var key = nodeKey(el);
+    // A stable key decides even when the virtual list recycles
+    // the same element for the new message, and a remounted
+    // old message (new element, old key) is not new.
+    if (key) return !pending.baselineKeys.has(key);
+    return !pending.baselineNodes.has(el);
+  }
+  function textMatches(nodeText) {
+    if (!nodeText) return false;
+    if (nodeText === pending.norm) return true;
+    // Node carries extra chrome after the message (time,
+    // edited marker): prefix match with NO length window --
+    // the old +300 window rejected long chrome and read a
+    // delivered message as undelivered.
+    if (nodeText.indexOf(pending.norm) === 0) return true;
+    // Truncated rendering of a long message.
+    var bare = nodeText.replace(/(…|\\.\\.\\.)$/, "").trim();
+    return bare.length >= 40
+      && pending.norm.indexOf(bare) === 0;
+  }
+  function newUserNodeVisible() {
+    var items = userNodes();
+    for (var i = 0; i < items.length && i < 2000; i++) {
+      var el = items[i];
+      if (inComposerArea(el)) continue;
+      if (!isNewNode(el)) continue;
+      if (textMatches(norm(el.textContent || ""))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // Assistant-activity elements (stop button / aria-busy).
+  // Aria-label coarse screen first: no innerText/layout read
+  // for the hundreds of unrelated buttons on the page.
+  function activityElements() {
+    var found = [];
+    var busy = document.querySelectorAll(
+      'main [aria-busy="true"]');
+    for (var i = 0; i < busy.length && i < 50; i++) {
+      found.push(busy[i]);
+    }
+    var labelled = document.querySelectorAll(
+      'button[aria-label], [role="button"][aria-label], '
+      + 'button[title], [role="button"][title]');
+    for (var j = 0; j < labelled.length && j < 500; j++) {
+      var hint = (labelled[j].getAttribute("aria-label")
+        || labelled[j].getAttribute("title") || "").trim();
+      if (/^(stop|stop generating|停止|停止生成)$/i
+            .test(hint)) found.push(labelled[j]);
+    }
+    if (!found.length) {
+      var buttons = document.querySelectorAll(
+        'button, [role="button"]');
+      for (var k = 0; k < buttons.length && k < 500; k++) {
+        var text = (buttons[k].textContent || "")
+          .replace(/\\s+/g, " ").trim();
+        if (text.length <= 20
+            && /^(stop|stop generating|停止|停止生成)$/i
+                 .test(text)) found.push(buttons[k]);
+      }
+    }
+    return found;
+  }
+  function snapshotActivity() {
+    var set = new Set();
+    var els = activityElements();
+    for (var i = 0; i < els.length; i++) set.add(els[i]);
+    return set;
+  }
+  // Only activity that was NOT already running at capture
+  // counts: a previous reply still generating (stop button
+  // already visible) says nothing about this send.
+  function activityNew() {
+    var els = activityElements();
+    for (var i = 0; i < els.length; i++) {
+      if (!pending.baselineActivity.has(els[i])
+          && isVisible(els[i])) return true;
+    }
+    return false;
+  }
+  function failureVisible() {
+    var nodes = document.querySelectorAll(
+      '[role="alert"], [role="status"], '
+      + '[class*="toast" i], [class*="banner" i], '
+      + '[class*="error" i]');
+    for (var i = 0; i < nodes.length && i < 200; i++) {
+      var text = norm(nodes[i].textContent || "");
+      if (!text || text.length > 300) continue;
+      if (!/(未确认送达|未送达|发送失败|未能发送|消息发送失败|not delivered|failed to send|message failed|couldn'?t send|could not send|send failed)/i
+            .test(text)) continue;
+      if (isVisible(nodes[i])) return true;
+    }
+    return false;
+  }
+  // Strong delivery signal only: the composer cleared (or was
+  // replaced by a new draft) AND a baseline-new user node
+  // carries the text; or the composer was seen empty AND
+  // generation activity started that was not running at
+  // capture. An explicit failure marker for this attempt
+  // overrides both -- the optimistic echo of a failed send
+  // must not read as delivered.
+  function isDelivered() {
+    if (!pending) return false;
+    if (pending.explicitFailure) return false;
+    if (pending.composerCleared && newUserNodeVisible()) {
+      return true;
+    }
+    return pending.composerEmptied && activityNew();
+  }
+  function currentURL() {
+    return location.pathname + location.search;
+  }
+  // A first send from a new-conversation route navigates to
+  // the created conversation (/new or / -> /chat/<id>); that
+  // jump must not drop the confirmation watch. A provisional
+  // (id-less) capture URL may rebind ONCE per attempt, within
+  // 30s, to the conversation URL it lands on. A capture on a
+  // real conversation URL never rebinds, so switching threads
+  // still drops the record.
+  function isProvisionalURL(url) {
+    var path = url.split("?")[0];
+    return path === "/" || path === "/new"
+      || path === "/chat" || path === "/chat/"
+      || path === "/chat/new";
+  }
+  function urlBound() {
+    if (!pending) return false;
+    var url = currentURL();
+    if (url === pending.url) return true;
+    if (pending.provisional && !pending.rebound
+        && Date.now() - pending.capturedAt < 30000
+        && !isProvisionalURL(url)) {
+      pending.url = url;
+      pending.rebound = true;
+      pending.provisional = false;
+      return true;
+    }
+    return false;
+  }
+  function clearPending() {
+    if (!pending) return;
+    if (pending.timer) clearInterval(pending.timer);
+    if (pending.autoTimer) clearTimeout(pending.autoTimer);
+    if (pending.buttonHost
+        && pending.buttonHost.parentElement) {
+      pending.buttonHost.remove();
+    }
+    pending = null;
+  }
+  function showButton(noteIndex) {
+    if (!pending) return;
+    hideButton();
+    var text = labels();
+    var host = document.createElement("div");
+    host.id = "ml-resend-host";
+    host.style.cssText = "position:fixed;left:50%;"
+      + "transform:translateX(-50%);"
+      + "bottom:calc(104px + env(safe-area-inset-bottom,0px));"
+      + "z-index:2147483647;display:flex;align-items:center;"
+      + "gap:8px;background:rgba(28,28,30,0.94);color:#fff;"
+      + "border-radius:999px;padding:8px 8px 8px 16px;"
+      + "font-size:14px;line-height:1.3;"
+      + "box-shadow:0 6px 24px rgba(0,0,0,0.35);"
+      + "max-width:92vw;";
+    var label = document.createElement("span");
+    label.textContent = noteIndex != null
+      ? text[noteIndex] : text[0];
+    host.appendChild(label);
+    var exhausted = pending.attempts >= MAX_RETRIES;
+    var button = document.createElement("button");
+    button.type = "button";
+    button.textContent = exhausted
+      ? text[4]
+      : text[1] + " (" + pending.attempts + "/"
+        + MAX_RETRIES + ")";
+    button.disabled = exhausted;
+    button.style.cssText = "background:#fff;color:#111;"
+      + "border:0;border-radius:999px;padding:7px 14px;"
+      + "font-size:14px;font-weight:600;"
+      + (exhausted ? "opacity:0.55;" : "");
+    button.addEventListener("click", function () {
+      retry(false);
+    });
+    host.appendChild(button);
+    var dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.textContent = "×";
+    dismiss.setAttribute("aria-label", "Dismiss");
+    dismiss.style.cssText = "background:transparent;"
+      + "color:#fff;border:0;font-size:18px;"
+      + "padding:2px 8px 2px 2px;";
+    dismiss.addEventListener("click", function () {
+      clearPending();
+    });
+    host.appendChild(dismiss);
+    document.body.appendChild(host);
+    pending.buttonHost = host;
+  }
+  function hideButton() {
+    if (pending && pending.buttonHost
+        && pending.buttonHost.parentElement) {
+      pending.buttonHost.remove();
+    }
+    if (pending) pending.buttonHost = null;
+    var stale = document.getElementById("ml-resend-host");
+    if (stale) stale.remove();
+  }
+  function scheduleAutoRetry() {
+    if (!pending) return;
+    if (pending.autoAttempts >= AUTO_MAX) return;
+    if (pending.attempts >= MAX_RETRIES) return;
+    if (pending.autoTimer) clearTimeout(pending.autoTimer);
+    // Backoff: first auto retry after 5s, second after 15s,
+    // and never sooner than MIN_INTERVAL after the last try.
+    var backoff = pending.autoAttempts === 0 ? 5000 : 15000;
+    var wait = Math.max(backoff,
+      pending.lastAttemptAt + MIN_INTERVAL_MS - Date.now());
+    pending.autoTimer = setTimeout(function () {
+      if (!pending) return;
+      pending.autoTimer = null;
+      // Page hidden when the retry comes due: do not drop it
+      // silently -- park it and run on return to visible
+      // (visibilitychange handler below).
+      if (document.visibilityState !== "visible") {
+        pending.autoRetryDue = true;
+        return;
+      }
+      retry(true);
+    }, wait);
+  }
+  function markFailed(explicit) {
+    if (!pending || pending.state === "failed") return;
+    pending.state = "failed";
+    if (explicit) pending.explicitFailure = true;
+    // Stop the 700ms full-DOM confirm scan once failed: the
+    // button (and any scheduled auto-retry) is the state now,
+    // and retry() re-checks delivery at the last moment. The
+    // scan used to run forever behind the button, janking
+    // typing in the next draft.
+    if (pending.timer) {
+      clearInterval(pending.timer);
+      pending.timer = null;
+    }
+    showButton(null);
+    // Auto-retry only on an explicit failure marker. A pure
+    // confirmation timeout may be a slow network with the
+    // original still in flight, so that path is manual-only
+    // (the button above) -- resending then could duplicate.
+    if (explicit) scheduleAutoRetry();
+  }
+  function updateComposerFlags(preReadDraft) {
+    var composer = composerEl();
+    if (!composer) return;
+    // preReadDraft (66): the confirm tick already read
+    // the composer once; innerText forces layout, so no
+    // caller may read it again in the same tick.
+    var draft = preReadDraft != null
+      ? preReadDraft : norm(composerText(composer));
+    if (!draft) {
+      pending.composerEmptied = true;
+      pending.composerCleared = true;
+    } else if (draft !== pending.norm) {
+      // A different draft means the sent text left the
+      // composer; only the new-node half of the strong
+      // signal may confirm from here, never activity alone.
+      pending.composerCleared = true;
+    }
+  }
+  function startConfirmWatch() {
+    if (!pending) return;
+    if (pending.timer) clearInterval(pending.timer);
+    var deadline = Date.now() + CONFIRM_MS;
+    var tick = 0;
+    pending.timer = setInterval(function () {
+      if (!pending) return;
+      tick++;
+      if (!urlBound()) {
+        // Conversation switched: this record belongs to the
+        // old thread (and, across accounts, to another web
+        // view's document entirely -- state is memory-only,
+        // never persisted or shared).
+        clearPending();
+        return;
+      }
+      // Hidden page: no DOM scans at all. The wall-clock
+      // deadline is re-evaluated on the first visible tick.
+      // Expired while hidden (66): a waiting record five
+      // minutes past its deadline is stale -- the send
+      // long since resolved one way or the other -- so
+      // clean it up instead of waking every 700ms in a
+      // hidden page forever. A failed record (button /
+      // parked auto-retry) is never expired here.
+      if (document.visibilityState !== "visible") {
+        if (pending.state === "waiting"
+            && Date.now() > deadline + 300000) {
+          clearPending();
+        }
+        return;
+      }
+      // Typing the next draft (or IME composition): scan at
+      // most every ~2.8s instead of every 700ms, so the
+      // confirm watch never janks the keyboard. The
+      // throttle decision reads NO text (66): a focused
+      // editable is enough to throttle; the old check read
+      // innerText twice per tick just to decide to skip.
+      // Delivery/failure detection still runs on every
+      // fourth tick, well inside the confirm deadline.
+      var ime = window.__mlIME;
+      if (ime && ime.composing) return;
+      var active = document.activeElement;
+      if (active && (active.isContentEditable
+            || active.tagName === "TEXTAREA"
+            || active.tagName === "INPUT")
+          && tick % 4 !== 0) return;
+      // One composer read per scan tick, reused for the
+      // flags and the exact-text check below (66).
+      var tickComposer = composerEl();
+      var tickDraft = tickComposer
+        ? norm(composerText(tickComposer)) : null;
+      updateComposerFlags(tickDraft);
+      // Failure marker FIRST, before any delivered check: an
+      // optimistic echo + spinner render ahead of the failure
+      // toast, and confirming on them dropped the resend.
+      // A marker already showing at capture (stale toast from
+      // an earlier send, or the previous attempt's) is not
+      // armed until it has cleared once.
+      var failed = failureVisible();
+      if (!failed) pending.failureArmed = true;
+      if (pending.state === "waiting" && failed
+          && pending.failureArmed) {
+        markFailed(true);
+        return;
+      }
+      if (isDelivered()) {
+        // Require the strong signal to persist across two
+        // ticks (~1.4s) with no failure marker, so a marker
+        // landing a beat after the optimistic echo still wins.
+        if (!pending.candidateSince) {
+          pending.candidateSince = Date.now();
+        } else if (Date.now() - pending.candidateSince
+                   >= 1400) {
+          clearPending();
+          return;
+        }
+      } else {
+        pending.candidateSince = 0;
+        // Composer still holds the exact text seconds after
+        // capture: the Enter/click never actually sent (Enter
+        // inserted a newline, send was blocked). The text is
+        // still in front of the user; drop the guard quietly
+        // instead of raising a false undelivered button.
+        if (!pending.composerCleared && tickComposer
+            && tickDraft === pending.norm
+            && Date.now() - pending.capturedAt > 4000) {
+          clearPending();
+          return;
+        }
+      }
+      if (pending.state === "waiting"
+          && Date.now() > deadline) {
+        if (pending.candidateSince) {
+          clearPending();
+        } else {
+          markFailed(false);
+        }
+      }
+    }, 700);
+  }
+  function findSendButton(composer) {
+    var scope = composer;
+    for (var up = 0; up < 8 && scope.parentElement; up++) {
+      scope = scope.parentElement;
+      var buttons = scope.querySelectorAll(
+        'button, [role="button"]');
+      for (var i = Math.min(buttons.length, 500) - 1;
+           i >= 0; i--) {
+        var button = buttons[i];
+        if (!/^(send|send message|submit|发送|发送消息)$/i
+              .test(labelOf(button))) continue;
+        if (!isVisible(button)) continue;
+        if (button.disabled
+            || button.getAttribute("aria-disabled")
+              === "true") continue;
+        return button;
+      }
+    }
+    return null;
+  }
+  function fillComposer(composer, text) {
+    composer.focus();
+    if (composer.tagName === "TEXTAREA"
+        || composer.tagName === "INPUT") {
+      var prototype = composer.tagName === "TEXTAREA"
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      var descriptor = Object.getOwnPropertyDescriptor(
+        prototype, "value");
+      if (descriptor && descriptor.set) {
+        descriptor.set.call(composer, text);
+      } else {
+        composer.value = text;
+      }
+      composer.dispatchEvent(
+        new Event("input", { bubbles: true }));
+      composer.dispatchEvent(
+        new Event("change", { bubbles: true }));
+    } else {
+      var selection = window.getSelection();
+      if (selection) {
+        var range = document.createRange();
+        range.selectNodeContents(composer);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      if (!document.execCommand("insertText", false, text)) {
+        composer.textContent = text;
+      }
+      composer.dispatchEvent(
+        new InputEvent("input", { bubbles: true }));
+    }
+    return norm(composerText(composer)) === norm(text);
+  }
+  function retry(isAuto) {
+    if (!pending || pending.retrying) return;
+    if (!urlBound()) {
+      clearPending();
+      return;
+    }
+    if (pending.attempts >= MAX_RETRIES) {
+      showButton(null);
+      return;
+    }
+    var wait = pending.lastAttemptAt + MIN_INTERVAL_MS
+      - Date.now();
+    if (wait > 0) {
+      if (isAuto) {
+        // Defer, never drop, an auto-retry that came due
+        // inside the minimum interval.
+        if (pending.autoTimer) {
+          clearTimeout(pending.autoTimer);
+        }
+        pending.autoTimer = setTimeout(function () {
+          if (!pending) return;
+          pending.autoTimer = null;
+          if (document.visibilityState !== "visible") {
+            pending.autoRetryDue = true;
+            return;
+          }
+          retry(true);
+        }, wait);
+      } else {
+        // Label index 2 is the wait wording ("please wait
+        // before retrying"), not "resending" -- nothing has
+        // been resent yet at this point.
+        showButton(2);
+        setTimeout(function () {
+          if (pending && pending.state === "failed") {
+            showButton(null);
+          }
+        }, wait);
+      }
+      return;
+    }
+    // Final anti-duplicate gate, checked at the last moment:
+    // if the message has landed since the failure marker,
+    // never send it again. (An explicit failure for this
+    // attempt overrides the optimistic echo inside
+    // isDelivered, so a genuinely failed send can resend.)
+    updateComposerFlags();
+    if (!pending.explicitFailure && failureVisible()) {
+      pending.explicitFailure = true;
+    }
+    if (isDelivered()) {
+      clearPending();
+      return;
+    }
+    var composer = composerEl();
+    if (!composer) {
+      if (!isAuto) showButton(null);
+      return;
+    }
+    var draft = norm(composerText(composer));
+    if (draft && draft !== pending.norm) {
+      // Never overwrite or piggyback on a new draft.
+      showButton(3);
+      return;
+    }
+    pending.retrying = true;
+    var record = pending;
+    var filled = draft === pending.norm
+      || fillComposer(composer, pending.text);
+    if (!filled) {
+      pending.retrying = false;
+      showButton(null);
+      return;
+    }
+    // The send button often stays disabled for a beat after
+    // a programmatic fill (framework state catching up);
+    // clicking immediately -- or giving up -- lost the
+    // retry. Poll briefly for an enabled button, re-checking
+    // the draft and delivery before the actual click.
+    var waitDeadline = Date.now() + 3000;
+    (function awaitSendButton() {
+      if (pending !== record) return;
+      var current = composerEl();
+      var sendButton = current
+        ? findSendButton(current) : null;
+      if (!sendButton && Date.now() < waitDeadline) {
+        setTimeout(awaitSendButton, 250);
+        return;
+      }
+      record.retrying = false;
+      if (!current || !sendButton) {
+        showButton(null);
+        return;
+      }
+      if (norm(composerText(current)) !== record.norm) {
+        showButton(3);
+        return;
+      }
+      if (isDelivered()) {
+        clearPending();
+        return;
+      }
+      if (isAuto) record.autoAttempts++;
+      record.attempts++;
+      record.lastAttemptAt = Date.now();
+      record.capturedAt = Date.now();
+      record.state = "waiting";
+      record.explicitFailure = false;
+      record.autoRetryDue = false;
+      record.candidateSince = 0;
+      record.composerCleared = false;
+      record.composerEmptied = false;
+      record.rebound = false;
+      record.provisional = isProvisionalURL(record.url);
+      // Fresh baseline for this attempt: the failed attempt's
+      // optimistic node is already in the DOM and must not
+      // confirm (or block) the retry.
+      var baseline = snapshotBaseline();
+      record.baselineNodes = baseline.nodes;
+      record.baselineKeys = baseline.keys;
+      record.baselineActivity = snapshotActivity();
+      record.failureArmed = !failureVisible();
+      hideButton();
+      // Our own click must not be captured as a fresh send.
+      suppressCaptureUntil = Date.now() + 1500;
+      sendButton.click();
+      startConfirmWatch();
+    })();
+  }
+  function captureSend() {
+    if (Date.now() < suppressCaptureUntil) return;
+    var ime = window.__mlIME;
+    if (ime && ime.composing) return;
+    var composer = composerEl();
+    if (!composer) return;
+    var text = composerText(composer);
+    var normText = norm(text);
+    if (!normText || normText.length > 50000) return;
+    // Workflow sends verify/retry in the native engine;
+    // never double-manage them here.
+    if (normText.indexOf("[ML-WORKFLOW]") > -1) return;
+    clearPending();
+    var baseline = snapshotBaseline();
+    pending = {
+      text: text,
+      norm: normText,
+      baselineNodes: baseline.nodes,
+      baselineKeys: baseline.keys,
+      baselineActivity: snapshotActivity(),
+      url: currentURL(),
+      provisional: isProvisionalURL(currentURL()),
+      rebound: false,
+      attempts: 0,
+      autoAttempts: 0,
+      lastAttemptAt: Date.now(),
+      capturedAt: Date.now(),
+      state: "waiting",
+      explicitFailure: false,
+      failureArmed: !failureVisible(),
+      composerCleared: false,
+      composerEmptied: false,
+      candidateSince: 0,
+      autoRetryDue: false,
+      retrying: false,
+      timer: null,
+      autoTimer: null,
+      buttonHost: null
+    };
+    startConfirmWatch();
+  }
+  // An auto-retry that came due while the page was hidden
+  // runs as soon as the page is visible again.
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState !== "visible") return;
+    if (pending && pending.autoRetryDue
+        && pending.state === "failed") {
+      pending.autoRetryDue = false;
+      retry(true);
+    }
+  });
+  document.addEventListener("click", function (event) {
+    var target = event.target;
+    if (!target || !target.closest) return;
+    if (target.closest("#ml-resend-host")) return;
+    var button = target.closest('button, [role="button"]');
+    if (!button) return;
+    // A disabled send button sends nothing; capturing it
+    // would raise a false undelivered button.
+    if (button.disabled
+        || button.getAttribute("aria-disabled") === "true") {
+      return;
+    }
+    if (!/^(send|send message|submit|发送|发送消息)$/i
+          .test(labelOf(button))) return;
+    captureSend();
+  }, true);
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Enter" || event.shiftKey
+        || event.isComposing) return;
+    var composer = composerEl();
+    if (!composer) return;
+    var active = document.activeElement;
+    if (active !== composer
+        && !(active && composer.contains(active))) return;
+    // Enter only sends when a send control is actually
+    // enabled; with a disabled send button it is a newline
+    // or a no-op, not a send to guard. (No send button found
+    // at all keeps the capture: some layouts send on Enter
+    // without rendering one. The watch also drops the record
+    // if the composer never clears.)
+    var scope = composer;
+    var sawSend = false;
+    var sawEnabled = false;
+    for (var up = 0; up < 8 && scope.parentElement
+         && !sawEnabled; up++) {
+      scope = scope.parentElement;
+      var buttons = scope.querySelectorAll(
+        'button, [role="button"]');
+      for (var i = 0; i < buttons.length && i < 500; i++) {
+        if (!/^(send|send message|submit|发送|发送消息)$/i
+              .test(labelOf(buttons[i]))) continue;
+        sawSend = true;
+        if (!buttons[i].disabled
+            && buttons[i].getAttribute("aria-disabled")
+              !== "true") sawEnabled = true;
+      }
+    }
+    if (sawSend && !sawEnabled) return;
+    captureSend();
+  }, true);
+})();
+        """
+    }
 
     /// Auto-approve: watches the current page for Muse permission
     /// approval cards and taps allow-type buttons, risk-tiered by
@@ -2047,6 +3120,87 @@ enum InjectedScripts {
 
     // MARK: - Identity probe (clean-room)
 
+    /// Shared identity-cleaning fragment (63): the one copy of
+    /// cleanEmail / cleanPhone / identityFromValue plus the
+    /// bounded JSON walk, interpolated into every identity
+    /// script below (the diagnostic gets it via
+    /// identityExtendedProbeHelperScript). walkJSON takes the
+    /// caller's key predicate: each probe keeps its own
+    /// KEY_HINT / KEY_SKIP, deliberately not unified -- the
+    /// anchored embedded-JSON hint and the loose API hint
+    /// (with its skip list and "sub") are different policies.
+    private static let identityCleanHelperScript = """
+    var cleanEmail = (function () {
+      var EMAIL_FULL = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/;
+      var BAD_LOCAL = {
+        "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
+        "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
+        "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
+        "legal": 1, "security": 1, "notifications": 1,
+        "notification": 1, "mailer-daemon": 1
+      };
+      var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
+      return function (value) {
+        if (typeof value !== "string") return null;
+        var text = value.trim();
+        if (text.length < 5 || text.length > 128) return null;
+        if (!EMAIL_FULL.test(text)) return null;
+        var at = text.lastIndexOf("@");
+        var local = text.substring(0, at);
+        var domain = text.substring(at + 1).toLowerCase();
+        if (BAD_LOCAL[local.toLowerCase()]) return null;
+        if (BAD_DOMAIN.test(domain)) return null;
+        if (domain.indexOf("example") !== -1) return null;
+        return local + "@" + domain;
+      };
+    })();
+    function cleanPhone(value) {
+      if (typeof value !== "string") return null;
+      var text = value.trim().replace(/[\\s().-]/g, "");
+      if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
+        return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
+      }
+      if (/^\\+\\d{8,15}$/.test(text)) return text;
+      return null;
+    }
+    function identityFromValue(value) {
+      var email = cleanEmail(value);
+      if (email) return { identity: email, kind: "email" };
+      var phone = cleanPhone(value);
+      if (phone) return { identity: phone, kind: "phone" };
+      return null;
+    }
+    function walkJSON(root, acceptKey) {
+      var budget = 20000;
+      var stack = [{ value: root, depth: 0 }];
+      while (stack.length > 0 && budget > 0) {
+        var item = stack.pop();
+        budget -= 1;
+        var value = item.value;
+        if (!value || typeof value !== "object" || item.depth > 12) continue;
+        if (Array.isArray(value)) {
+          for (var i = value.length - 1; i >= 0; i--) {
+            stack.push({ value: value[i], depth: item.depth + 1 });
+          }
+          continue;
+        }
+        var keys = Object.keys(value);
+        for (var k = 0; k < keys.length && k < 1000; k++) {
+          var key = keys[k];
+          var child = value[key];
+          if (typeof child === "string" && acceptKey(key)) {
+            var found = identityFromValue(child);
+            if (found) return found;
+          }
+          if (child && typeof child === "object") {
+            stack.push({ value: child, depth: item.depth + 1 });
+          }
+        }
+      }
+      return null;
+    }
+    """
+
     /// Detects the signed-in account's registered email / phone number
     /// so the UI can show it instead of the default account name.
     /// Page-side sources in priority order (native cookie scan and
@@ -2067,81 +3221,12 @@ enum InjectedScripts {
       try {
         if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "{}";
 
-        var EMAIL_FULL = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/;
         var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
-        var BAD_LOCAL = {
-          "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
-          "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
-          "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
-          "legal": 1, "security": 1, "notifications": 1,
-          "notification": 1, "mailer-daemon": 1
-        };
-        var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
-
-        function cleanEmail(value) {
-          if (typeof value !== "string") return null;
-          var text = value.trim();
-          if (text.length < 5 || text.length > 128) return null;
-          if (!EMAIL_FULL.test(text)) return null;
-          var at = text.lastIndexOf("@");
-          var local = text.substring(0, at);
-          var domain = text.substring(at + 1).toLowerCase();
-          if (BAD_LOCAL[local.toLowerCase()]) return null;
-          if (BAD_DOMAIN.test(domain)) return null;
-          if (domain.indexOf("example") !== -1) return null;
-          return local + "@" + domain;
-        }
-
-        function cleanPhone(value) {
-          if (typeof value !== "string") return null;
-          var text = value.trim().replace(/[\\s().-]/g, "");
-          if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
-            return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
-          }
-          if (/^\\+\\d{8,15}$/.test(text)) return text;
-          return null;
-        }
-
-        function identityFromValue(value) {
-          var email = cleanEmail(value);
-          if (email) return { identity: email, kind: "email" };
-          var phone = cleanPhone(value);
-          if (phone) return { identity: phone, kind: "phone" };
-          return null;
-        }
+        \(identityCleanHelperScript)
 
         // Walk parsed JSON looking at identity-shaped keys only, so
         // conversation content embedded in the page is never harvested.
         var KEY_HINT = /^(e-?mail(_?address)?|mail|phone(_?number)?|mobile(_?number)?|telephone|tel|account|user_?name|login|identifier)$/i;
-        function walkJSON(root) {
-          var budget = 20000;
-          var stack = [{ value: root, depth: 0 }];
-          while (stack.length > 0 && budget > 0) {
-            var item = stack.pop();
-            budget -= 1;
-            var value = item.value;
-            if (!value || typeof value !== "object" || item.depth > 12) continue;
-            if (Array.isArray(value)) {
-              for (var i = value.length - 1; i >= 0; i--) {
-                stack.push({ value: value[i], depth: item.depth + 1 });
-              }
-              continue;
-            }
-            var keys = Object.keys(value);
-            for (var k = 0; k < keys.length && k < 1000; k++) {
-              var key = keys[k];
-              var child = value[key];
-              if (typeof child === "string" && KEY_HINT.test(key)) {
-                var found = identityFromValue(child);
-                if (found) return found;
-              }
-              if (child && typeof child === "object") {
-                stack.push({ value: child, depth: item.depth + 1 });
-              }
-            }
-          }
-          return null;
-        }
 
         // 1) Embedded page JSON.
         try {
@@ -2152,7 +3237,9 @@ enum InjectedScripts {
             var raw = scripts[s].textContent || "";
             if (!raw || raw.length > 2000000) continue;
             try {
-              var hit = walkJSON(JSON.parse(raw));
+              var hit = walkJSON(JSON.parse(raw), function (key) {
+                return KEY_HINT.test(key);
+              });
               if (hit) return done(hit.identity, hit.kind, "embedded");
             } catch (e) {}
           }
@@ -2184,7 +3271,9 @@ enum InjectedScripts {
                 if (directPhone) return done(directPhone, "phone", "storage");
               }
               try {
-                var hit2 = walkJSON(JSON.parse(value));
+                var hit2 = walkJSON(JSON.parse(value), function (key) {
+                  return KEY_HINT.test(key);
+                });
                 if (hit2) return done(hit2.identity, hit2.kind, "storage");
               } catch (e) {}
             }
@@ -2331,50 +3420,20 @@ enum InjectedScripts {
     /// Shared page-side helpers for the settings-page fetch route,
     /// the IndexedDB route, and diagnostics. Kept as one clean-room
     /// script fragment so the probe and the diagnostic report scan
-    /// exactly the same way. All names are `ml`-prefixed to avoid
-    /// colliding with the diagnostic script's own helpers when this
-    /// fragment is interpolated into it. Defines:
+    /// exactly the same way. The `ml`-prefixed names alias the
+    /// shared identityCleanHelperScript cleaners (63); the
+    /// diagnostic script takes cleanEmail / cleanPhone /
+    /// identityFromValue / walkJSON from this same fragment
+    /// instead of carrying a second copy. Defines:
     /// - `mlFetchSettingsPages()` -> {identity, kind, pages[]}
     /// - `mlScanIndexedDB()` -> {identity, kind, databases[], sampled}
     /// Neither ever returns cookie values, tokens, or record
     /// contents beyond a matched identity candidate.
     private static let identityExtendedProbeHelperScript = """
-    function mlCleanEmail(value) {
-      if (typeof value !== "string") return null;
-      var text = value.trim();
-      if (text.length < 5 || text.length > 128) return null;
-      if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(text)) return null;
-      var at = text.lastIndexOf("@");
-      var local = text.substring(0, at);
-      var domain = text.substring(at + 1).toLowerCase();
-      var badLocal = {
-        "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
-        "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
-        "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
-        "legal": 1, "security": 1, "notifications": 1,
-        "notification": 1, "mailer-daemon": 1
-      };
-      if (badLocal[local.toLowerCase()]) return null;
-      if (/(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i.test(domain)) return null;
-      if (domain.indexOf("example") !== -1) return null;
-      return local + "@" + domain;
-    }
-    function mlCleanPhone(value) {
-      if (typeof value !== "string") return null;
-      var text = value.trim().replace(/[\\s().-]/g, "");
-      if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
-        return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
-      }
-      if (/^\\+\\d{8,15}$/.test(text)) return text;
-      return null;
-    }
-    function mlIdentityFromValue(value) {
-      var email = mlCleanEmail(value);
-      if (email) return { identity: email, kind: "email" };
-      var phone = mlCleanPhone(value);
-      if (phone) return { identity: phone, kind: "phone" };
-      return null;
-    }
+    \(identityCleanHelperScript)
+    var mlCleanEmail = cleanEmail;
+    var mlCleanPhone = cleanPhone;
+    var mlIdentityFromValue = identityFromValue;
     function mlNewTextSink() {
       return {
         emailHits: 0, phoneHits: 0, hints: [],
@@ -2800,76 +3859,9 @@ enum InjectedScripts {
     /// JSON string shape as identityProbeScript.
     static let identityFetchProbeScript = """
     if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "{}";
-    var EMAIL_FULL = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/;
-    var BAD_LOCAL = {
-      "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
-      "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
-      "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
-      "legal": 1, "security": 1, "notifications": 1,
-      "notification": 1, "mailer-daemon": 1
-    };
-    var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
-    function cleanEmail(value) {
-      if (typeof value !== "string") return null;
-      var text = value.trim();
-      if (text.length < 5 || text.length > 128) return null;
-      if (!EMAIL_FULL.test(text)) return null;
-      var at = text.lastIndexOf("@");
-      var local = text.substring(0, at);
-      var domain = text.substring(at + 1).toLowerCase();
-      if (BAD_LOCAL[local.toLowerCase()]) return null;
-      if (BAD_DOMAIN.test(domain)) return null;
-      if (domain.indexOf("example") !== -1) return null;
-      return local + "@" + domain;
-    }
-    function cleanPhone(value) {
-      if (typeof value !== "string") return null;
-      var text = value.trim().replace(/[\\s().-]/g, "");
-      if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
-        return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
-      }
-      if (/^\\+\\d{8,15}$/.test(text)) return text;
-      return null;
-    }
-    function identityFromValue(value) {
-      var email = cleanEmail(value);
-      if (email) return { identity: email, kind: "email" };
-      var phone = cleanPhone(value);
-      if (phone) return { identity: phone, kind: "phone" };
-      return null;
-    }
+    \(identityCleanHelperScript)
     var KEY_HINT = /(e-?mail|phone|mobile|telephone|user_?name|login|account|identifier)/i;
     var KEY_SKIP = /(verified|count|token|password|secret|uuid|_id$|^id$)/i;
-    function walkJSON(root) {
-      var budget = 20000;
-      var stack = [{ value: root, depth: 0 }];
-      while (stack.length > 0 && budget > 0) {
-        var item = stack.pop();
-        budget -= 1;
-        var value = item.value;
-        if (!value || typeof value !== "object" || item.depth > 12) continue;
-        if (Array.isArray(value)) {
-          for (var i = value.length - 1; i >= 0; i--) {
-            stack.push({ value: value[i], depth: item.depth + 1 });
-          }
-          continue;
-        }
-        var keys = Object.keys(value);
-        for (var k = 0; k < keys.length && k < 1000; k++) {
-          var key = keys[k];
-          var child = value[key];
-          if (typeof child === "string" && !KEY_SKIP.test(key)
-              && (KEY_HINT.test(key) || key === "sub")) {
-            var found = identityFromValue(child);
-            if (found) return found;
-          }
-          if (child && typeof child === "object") {
-            stack.push({ value: child, depth: item.depth + 1 });
-          }
-        }
-      }
-      return null;
-    }
     var endpoints = [
       "/api/auth/session", "/api/session", "/api/me", "/api/user",
       "/api/account", "/api/profile", "/api/auth/me", "/api/users/me",
@@ -2901,7 +3893,10 @@ enum InjectedScripts {
         if (contentType.indexOf("json") === -1) continue;
         var text = await response.text();
         if (!text || text.length > 200000) continue;
-        var hit = walkJSON(JSON.parse(text));
+        var hit = walkJSON(JSON.parse(text), function (key) {
+        return !KEY_SKIP.test(key)
+          && (KEY_HINT.test(key) || key === "sub");
+      });
         if (hit) {
           return JSON.stringify({
             identity: hit.identity, kind: hit.kind, source: "api"
@@ -2996,39 +3991,10 @@ enum InjectedScripts {
 
         var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
         var PHONE_SCAN = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
-        var BAD_LOCAL = {
-          "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
-          "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
-          "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
-          "legal": 1, "security": 1, "notifications": 1,
-          "notification": 1, "mailer-daemon": 1
-        };
-        var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
         var CONTEXT = /(e-?mail|meta account|accounts? cent(er|re)|profile|account|邮箱|账号|帐户|账户|个人资料|个人主页)/i;
         var STRONG_KEY = /\\\\?"(e-?mail(_?address)?|phone(_?number)?|mobile(_?number)?|telephone|user_?name|login|account|identifier)\\\\?"\\s*[:=]\\s*\\\\?"?\\s*$/i;
 
-        function cleanEmail(value) {
-          if (typeof value !== "string") return null;
-          var text = value.trim();
-          if (text.length < 5 || text.length > 128) return null;
-          if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(text)) return null;
-          var at = text.lastIndexOf("@");
-          var local = text.substring(0, at);
-          var domain = text.substring(at + 1).toLowerCase();
-          if (BAD_LOCAL[local.toLowerCase()]) return null;
-          if (BAD_DOMAIN.test(domain)) return null;
-          if (domain.indexOf("example") !== -1) return null;
-          return local + "@" + domain;
-        }
-        function cleanPhone(value) {
-          if (typeof value !== "string") return null;
-          var text = value.trim().replace(/[\\s().-]/g, "");
-          if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
-            return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
-          }
-          if (/^\\+\\d{8,15}$/.test(text)) return text;
-          return null;
-        }
+        \(identityCleanHelperScript)
 
         var candidates = {};
         var candidateOrder = [];
@@ -3319,42 +4285,12 @@ enum InjectedScripts {
 
         var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
         var PHONE_SCAN = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
-        var BAD_LOCAL = {
-          "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
-          "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
-          "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
-          "legal": 1, "security": 1, "notifications": 1,
-          "notification": 1, "mailer-daemon": 1
-        };
-        var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
         var CONTEXT_HINT = /(e-?mail|phone|mobile|telephone|user|account|profile|viewer|identity|login)/i;
         // Key-like prefix right before the value, plain or escaped
         // JSON: "email":  or \\"email\\":  (and phone/user/...).
         var STRONG_KEY = /\\\\?"(e-?mail(_?address)?|phone(_?number)?|mobile(_?number)?|telephone|user_?name|login|account|identifier)\\\\?"\\s*[:=]\\s*\\\\?"?\\s*$/i;
 
-        function cleanEmail(value) {
-          if (typeof value !== "string") return null;
-          var text = value.trim();
-          if (text.length < 5 || text.length > 128) return null;
-          if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(text)) return null;
-          var at = text.lastIndexOf("@");
-          var local = text.substring(0, at);
-          var domain = text.substring(at + 1).toLowerCase();
-          if (BAD_LOCAL[local.toLowerCase()]) return null;
-          if (BAD_DOMAIN.test(domain)) return null;
-          if (domain.indexOf("example") !== -1) return null;
-          return local + "@" + domain;
-        }
-
-        function cleanPhone(value) {
-          if (typeof value !== "string") return null;
-          var text = value.trim().replace(/[\\s().-]/g, "");
-          if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
-            return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
-          }
-          if (/^\\+\\d{8,15}$/.test(text)) return text;
-          return null;
-        }
+        \(identityCleanHelperScript)
 
         var candidates = {};
         var candidateOrder = [];
@@ -3518,76 +4454,13 @@ enum InjectedScripts {
 
     var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
     var PHONE_SCAN = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
-    var BAD_LOCAL = {
-      "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
-      "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
-      "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
-      "legal": 1, "security": 1, "notifications": 1,
-      "notification": 1, "mailer-daemon": 1
-    };
-    var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
     var CONTEXT_HINT = /(e-?mail|phone|mobile|telephone|user|account|profile|viewer|identity|login)/i;
     var STRONG_KEY = /\\\\?"(e-?mail(_?address)?|phone(_?number)?|mobile(_?number)?|telephone|user_?name|login|account|identifier)\\\\?"\\s*[:=]\\s*\\\\?"?\\s*$/i;
 
-    function cleanEmail(value) {
-      if (typeof value !== "string") return null;
-      var text = value.trim();
-      if (text.length < 5 || text.length > 128) return null;
-      if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(text)) return null;
-      var at = text.lastIndexOf("@");
-      var local = text.substring(0, at);
-      var domain = text.substring(at + 1).toLowerCase();
-      if (BAD_LOCAL[local.toLowerCase()]) return null;
-      if (BAD_DOMAIN.test(domain)) return null;
-      if (domain.indexOf("example") !== -1) return null;
-      return local + "@" + domain;
-    }
-    function cleanPhone(value) {
-      if (typeof value !== "string") return null;
-      var text = value.trim().replace(/[\\s().-]/g, "");
-      if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
-        return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
-      }
-      if (/^\\+\\d{8,15}$/.test(text)) return text;
-      return null;
-    }
-    function identityFromValue(value) {
-      var email = cleanEmail(value);
-      if (email) return { identity: email, kind: "email" };
-      var phone = cleanPhone(value);
-      if (phone) return { identity: phone, kind: "phone" };
-      return null;
-    }
+    // cleanEmail / cleanPhone / identityFromValue / walkJSON
+    // come from identityExtendedProbeHelperScript above (63:
+    // the diagnostic's duplicate copies are deleted).
     var KEY_HINT = /^(e-?mail(_?address)?|mail|phone(_?number)?|mobile(_?number)?|telephone|tel|account|user_?name|login|identifier)$/i;
-    function walkJSON(root) {
-      var budget = 20000;
-      var stack = [{ value: root, depth: 0 }];
-      while (stack.length > 0 && budget > 0) {
-        var item = stack.pop();
-        budget -= 1;
-        var value = item.value;
-        if (!value || typeof value !== "object" || item.depth > 12) continue;
-        if (Array.isArray(value)) {
-          for (var i = value.length - 1; i >= 0; i--) {
-            stack.push({ value: value[i], depth: item.depth + 1 });
-          }
-          continue;
-        }
-        var keys = Object.keys(value);
-        for (var k = 0; k < keys.length && k < 1000; k++) {
-          var key = keys[k];
-          var child = value[key];
-          if (typeof child === "string" && KEY_HINT.test(key)) {
-            var found = identityFromValue(child);
-            if (found) return found;
-          }
-          if (child && typeof child === "object") {
-            stack.push({ value: child, depth: item.depth + 1 });
-          }
-        }
-      }
-      return null;
-    }
 
     // Scan one text blob for identity patterns, recording hit
     // counts, nearby hint words and deduped candidates into `sink`.
@@ -3671,7 +4544,9 @@ enum InjectedScripts {
           }
           if (!report.storageIdentity) {
             try {
-              var hit = walkJSON(JSON.parse(value));
+              var hit = walkJSON(JSON.parse(value), function (key) {
+            return KEY_HINT.test(key);
+          });
               if (hit) report.storageIdentity = hit.identity;
             } catch (e) {}
           }
@@ -3699,7 +4574,9 @@ enum InjectedScripts {
         var rawJson = jsonScripts[s].textContent || "";
         if (!rawJson || rawJson.length > 2000000) continue;
         try {
-          var embeddedHit = walkJSON(JSON.parse(rawJson));
+          var embeddedHit = walkJSON(JSON.parse(rawJson), function (key) {
+            return KEY_HINT.test(key);
+          });
           if (embeddedHit) {
             report.embeddedIdentity = embeddedHit.identity;
             break;
@@ -3826,7 +4703,9 @@ enum InjectedScripts {
                   && !Array.isArray(parsed)) {
                 entry.keys = Object.keys(parsed).slice(0, 40);
               }
-              var apiHit = walkJSON(parsed);
+              var apiHit = walkJSON(parsed, function (key) {
+                return KEY_HINT.test(key);
+              });
               if (apiHit) entry.identity = apiHit.identity;
             } catch (err) {}
           }
@@ -4283,7 +5162,100 @@ enum InjectedScripts {
           }
         } catch (e) {}
         function clean(text, cap) {
-          return (text || "").replace(/\\u00a0/g, " ").trim().substring(0, cap);
+          var value = text || "";
+          // Slice before replace/trim (66): a huge node
+          // used to be copied twice at full length just to
+          // keep a capped head. Slack covers leading
+          // whitespace the trim then removes.
+          if (value.length > cap + 8192) {
+            value = value.substring(0, cap + 8192);
+          }
+          return value.replace(/\\u00a0/g, " ").trim().substring(0, cap);
+        }
+        // Bounded text walk (66, textHead pattern): reading
+        // textContent materialises a node's whole subtree
+        // text; this snapshot runs every ~3s over every
+        // candidate. Walk text nodes instead, accumulating
+        // at most `cap` chars from at most `maxNodes`
+        // nodes. Node values are existing strings, sliced
+        // before any concatenation.
+        function textWalk(el, cap, maxNodes) {
+          var out = "";
+          var walker = document.createTreeWalker(
+            el, NodeFilter.SHOW_TEXT
+          );
+          var visited = 0;
+          var current;
+          while ((current = walker.nextNode()) !== null
+                 && visited < maxNodes && out.length < cap) {
+            visited += 1;
+            out += (current.nodeValue || "")
+              .substring(0, cap - out.length);
+          }
+          return out;
+        }
+        // Candidate判空 without trim-copying full text:
+        // stop at the second non-whitespace character.
+        function hasSubstantialText(el) {
+          var walker = document.createTreeWalker(
+            el, NodeFilter.SHOW_TEXT
+          );
+          var found = 0;
+          var visited = 0;
+          var current;
+          while ((current = walker.nextNode()) !== null
+                 && visited < 1000) {
+            visited += 1;
+            var chunk = (current.nodeValue || "")
+              .substring(0, 8192);
+            var matches = chunk.match(/\\S/g);
+            if (matches) {
+              found += matches.length;
+              if (found >= 2) return true;
+            }
+          }
+          return false;
+        }
+        // Marker search without materialising textContent:
+        // indexOf on each existing node string, plus a
+        // 12-char tail overlap for a marker split across
+        // text nodes.
+        function containsMarker(el) {
+          var marker = "[ML-WORKFLOW]";
+          var walker = document.createTreeWalker(
+            el, NodeFilter.SHOW_TEXT
+          );
+          var tail = "";
+          var visited = 0;
+          var current;
+          while ((current = walker.nextNode()) !== null
+                 && visited < 20000) {
+            visited += 1;
+            var chunk = current.nodeValue || "";
+            if (chunk.indexOf(marker) > -1) return true;
+            if (tail
+                && (tail + chunk.substring(0, 12))
+                     .indexOf(marker) > -1) {
+              return true;
+            }
+            tail = chunk.length >= 12
+              ? chunk.substring(chunk.length - 12)
+              : (tail + chunk).slice(-12);
+          }
+          return false;
+        }
+        // Trimmed length without a trimmed copy: scan the
+        // existing string's ends for non-whitespace.
+        function trimmedLength(value) {
+          var start = 0;
+          var end = value.length;
+          while (start < end && /\\s/.test(value[start])) {
+            start += 1;
+          }
+          while (end > start && /\\s/.test(value[end - 1])) {
+            end -= 1;
+          }
+          return end - start;
         }
         function inExcludedArea(el) {
           var node = el;
@@ -4303,7 +5275,8 @@ enum InjectedScripts {
         // innerText (forced layout) of EVERY message node, capped
         // at 80k chars each, just to keep the last one. Only the
         // last candidate's text is read below; counting and the
-        // marker search use textContent (no layout) and stop at
+        // marker search use bounded text-node walks (66, no
+        // full textContent materialisation) and stop at
         // the marker, which sits near the end of the thread.
         function candidates(nodes) {
           var nodeSet = new Set();
@@ -4323,7 +5296,7 @@ enum InjectedScripts {
           for (var i = 0; i < nodes.length && i < 2000; i++) {
             var el = nodes[i];
             if (wraps.has(el) || inExcludedArea(el)) continue;
-            if ((el.textContent || "").trim().length < 2) continue;
+            if (!hasSubstantialText(el)) continue;
             out.push(el);
           }
           return out;
@@ -4334,7 +5307,7 @@ enum InjectedScripts {
         // nodes, not the whole thread.
         function markerIndex(els) {
           for (var m = Math.min(els.length, 2000) - 1; m >= 0; m--) {
-            if ((els[m].textContent || "").indexOf("[ML-WORKFLOW]") > -1) {
+            if (containsMarker(els[m])) {
               return m;
             }
           }
@@ -4353,8 +5326,7 @@ enum InjectedScripts {
             '[data-message-item="true"], [data-testid*="message" i]');
           var lastMarker = null;
           for (var k = Math.min(markerEls.length, 500) - 1; k >= 0; k--) {
-            if ((markerEls[k].textContent || "")
-                  .indexOf("[ML-WORKFLOW]") > -1) {
+            if (containsMarker(markerEls[k])) {
               lastMarker = markerEls[k];
               break;
             }
@@ -4398,9 +5370,13 @@ enum InjectedScripts {
         var codes = document.querySelectorAll('pre code, pre');
         for (var c = Math.min(codes.length, 200) - 1; c >= 0; c--) {
           if (inExcludedArea(codes[c])) continue;
-          // textContent, not innerText: <pre> preserves its
-          // formatting either way, without forcing layout.
-          var codeText = clean(codes[c].textContent || "", 80000);
+          // Bounded walk, not textContent (66): a huge
+          // code block was materialised whole per snapshot
+          // just to cap at 80k. Walk order is textContent
+          // order; <pre> formatting is preserved either way.
+          var codeText = clean(
+            textWalk(codes[c], 88000, 20000), 80000
+          );
           if (codeText.indexOf("{") > -1 || codeText.indexOf("[") > -1) {
             result.lastCodeText = codeText;
             break;
@@ -4410,10 +5386,17 @@ enum InjectedScripts {
           'textarea, [contenteditable="true"], [role="textbox"]'
         );
         if (composer) {
-          var value = composer.tagName === "TEXTAREA" || composer.tagName === "INPUT"
-            ? (composer.value || "")
-            : (composer.textContent || "");
-          result.composerLength = value.trim().length;
+          // No full-text materialisation / trim copy (66):
+          // textarea value is scanned in place; a
+          // contenteditable is walked with a cap (the
+          // native side only distinguishes empty vs not).
+          result.composerLength =
+            composer.tagName === "TEXTAREA"
+              || composer.tagName === "INPUT"
+              ? trimmedLength(composer.value || "")
+              : trimmedLength(
+                  textWalk(composer, 100000, 20000)
+                );
         }
       } catch (e) {
         // Distinguishable failure, not an empty page: discard any

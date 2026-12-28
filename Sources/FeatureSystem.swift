@@ -1,4 +1,4 @@
-// FeatureSystem.swift — cold-start snapshot, rule lists, appearance, request governor, App Intents, share inbox.
+// FeatureSystem.swift — cold-start snapshot, rule lists, density, request governor, App Intents, share inbox.
 
 import AppIntents
 import CryptoKit
@@ -250,9 +250,14 @@ enum ColdStartPreconnect {
         didRun = true
         for host in ["muse.ai"] {
             let parameters = NWParameters.tls
-            // Metered / Low Data Mode links: the warm-up is
-            // an optimisation, never worth metered bytes.
-            parameters.prohibitExpensivePaths = true
+            // Cellular (expensive) paths are allowed (67):
+            // the warm-up is one SNI handshake with no HTTP
+            // payload, and skipping it on cellular left the
+            // first navigation/download paying the cold DNS +
+            // radio wake-up that read as "downloads only work
+            // on Wi-Fi". Low Data Mode (constrained) is still
+            // respected: the user explicitly asked the system
+            // to defer optional traffic there.
             parameters.prohibitConstrainedPaths = true
             let connection = NWConnection(
                 host: NWEndpoint.Host(host),
@@ -382,7 +387,7 @@ enum AvatarImagePredecoder {
                 of: (UUID, UIImage?).self
             ) { group in
                 for entry in batch {
-                    group.addTask(priority: .userInitiated) {
+                    group.addTask(priority: .utility) {
                         guard let fileName = entry.avatarImageFileName
                         else { return (entry.id, nil) }
                         return (entry.id, decode(
@@ -1066,70 +1071,12 @@ enum ContentRuleListError: Error {
     case compileFailed
 }
 
-// MARK: - B4 Appearance: four themes + accent + density
-
-/// Four appearance themes. Extends the existing three-mode
-/// ThemeMode with pure black (dark scheme + true-black surfaces
-/// for OLED). `themeMode` bridges back for code that still reads
-/// AccountStore.themeMode.
-enum AppearanceTheme: String, Codable, CaseIterable, Equatable {
-    case system
-    case light
-    case dark
-    case pureBlack
-
-    var themeMode: ThemeMode {
-        switch self {
-        case .system: return .system
-        case .light: return .light
-        case .dark, .pureBlack: return .dark
-        }
-    }
-
-    init(themeMode: ThemeMode) {
-        switch themeMode {
-        case .system: self = .system
-        case .light: self = .light
-        case .dark: self = .dark
-        }
-    }
-
-    /// Value for SwiftUI's preferredColorScheme (nil = follow OS).
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark, .pureBlack: return .dark
-        }
-    }
-
-    func isDark(systemScheme: ColorScheme) -> Bool {
-        switch self {
-        case .system: return systemScheme == .dark
-        case .light: return false
-        case .dark, .pureBlack: return true
-        }
-    }
-
-    /// Page/app background. Pure black is the only theme that
-    /// overrides the system background colour.
-    func backgroundColor(systemScheme: ColorScheme) -> Color {
-        if self == .pureBlack { return .black }
-        return Color(uiColor: .systemBackground)
-    }
-
-    var localizationKey: String {
-        switch self {
-        case .system: return "feature_theme_system"
-        case .light: return "feature_theme_light"
-        case .dark: return "feature_theme_dark"
-        case .pureBlack: return "feature_theme_pure_black"
-        }
-    }
-}
+// MARK: - Typography density (theme follows the system)
 
 /// Typography / layout density preference. Persisted and
 /// pickable in Settings; no view consumes metrics from it.
+/// Light/dark appearance always follows the system colour
+/// scheme -- there is no in-app appearance choice.
 enum TypographyDensity: String, Codable, CaseIterable, Equatable {
     case compact
     case regular
@@ -1144,71 +1091,31 @@ enum TypographyDensity: String, Codable, CaseIterable, Equatable {
     }
 }
 
-/// B4 model. Persisted as JSON in UserDefaults and importable /
-/// exportable as the same JSON. Decoding is tolerant: unknown keys
-/// are ignored and missing/invalid fields fall back to defaults,
-/// so a file from a newer build never bricks appearance settings.
-/// The one hard failure is a non-object / non-JSON payload.
+/// Density-only settings. Persisted as JSON in UserDefaults.
+/// Decoding is tolerant: unknown keys (including legacy appearance
+/// keys written by older builds) are ignored, so upgrading
+/// never bricks the stored density.
 struct AppearanceSettings: Codable, Equatable {
     static let currentVersion = 1
-    static let defaultAccentHex = "2563EB"
-    /// Accent presets: the account palette, reused so theme colour
-    /// and account colours speak the same language.
-    static let accentPresets = AccountPalette.colors
-
     var version: Int
-    var theme: AppearanceTheme
-    /// Six-digit hex, no leading '#', uppercase.
-    var accentColorHex: String
     var density: TypographyDensity
 
-    init(
-        theme: AppearanceTheme = .system,
-        accentColorHex: String = AppearanceSettings.defaultAccentHex,
-        density: TypographyDensity = .regular
-    ) {
+    init(density: TypographyDensity = .regular) {
         version = Self.currentVersion
-        self.theme = theme
-        self.accentColorHex = Self.sanitizedHex(accentColorHex)
-            ?? Self.defaultAccentHex
         self.density = density
-    }
-
-    var accentColor: Color { Color(hex: accentColorHex) }
-
-    /// Normalise "#rrggbb" / "rrggbb" to uppercase RRGGBB, or nil
-    /// if it is not exactly six hex digits.
-    static func sanitizedHex(_ raw: String) -> String? {
-        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.hasPrefix("#") { value.removeFirst() }
-        guard value.count == 6,
-              value.allSatisfy({ $0.isHexDigit }) else { return nil }
-        return value.uppercased()
     }
 
     mutating func sanitize() {
         version = Self.currentVersion
-        accentColorHex = Self.sanitizedHex(accentColorHex)
-            ?? Self.defaultAccentHex
     }
 
-    // MARK: Codable (tolerant)
-
     private enum CodingKeys: String, CodingKey {
-        case version, theme, accentColorHex, density
+        case version, density
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = Self.currentVersion
-        theme = (try? container.decodeIfPresent(
-            String.self, forKey: .theme
-        ))?.flatMap { $0 }
-            .flatMap(AppearanceTheme.init(rawValue:)) ?? .system
-        accentColorHex = (try? container.decodeIfPresent(
-            String.self, forKey: .accentColorHex
-        ))?.flatMap { $0 }
-            .flatMap(Self.sanitizedHex) ?? Self.defaultAccentHex
         density = (try? container.decodeIfPresent(
             String.self, forKey: .density
         ))?.flatMap { $0 }
@@ -1218,12 +1125,8 @@ struct AppearanceSettings: Codable, Equatable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(version, forKey: .version)
-        try container.encode(theme.rawValue, forKey: .theme)
-        try container.encode(accentColorHex, forKey: .accentColorHex)
         try container.encode(density.rawValue, forKey: .density)
     }
-
-    // MARK: JSON import / export
 
     static let maxImportBytes = 64 * 1024
 
@@ -1233,17 +1136,10 @@ struct AppearanceSettings: Codable, Equatable {
         return try encoder.encode(self)
     }
 
-    func exportJSONString() -> String {
-        (try? exportJSON()).flatMap { String(data: $0, encoding: .utf8) }
-            ?? "{}"
-    }
-
     static func importJSON(_ data: Data) throws -> AppearanceSettings {
         guard data.count <= maxImportBytes else {
             throw AppearanceImportError.tooLarge
         }
-        // Must be a JSON object; a bare array/string/number is a
-        // wrong file, not "all defaults".
         guard let object = try? JSONSerialization.jsonObject(with: data),
               object is [String: Any] else {
             throw AppearanceImportError.notAnObject
@@ -1254,7 +1150,6 @@ struct AppearanceSettings: Codable, Equatable {
         settings.sanitize()
         return settings
     }
-
 }
 
 enum AppearanceImportError: Error {
@@ -1262,20 +1157,12 @@ enum AppearanceImportError: Error {
     case notAnObject
 }
 
-/// Observable holder + UserDefaults persistence for B4.
+/// Observable holder + UserDefaults persistence for density.
 /// Main-actor isolated; every change is written through.
 @MainActor
 final class AppearanceSettingsStore: ObservableObject {
     static let defaultsKey = "feature.appearance.v1"
-    /// One shared instance: ContentView (apply) and Settings
-    /// (edit) must observe the same settings, or a theme change
-    /// in Settings would not reach the root view.
     static let shared = AppearanceSettingsStore()
-    /// True when persisted settings existed at init; when false
-    /// the integrator seeds the theme from AccountStore's
-    /// existing ThemeMode once, so upgrading users keep their
-    /// chosen light/dark instead of resetting to system.
-    let hadPersistedSettings: Bool
 
     @Published private(set) var settings: AppearanceSettings
 
@@ -1283,60 +1170,24 @@ final class AppearanceSettingsStore: ObservableObject {
         if let data = defaults.data(forKey: Self.defaultsKey),
            let decoded = try? AppearanceSettings.importJSON(data) {
             settings = decoded
-            hadPersistedSettings = true
         } else {
             settings = AppearanceSettings()
-            hadPersistedSettings = false
         }
         self.defaults = defaults
     }
 
     private let defaults: UserDefaults
+    private var persistWorkItem: DispatchWorkItem?
 
-    func update(_ mutate: (inout AppearanceSettings) -> Void) {
+    func setDensity(_ density: TypographyDensity) {
         var next = settings
-        mutate(&next)
+        next.density = density
         next.sanitize()
         guard next != settings else { return }
         settings = next
         persist()
     }
 
-    func setTheme(_ theme: AppearanceTheme) {
-        update { $0.theme = theme }
-    }
-
-    func setAccentColorHex(_ hex: String) {
-        update { $0.accentColorHex = hex }
-    }
-
-    func setDensity(_ density: TypographyDensity) {
-        update { $0.density = density }
-    }
-
-    func reset() {
-        settings = AppearanceSettings()
-        persist()
-    }
-
-    /// Replace settings from imported JSON. Throws (leaving the
-    /// current settings untouched) on an invalid file.
-    func importJSON(_ data: Data) throws {
-        settings = try AppearanceSettings.importJSON(data)
-        persist()
-    }
-
-    func exportJSONString() -> String {
-        settings.exportJSONString()
-    }
-
-    private var persistWorkItem: DispatchWorkItem?
-
-    /// Coalesced write: the custom-colour picker fires a change
-    /// per drag tick, and JSON-encoding + UserDefaults-writing
-    /// on every tick competed with the picker animation. The
-    /// in-memory settings (and thus the UI) update immediately;
-    /// only the disk write waits for a 400ms quiet window.
     private func persist() {
         persistWorkItem?.cancel()
         let snapshot = settings
@@ -1353,76 +1204,22 @@ final class AppearanceSettingsStore: ObservableObject {
     }
 }
 
-// MARK: - B4 Environment + view modifier
+// MARK: - B3/C4 Settings section
 
-private struct FeatureAccentKey: EnvironmentKey {
-    static let defaultValue = Color(hex: AppearanceSettings.defaultAccentHex)
-}
-
-extension EnvironmentValues {
-    var featureAccent: Color {
-        get { self[FeatureAccentKey.self] }
-        set { self[FeatureAccentKey.self] = newValue }
-    }
-}
-
-extension View {
-    /// Apply B4 settings to a root view: colour scheme, tint, and
-    /// the accent environment value. Pair with
-    /// `settings.theme.backgroundColor(systemScheme:)` for the
-    /// root background so pure black actually reaches the screen.
-    func featureAppearance(
-        _ settings: AppearanceSettings, systemScheme: ColorScheme
-    ) -> some View {
-        self
-            .preferredColorScheme(settings.theme.preferredColorScheme)
-            .tint(settings.accentColor)
-            .environment(\.featureAccent, settings.accentColor)
-    }
-}
-
-extension Color {
-    /// Six-digit hex for a SwiftUI colour (via UIColor), or nil if
-    /// the colour cannot be represented in sRGB.
-    var featureHex: String? {
-        var red: CGFloat = 0
-        var green: CGFloat = 0
-        var blue: CGFloat = 0
-        var alpha: CGFloat = 0
-        guard UIColor(self).getRed(
-            &red, green: &green, blue: &blue, alpha: &alpha
-        ) else { return nil }
-        func byte(_ value: CGFloat) -> Int {
-            min(255, max(0, Int((value * 255).rounded())))
-        }
-        return String(
-            format: "%02X%02X%02X", byte(red), byte(green), byte(blue)
-        )
-    }
-}
-
-// MARK: - B4/B3/C4 Settings section
-
-/// Drop-in Form section for SettingsView: four-theme picker,
-/// accent presets + custom colour, density picker, appearance
-/// JSON export (share sheet) / import (file picker) / reset, and
+/// Drop-in Form section for SettingsView: density picker and
 /// the B3 domain-lock + C4 tracker-blocking toggles.
 /// `onRulesChanged` fires after a rule toggle flips so the caller
 /// can re-apply rule lists to live web views and reload.
+/// Appearance (light/dark) follows the system; no theme or
+/// colour control exists here.
 struct FeatureSettingsSection: View {
     @ObservedObject var appearanceStore: AppearanceSettingsStore
     var language: LanguageMode
     var onRulesChanged: () -> Void = {}
-    /// Fires whenever the theme may have changed (picker,
-    /// reset, import) so the integrator can mirror it into
-    /// AccountStore.themeMode / the web-view theme.
-    var onThemeChanged: (AppearanceTheme) -> Void = { _ in }
 
     @State private var domainLockEnabled = FeatureFlags.domainLockEnabled
     @State private var trackerBlockingEnabled =
         FeatureFlags.trackerBlockingEnabled
-    @State private var showingImporter = false
-    @State private var showingImportError = false
 
     private func t(_ key: String) -> String {
         FeatureL10n.text(key, language: language)
@@ -1431,48 +1228,12 @@ struct FeatureSettingsSection: View {
     var body: some View {
         Group {
         Section(t("feature_appearance")) {
-            Picker(t("feature_theme"), selection: themeBinding) {
-                ForEach(AppearanceTheme.allCases, id: \.self) { theme in
-                    Text(t(theme.localizationKey)).tag(theme)
-                }
-            }
-
-            accentRow
-
             Picker(t("feature_density"), selection: densityBinding) {
                 ForEach(TypographyDensity.allCases, id: \.self) { density in
                     Text(t(density.localizationKey)).tag(density)
                 }
             }
             .pickerStyle(.segmented)
-
-            Text(t("feature_appearance_note"))
-                .font(.footnote)
-                .foregroundColor(.secondary)
-
-            ShareLink(item: appearanceStore.exportJSONString()) {
-                Label(
-                    t("feature_appearance_export"),
-                    systemImage: "square.and.arrow.up"
-                )
-            }
-            Button {
-                showingImporter = true
-            } label: {
-                Label(
-                    t("feature_appearance_import"),
-                    systemImage: "square.and.arrow.down"
-                )
-            }
-            Button(role: .destructive) {
-                appearanceStore.reset()
-                onThemeChanged(appearanceStore.settings.theme)
-            } label: {
-                Label(
-                    t("feature_appearance_reset"),
-                    systemImage: "arrow.counterclockwise"
-                )
-            }
         }
 
         Section {
@@ -1489,75 +1250,12 @@ struct FeatureSettingsSection: View {
                 .foregroundColor(.secondary)
         }
         }
-        .fileImporter(
-            isPresented: $showingImporter,
-            allowedContentTypes: [.json]
-        ) { result in
-            importAppearance(result)
-        }
-        .alert(
-            t("feature_appearance_import_failed"),
-            isPresented: $showingImportError
-        ) {
-            Button("OK", role: .cancel) {}
-        }
-    }
-
-    private var accentRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(t("feature_accent_color"))
-            HStack(spacing: 10) {
-                PaletteColorPicker(
-                    selection: accentHexBinding,
-                    colors: AppearanceSettings.accentPresets,
-                    diameter: 28,
-                    spacing: 10,
-                    selectionStyle: .strokeBorder,
-                    accessibilityLabels: true
-                )
-                Spacer()
-                ColorPicker(
-                    t("feature_accent_custom"),
-                    selection: accentColorBinding,
-                    supportsOpacity: false
-                )
-                .labelsHidden()
-            }
-        }
-    }
-
-    private var themeBinding: Binding<AppearanceTheme> {
-        Binding(
-            get: { appearanceStore.settings.theme },
-            set: {
-                appearanceStore.setTheme($0)
-                onThemeChanged($0)
-            }
-        )
     }
 
     private var densityBinding: Binding<TypographyDensity> {
         Binding(
             get: { appearanceStore.settings.density },
             set: { appearanceStore.setDensity($0) }
-        )
-    }
-
-    private var accentHexBinding: Binding<String> {
-        Binding(
-            get: { appearanceStore.settings.accentColorHex },
-            set: { appearanceStore.setAccentColorHex($0) }
-        )
-    }
-
-    private var accentColorBinding: Binding<Color> {
-        Binding(
-            get: { appearanceStore.settings.accentColor },
-            set: { color in
-                if let hex = color.featureHex {
-                    appearanceStore.setAccentColorHex(hex)
-                }
-            }
         )
     }
 
@@ -1583,63 +1281,6 @@ struct FeatureSettingsSection: View {
                 onRulesChanged()
             }
         )
-    }
-
-    private func importAppearance(_ result: Result<URL, Error>) {
-        guard case .success(let url) = result else {
-            if case .failure = result { showingImportError = true }
-            return
-        }
-        // Size-check first, stream with a hard cap, off-main: the
-        // old Data(contentsOf:) loaded a picked file of any size
-        // whole on the main actor before importJSON's 64KB cap
-        // ever saw it.
-        Task { @MainActor in
-            let data = await Task.detached(
-                priority: .userInitiated
-            ) { () -> Data? in
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer {
-                    if scoped {
-                        url.stopAccessingSecurityScopedResource()
-                    }
-                }
-                let limit = AppearanceSettings.maxImportBytes
-                if let size = (try? url.resourceValues(
-                    forKeys: [.fileSizeKey]
-                ))?.fileSize, size > limit {
-                    return nil
-                }
-                guard let handle = try? FileHandle(
-                    forReadingFrom: url
-                ) else { return nil }
-                defer { try? handle.close() }
-                var data = Data()
-                while data.count <= limit {
-                    let chunk: Data?
-                    do {
-                        chunk = try handle.read(
-                            upToCount: min(
-                                64 * 1024, limit + 1 - data.count
-                            )
-                        )
-                    } catch { return nil }
-                    guard let chunk, !chunk.isEmpty else { break }
-                    data.append(chunk)
-                }
-                return data.count <= limit ? data : nil
-            }.value
-            guard let data else {
-                showingImportError = true
-                return
-            }
-            do {
-                try appearanceStore.importJSON(data)
-                onThemeChanged(appearanceStore.settings.theme)
-            } catch {
-                showingImportError = true
-            }
-        }
     }
 }
 

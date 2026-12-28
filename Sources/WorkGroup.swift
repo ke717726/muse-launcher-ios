@@ -62,17 +62,7 @@ struct WorkGroupDraft {
     }
 
     var parsedTags: [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for raw in tagsText.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "、" }) {
-            let tag = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !tag.isEmpty else { continue }
-            let clipped = String(tag.prefix(8))
-            if seen.insert(clipped.lowercased()).inserted {
-                result.append(clipped)
-            }
-        }
-        return result
+        TagParser.parse(tagsText, maxCount: .max)
     }
 
     func isValid(isNew: Bool) -> Bool {

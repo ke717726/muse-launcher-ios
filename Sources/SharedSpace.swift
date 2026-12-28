@@ -101,6 +101,31 @@ struct SharedFileEntry: Identifiable, Codable, Equatable, Sendable {
 /// mirroring the accounts.json mechanism. A damaged manifest degrades
 /// that one space to an empty (flagged) list instead of failing launch;
 /// a damaged index falls back to its backup.
+/// Import progress, isolated from SharedSpaceStore (66):
+/// progress ticks used to publish on the store itself, so
+/// every tick re-rendered the whole space detail page
+/// (entry list included). Only the progress overlay
+/// observes this object now.
+@MainActor
+final class SharedSpaceImportProgress: ObservableObject {
+    @Published private(set) var progress: Double?
+    @Published private(set) var importingName: String?
+
+    func begin(name: String) {
+        importingName = name
+        progress = 0
+    }
+
+    func update(_ fraction: Double) {
+        progress = fraction
+    }
+
+    func finish() {
+        progress = nil
+        importingName = nil
+    }
+}
+
 @MainActor
 final class SharedSpaceStore: ObservableObject {
     @Published private(set) var spaces: [SharedSpace] = []
@@ -110,8 +135,8 @@ final class SharedSpaceStore: ObservableObject {
     @Published private(set) var isEnabled: Bool = true
     @Published var saveError: String?
     /// Import progress 0...1 while copying, nil when idle.
-    @Published private(set) var importProgress: Double?
-    @Published private(set) var importingName: String?
+    /// Isolated reporter (66): see SharedSpaceImportProgress.
+    let importProgressReporter = SharedSpaceImportProgress()
     /// Ownership token for the progress fields above: each
     /// import claims a new generation, and only the current
     /// generation may publish progress or clear it, so a
@@ -1144,8 +1169,7 @@ final class SharedSpaceStore: ObservableObject {
         let kind = SharedFileKind.detect(fileName: cleanName, mimeType: mime)
         importProgressGeneration &+= 1
         let progressGeneration = importProgressGeneration
-        importingName = cleanName
-        importProgress = 0
+        importProgressReporter.begin(name: cleanName)
         let writtenSize: Int64?
         switch payload {
         case .file(let sourceURL, let expectedSize):
@@ -1160,15 +1184,14 @@ final class SharedSpaceStore: ObservableObject {
                             == progressGeneration else {
                         return
                     }
-                    self.importProgress = fraction
+                    self.importProgressReporter.update(fraction)
                 }
             }
         case .data(let data):
             writtenSize = await Self.writeData(data, to: destination)
         }
         if importProgressGeneration == progressGeneration {
-            importProgress = nil
-            importingName = nil
+            importProgressReporter.finish()
         }
         guard let writtenSize else {
             await Self.removeFileDetached(destination)
@@ -2029,7 +2052,7 @@ final class SharedSpaceStore: ObservableObject {
                 var crc: UInt32 = 0xFFFF_FFFF
                 switch entry.source {
                 case .data(let data):
-                    crc = crc32Update(crc, data)
+                    crc = ZipArchive.crc32Update(crc, data)
                     if !data.isEmpty {
                         try writer.write(contentsOf: data)
                     }
@@ -2048,7 +2071,7 @@ final class SharedSpaceStore: ObservableObject {
                                 try? reader.close()
                                 return false
                             }
-                            crc = crc32Update(crc, chunk)
+                            crc = ZipArchive.crc32Update(crc, chunk)
                             try writer.write(contentsOf: chunk)
                         }
                     } catch {
@@ -2110,29 +2133,8 @@ final class SharedSpaceStore: ObservableObject {
         return true
     }
 
-    // CRC-32 (IEEE), incremental so streamed entries never need
-    // their bytes held whole. Same polynomial/table as ZipArchive.
-    private nonisolated static let crc32Table: [UInt32] = (0..<256).map { value in
-        var crc = UInt32(value)
-        for _ in 0..<8 {
-            crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1)
-        }
-        return crc
-    }
-
-    private nonisolated static func crc32Update(
-        _ crc: UInt32,
-        _ data: Data
-    ) -> UInt32 {
-        var crc = crc
-        let table = crc32Table
-        data.withUnsafeBytes { buffer in
-            for byte in buffer {
-                crc = table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
-            }
-        }
-        return crc
-    }
+    // CRC-32: ZipArchive.crc32Update (63: the duplicate
+    // table/implementation that lived here is deleted).
 
     /// A parsed .musespace.zip waiting for the user to choose the new
     /// binding (import always re-locks binding per this selection and
@@ -2542,8 +2544,20 @@ final class SharedSpaceStore: ObservableObject {
         var name = (raw as NSString).lastPathComponent
         name = name.components(separatedBy: CharacterSet(charactersIn: "/\\:"))
             .joined(separator: "_")
+        // Bidi overrides/isolates and directional marks too
+        // (63, same set as BrowserWebView.sanitizedFileName):
+        // "invoice\u{202E}fdp.exe" must not display as a
+        // different extension in Files / the share sheet.
+        let bidiControls: Set<UInt32> = [
+            0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C,
+            0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069,
+            0xFEFF,
+        ]
         name = name.unicodeScalars
-            .filter { !CharacterSet.controlCharacters.contains($0) }
+            .filter {
+                !CharacterSet.controlCharacters.contains($0)
+                    && !bidiControls.contains($0.value)
+            }
             .map { Character($0) }
             .reduce(into: "") { $0.append($1) }
         name = name.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -33,12 +33,6 @@ enum LocalPasteboard {
     }
 }
 
-enum ThemeMode: String, Codable, CaseIterable {
-    case system
-    case light
-    case dark
-}
-
 enum LanguageMode: String, Codable, CaseIterable {
     case system
     case zh
@@ -242,13 +236,18 @@ enum L10n {
         "export_credentials": Entry(zh: "导出全部账号", en: "Export all accounts"),
         "import_credentials": Entry(zh: "导入账号", en: "Import accounts"),
         "credentials_note": Entry(
-            zh: "导出文件（.musecred）包含账号资料与 muse.ai 登录 Cookie。请妥善保管文件和密码。",
-            en: "The export file (.musecred) contains account profiles and muse.ai sign-in cookies. Keep the file and password safe."
+            zh: "导出文件（.musecred）包含账号资料与 muse.ai 登录 Cookie。请妥善保管文件和密码。也可把 JSON 数组、Netscape cookies.txt 或原始 Cookie 头导入当前账号（自动识别格式）。",
+            en: "The export file (.musecred) contains account profiles and muse.ai sign-in cookies. Keep the file and password safe. You can also import a JSON array, Netscape cookies.txt or a raw Cookie header into the current account (format auto-detected)."
         ),
         "updates": Entry(zh: "更新", en: "Updates"),
         "check_updates": Entry(zh: "检查更新", en: "Check for updates"),
         "up_to_date": Entry(zh: "已是最新版本", en: "You are up to date"),
         "update_available": Entry(zh: "有新版本", en: "Update available"),
+        "resend_undelivered": Entry(zh: "消息未确认送达", en: "Message not confirmed delivered"),
+        "resend_action": Entry(zh: "重新发送", en: "Resend"),
+        "resend_retrying": Entry(zh: "请稍候再重试", en: "Please wait before retrying"),
+        "resend_draft_present": Entry(zh: "输入框已有草稿，未重发", en: "Composer has a draft; not resent"),
+        "resend_failed_final": Entry(zh: "多次重发仍未送达", en: "Still undelivered after retries"),
         "open_download_page": Entry(zh: "打开下载页", en: "Open download page"),
         "update_check_failed": Entry(zh: "检查失败，请稍后再试", en: "Check failed, please try again later"),
         "about": Entry(zh: "关于", en: "About"),
@@ -631,14 +630,6 @@ enum L10n {
         "fd_cookie_tutorial": Entry(zh: "导入教程", en: "Import Guide"),
         "fd_cookie_tutorial_title": Entry(zh: "如何从电脑导出 Cookie", en: "How to Export Cookies from a Computer"),
         "fd_cookie_tutorial_body": Entry(zh: "1. 在电脑浏览器登录 muse.ai，确认已进入对话页。\n2. 用浏览器扩展导出该站 Cookie（如 Cookie-Editor / EditThisCookie 的 Export），选 JSON 格式；或导出 Netscape cookies.txt。也可以在开发者工具的网络请求里复制 Cookie 请求头。\n3. 把导出的文件传到手机（隔空投送、文件 App、微信文件等），或把文本复制过来。\n4. 回到本页：点「从文件导入」选文件，或粘贴文本。先看预览：格式识别正确、可导入数量合理，并提示「含登录会话 Cookie」。\n5. 点「导入到当前账号」，然后打开该账号页面确认已登录。\n\n注意：Cookie 等同登录凭证，不要发给他人；导出后请删除电脑和聊天记录里的副本。原始 Cookie 头没有域名信息，会按 muse.ai 导入。", en: "1. Sign in to muse.ai in a desktop browser and open a conversation.\n2. Export the site's cookies with a browser extension (e.g. Cookie-Editor / EditThisCookie Export) as JSON, or as a Netscape cookies.txt. Copying the Cookie request header from DevTools also works.\n3. Transfer the file to this phone (AirDrop, Files, etc.) or copy the text over.\n4. Back here, tap Import from File or paste the text. Check the preview first: format detected, a sensible count, and \"includes the sign-in session cookie\".\n5. Tap Import into Current Account, then open the account page to confirm you are signed in.\n\nNote: cookies are sign-in credentials — never share them, and delete the copies on your computer and in chats afterwards. A raw Cookie header carries no domain, so it is imported as muse.ai."),
-        "fd_cookie_backup_title": Entry(zh: "Cookie JSON 备份", en: "Cookie JSON Backup"),
-        "fd_cookie_backup_note": Entry(zh: "纯 Cookie JSON（未加密，含登录凭证，与桌面端同格式）。请像密码一样保管，不要发给他人。", en: "Plain cookie JSON (unencrypted, contains sign-in credentials, same format as desktop). Guard it like a password; do not share it."),
-        "fd_cookie_export": Entry(zh: "导出当前账号 Cookie", en: "Export Current Account Cookies"),
-        "fd_cookie_export_copy": Entry(zh: "复制 JSON", en: "Copy JSON"),
-        "fd_cookie_export_share": Entry(zh: "分享 JSON 文件", en: "Share JSON File"),
-        "fd_cookie_export_done": Entry(zh: "已生成 %d 个 Cookie 的备份", en: "Backup ready with %d cookies"),
-        "fd_cookie_export_empty": Entry(zh: "当前账号没有可导出的 Cookie", en: "No cookies to export for this account"),
-        "fd_cookie_import_backup": Entry(zh: "导入 JSON 备份", en: "Import JSON Backup"),
         "fd_drafts_title": Entry(zh: "本地草稿箱", en: "Local Drafts"),
         "fd_draft_new": Entry(zh: "新建草稿", en: "New Draft"),
         "fd_draft_empty": Entry(zh: "还没有草稿，点右上角新建。草稿只存在本机，按账号隔离。", en: "No drafts yet; tap + to create one. Drafts stay on this device, isolated per account."),
@@ -661,22 +652,10 @@ enum L10n {
         "fd_common_copy": Entry(zh: "复制", en: "Copy"),
         // FeatureSystem
         "feature_appearance": Entry(zh: "外观", en: "Appearance"),
-        "feature_theme": Entry(zh: "主题", en: "Theme"),
-        "feature_theme_system": Entry(zh: "跟随系统", en: "System"),
-        "feature_theme_light": Entry(zh: "浅色", en: "Light"),
-        "feature_theme_dark": Entry(zh: "深色", en: "Dark"),
-        "feature_theme_pure_black": Entry(zh: "纯黑", en: "Pure Black"),
-        "feature_accent_color": Entry(zh: "主题色", en: "Accent Colour"),
-        "feature_accent_custom": Entry(zh: "自定义颜色", en: "Custom Colour"),
         "feature_density": Entry(zh: "排版密度", en: "Typography Density"),
         "feature_density_compact": Entry(zh: "紧凑", en: "Compact"),
         "feature_density_regular": Entry(zh: "标准", en: "Regular"),
         "feature_density_comfortable": Entry(zh: "宽松", en: "Comfortable"),
-        "feature_appearance_export": Entry(zh: "导出外观设置", en: "Export Appearance"),
-        "feature_appearance_import": Entry(zh: "导入外观设置", en: "Import Appearance"),
-        "feature_appearance_reset": Entry(zh: "恢复默认外观", en: "Reset Appearance"),
-        "feature_appearance_import_failed": Entry(zh: "导入失败，文件不是有效的外观设置", en: "Import failed: not a valid appearance file"),
-        "feature_appearance_note": Entry(zh: "纯黑主题在深色基础上使用纯黑背景，适合 OLED 屏幕。", en: "Pure Black uses a true-black background on top of Dark, suited to OLED screens."),
         "feature_domain_lock": Entry(zh: "域名锁", en: "Domain Lock"),
         "feature_domain_lock_note": Entry(zh: "开启后网页只能在 muse.ai 及其子域名内跳转，外部链接与第三方登录页会被拦截。", en: "When on, pages can only navigate within muse.ai and its subdomains; external links and third-party sign-in pages are blocked."),
         "feature_tracker_blocking": Entry(zh: "追踪拦截", en: "Tracker Blocking"),
@@ -716,8 +695,6 @@ enum L10n {
         "group_dispatch_role_relay": Entry(zh: "接力", en: "Relay"),
         // integration
         "feature_tools": Entry(zh: "工具", en: "Tools"),
-        "feature_cookie_tools": Entry(zh: "Cookie 工具", en: "Cookie Tools"),
-        "feature_cookie_tools_note": Entry(zh: "导入/备份当前账号的 Cookie（JSON、cookies.txt、Cookie 头）。", en: "Import or back up the current account's cookies (JSON, cookies.txt, Cookie header)."),
         "feature_no_account_selected": Entry(zh: "请先选择一个账号", en: "Select an account first"),
         "feature_share_received": Entry(zh: "已收到分享内容", en: "Shared content received"),
         "feature_share_filled": Entry(zh: "分享内容已填入当前账号输入框，未自动发送。", en: "The shared content was filled into the current account's composer; it was not sent automatically."),

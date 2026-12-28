@@ -1,4 +1,5 @@
-// FeatureData.swift — cookie import/backup, drafts, bookmarks.
+// FeatureData.swift — cookie multi-format import (merged into
+// encrypted credentials in 1.5.7 (65)), drafts, bookmarks.
 
 import Foundation
 import SwiftUI
@@ -37,10 +38,10 @@ func archiveCorruptDefaults(_ data: Data, key: String) -> Bool {
     return UserDefaults.standard.data(forKey: corruptKey) != nil
 }
 
-// MARK: - A4: Cookie multi-format import parser
+// MARK: - Cookie multi-format import parser (credential entry)
 
 /// Parses the three shapes desktop tools produce into [HTTPCookie]:
-///   1. JSON array — Cookie-Editor / EditThisCookie / A5 backup entries
+///   1. JSON array — Cookie-Editor / EditThisCookie / plain backup entries
 ///      (also a {"cookies": [...]} wrapper). Key aliases accepted:
 ///      expirationDate/expires, isSecure/secure, isHttpOnly/httpOnly,
 ///      hostOnly, session, sameSite.
@@ -766,185 +767,7 @@ enum CookieImportService {
     }
 }
 
-// MARK: - A5: Plain cookie JSON backup (desktop format)
-
-/// Desktop-compatible plain backup: a JSON array of
-/// {"name","value","domain","path","expires","secure","httpOnly"},
-/// expires = unix seconds, null for session cookies. Unencrypted —
-/// the UI warns accordingly; .musecred stays the encrypted path.
-enum CookieJSONBackup {
-    struct Entry: Codable, Equatable {
-        var name: String
-        var value: String
-        var domain: String
-        var path: String
-        var expires: Double?
-        var secure: Bool
-        var httpOnly: Bool
-        /// SameSite policy as stored ("Strict"/"Lax"/"None"),
-        /// nil when the cookie carries none. Older backups
-        /// without the key decode as nil.
-        var sameSite: String?
-
-        init(cookie: HTTPCookie) {
-            name = cookie.name
-            value = cookie.value
-            domain = cookie.domain
-            path = cookie.path.isEmpty ? "/" : cookie.path
-            expires = cookie.expiresDate?.timeIntervalSince1970
-            secure = cookie.isSecure
-            httpOnly = cookie.isHTTPOnly
-            sameSite = (cookie.properties?[.sameSitePolicy]
-                as? String).flatMap { raw in
-                switch raw.lowercased() {
-                case "strict": return "Strict"
-                case "lax": return "Lax"
-                case "none": return "None"
-                default: return nil
-                }
-            }
-        }
-
-        init(
-            name: String, value: String, domain: String, path: String,
-            expires: Double?, secure: Bool, httpOnly: Bool,
-            sameSite: String? = nil
-        ) {
-            self.name = name
-            self.value = value
-            self.domain = domain
-            self.path = path
-            self.expires = expires
-            self.secure = secure
-            self.httpOnly = httpOnly
-            self.sameSite = sameSite
-        }
-
-        private enum CodingKeys: String, CodingKey {
-            case name, value, domain, path, expires, secure, httpOnly, sameSite
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            name = try container.decode(String.self, forKey: .name)
-            value = try container.decodeIfPresent(
-                String.self, forKey: .value
-            ) ?? ""
-            domain = try container.decodeIfPresent(
-                String.self, forKey: .domain
-            ) ?? ".muse.ai"
-            path = try container.decodeIfPresent(
-                String.self, forKey: .path
-            ) ?? "/"
-            // Tolerate expires as number, numeric/ISO string, or null.
-            if let number = try? container.decodeIfPresent(
-                Double.self, forKey: .expires
-            ) {
-                expires = number
-            } else if let text = try? container.decodeIfPresent(
-                String.self, forKey: .expires
-            ), let text = text ?? nil {
-                expires = CookieImportParser.parseExpiry(text)?
-                    .timeIntervalSince1970
-            } else {
-                expires = nil
-            }
-            secure = try container.decodeIfPresent(
-                Bool.self, forKey: .secure
-            ) ?? false
-            httpOnly = try container.decodeIfPresent(
-                Bool.self, forKey: .httpOnly
-            ) ?? false
-            sameSite = try container.decodeIfPresent(
-                String.self, forKey: .sameSite
-            )
-        }
-
-        func encode(to encoder: Encoder) throws {
-            var container = encoder.container(keyedBy: CodingKeys.self)
-            try container.encode(name, forKey: .name)
-            try container.encode(value, forKey: .value)
-            try container.encode(domain, forKey: .domain)
-            try container.encode(path, forKey: .path)
-            // Explicit null for session cookies: desktop tools expect
-            // the key to exist.
-            if let expires {
-                try container.encode(expires, forKey: .expires)
-            } else {
-                try container.encodeNil(forKey: .expires)
-            }
-            try container.encode(secure, forKey: .secure)
-            try container.encode(httpOnly, forKey: .httpOnly)
-            try container.encodeIfPresent(sameSite, forKey: .sameSite)
-        }
-    }
-
-    /// Export: muse.ai cookies only (the account store should hold
-    /// nothing else, and a backup must not leak foreign cookies),
-    /// expired dropped, session cookie first, stable sort after that.
-    static func exportData(from cookies: [HTTPCookie]) throws -> Data {
-        let now = Date()
-        let entries = cookies
-            .filter {
-                CookieService.isMuseCookieDomain($0.domain)
-                    && ($0.expiresDate.map { $0 > now } ?? true)
-            }
-            .map(Entry.init(cookie:))
-            .sorted {
-                let lhsSession = $0.name == CookieService.sessionCookieName
-                let rhsSession = $1.name == CookieService.sessionCookieName
-                if lhsSession != rhsSession { return lhsSession }
-                if $0.domain != $1.domain { return $0.domain < $1.domain }
-                if $0.path != $1.path { return $0.path < $1.path }
-                return $0.name < $1.name
-            }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(entries)
-    }
-
-    @MainActor
-    static func exportData(for accountID: UUID) async throws -> Data {
-        // Timeout is not an empty store: refuse instead of
-        // writing an empty export the user trusts.
-        guard let cookies = await CookieService
-            .allCookiesIfReadable(for: accountID) else {
-            throw NSError(
-                domain: "MuseLauncher.CookieExport", code: 1
-            )
-        }
-        return try exportData(from: cookies)
-    }
-
-    /// Import goes through the A4 parser so validation, caps, dedupe
-    /// and domain restriction are identical for every entry point.
-    static func importCookies(
-        from data: Data,
-        options: CookieImportParser.Options = .init()
-    ) throws -> CookieImportParser.Result {
-        let result = try CookieImportParser.parse(data: data, options: options)
-        guard result.format == .jsonArray else {
-            throw CookieImportParser.ParseError.unrecognized
-        }
-        return result
-    }
-
-    static func fileName(accountName: String, date: Date = Date()) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        let safe = accountName.unicodeScalars.filter {
-            CharacterSet.alphanumerics.contains($0)
-                || $0 == "-" || $0 == "_"
-        }
-        let stem = String(String.UnicodeScalarView(safe)).prefix(32)
-        return stem.isEmpty
-            ? "muse-cookies-\(formatter.string(from: date)).json"
-            : "muse-cookies-\(stem)-\(formatter.string(from: date)).json"
-    }
-}
-
-// MARK: - A4/A5 views
+// MARK: - Cookie import view (presented from encrypted credentials)
 
 /// Reads a picked file with the security scope held, size-capped.
 /// The declared size is checked before any read and the body is
@@ -1031,7 +854,7 @@ struct CookieImportTutorialView: View {
     }
 }
 
-/// A4: paste/file import with auto-detection preview, then apply to
+/// Paste/file import with auto-detection preview, then apply to
 /// the given account. `onImported` fires after a verified import so
 /// the integrator can reload/refresh the account page.
 struct CookieImportView: View {
@@ -1213,6 +1036,7 @@ struct CookieImportView: View {
             }
             .sheet(isPresented: $showingTutorial) {
                 CookieImportTutorialView(language: language)
+                    .opaqueSheetBackground()
             }
         }
     }
@@ -1292,320 +1116,6 @@ struct CookieImportView: View {
     }
 }
 
-/// A5: export the account's cookies as plain desktop-format JSON
-/// (share file / copy), and import such a backup back.
-struct CookieBackupView: View {
-    var accountID: UUID
-    var accountName: String
-    var language: LanguageMode = .system
-    var onImported: () -> Void = {}
-    var accountExists: () -> Bool = { true }
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var exportData: Data?
-    @State private var exportFileURL: URL?
-    @State private var status: String?
-    @State private var working = false
-    @State private var showingFileImporter = false
-    @State private var pendingImport: CookieImportParser.Result?
-    @State private var showingImportConfirm = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Text(fdText("fd_cookie_backup_note", language))
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                    Button(fdText("fd_cookie_export", language)) {
-                        makeExport()
-                    }
-                    .disabled(working)
-                    if let exportFileURL {
-                        ShareLink(item: exportFileURL) {
-                            Text(fdText(
-                                "fd_cookie_export_share", language
-                            ))
-                        }
-                    }
-                    if let exportData,
-                       let json = String(data: exportData, encoding: .utf8) {
-                        Button(fdText("fd_cookie_export_copy", language)) {
-                            // Plaintext session cookies to the
-                            // pasteboard: re-authenticate first.
-                            Task { @MainActor in
-                                let ok = await DeviceOwnerAuth.authenticate(
-                                    reason: L10n.text("device_auth_reason", language: language)
-                                )
-                                if ok {
-                                    LocalPasteboard.setString(json, sensitive: true)
-                                    status = fdText("fd_draft_copied", language)
-                                } else {
-                                    status = L10n.text("device_auth_failed", language: language)
-                                }
-                            }
-                        }
-                    }
-                } header: {
-                    Text(accountName)
-                }
-                Section {
-                    Button(fdText("fd_cookie_import_backup", language)) {
-                        showingFileImporter = true
-                    }
-                    .disabled(working)
-                    if let status {
-                        Text(status).font(.footnote)
-                    }
-                }
-            }
-            .navigationTitle(fdText("fd_cookie_backup_title", language))
-            .onDisappear {
-                if let exportFileURL {
-                    try? FileManager.default.removeItem(
-                        at: exportFileURL
-                            .deletingLastPathComponent()
-                    )
-                }
-                exportFileURL = nil
-                exportData = nil
-                pendingImport = nil
-                status = nil
-            }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.text("cancel", language: language)) {
-                        dismiss()
-                    }
-                }
-            }
-            .fileImporter(
-                isPresented: $showingFileImporter,
-                allowedContentTypes: fdCookieFileTypes
-            ) { result in
-                guard case .success(let url) = result else {
-                    status = fdText("fd_cookie_parse_failed", language)
-                    return
-                }
-                Task { @MainActor in
-                    // Read + parse off-main; only the result lands here.
-                    let parsed = await Task.detached(
-                        priority: .userInitiated
-                    ) { () -> CookieImportParser.Result? in
-                        guard let data = fdReadPickedFile(
-                            url, maxBytes: 4 * 1024 * 1024
-                        ) else { return nil }
-                        return try? CookieJSONBackup.importCookies(
-                            from: data
-                        )
-                    }.value
-                    guard let parsed, !parsed.cookies.isEmpty else {
-                        status = fdText(
-                            "fd_cookie_parse_failed", language
-                        )
-                        return
-                    }
-                    pendingImport = parsed
-                    showingImportConfirm = true
-                }
-            }
-            .confirmationDialog(
-                fdText("fd_cookie_import_backup", language),
-                isPresented: $showingImportConfirm,
-                titleVisibility: .visible
-            ) {
-                Button(fdText("fd_cookie_import_button", language)) {
-                    applyPendingImport()
-                }
-                Button(
-                    L10n.text("cancel", language: language),
-                    role: .cancel
-                ) {
-                    pendingImport = nil
-                }
-            } message: {
-                if let pendingImport {
-                    Text(String(
-                        format: fdText(
-                            "fd_cookie_preview_count", language
-                        ),
-                        pendingImport.cookies.count,
-                        pendingImport.skipped
-                    ))
-                }
-            }
-        }
-    }
-
-    private func makeExport() {
-        guard !working else { return }
-        working = true
-        status = nil
-        Task { @MainActor in
-            let ok = await DeviceOwnerAuth.authenticate(
-                reason: L10n.text("device_auth_reason", language: language)
-            )
-            guard ok else {
-                working = false
-                status = L10n.text("device_auth_failed", language: language)
-                return
-            }
-            makeExportAuthed()
-        }
-    }
-
-    private func makeExportAuthed() {
-        working = true
-        status = nil
-        let target = accountID
-        let name = accountName
-        Task { @MainActor in
-            defer { working = false }
-            do {
-                let data = try await CookieJSONBackup.exportData(
-                    for: target
-                )
-                let entries = ((try? JSONSerialization.jsonObject(
-                    with: data
-                )) as? [Any])?.count ?? 0
-                guard entries > 0 else {
-                    exportData = nil
-                    exportFileURL = nil
-                    status = fdText("fd_cookie_export_empty", language)
-                    return
-                }
-                // Plaintext cookies: unique per-export directory
-                // (no fixed predictable name), previous export
-                // deleted, and the file removed on disappear.
-                if let previous = exportFileURL {
-                    try? FileManager.default.removeItem(
-                        at: previous.deletingLastPathComponent()
-                    )
-                }
-                let directory = FileManager.default
-                    .temporaryDirectory
-                    .appendingPathComponent(
-                        "cookie-export-\(UUID().uuidString)",
-                        isDirectory: true
-                    )
-                try FileManager.default.createDirectory(
-                    at: directory,
-                    withIntermediateDirectories: true,
-                    attributes: [
-                        .protectionKey:
-                            FileProtectionType.complete
-                    ]
-                )
-                let url = directory.appendingPathComponent(
-                    CookieJSONBackup.fileName(accountName: name)
-                )
-                // Plaintext session cookies on disk, even
-                // briefly: complete file protection, not just
-                // atomicity.
-                try data.write(
-                    to: url,
-                    options: [.atomic, .completeFileProtection]
-                )
-                exportData = data
-                exportFileURL = url
-                status = String(
-                    format: fdText("fd_cookie_export_done", language),
-                    entries
-                )
-            } catch {
-                status = fdText("fd_cookie_export_empty", language)
-            }
-        }
-    }
-
-    private func applyPendingImport() {
-        guard let pendingImport else { return }
-        self.pendingImport = nil
-        working = true
-        let cookies = pendingImport.cookies
-        let target = accountID
-        Task { @MainActor in
-            let exists = accountExists
-            let result = await CookieImportService.apply(
-                cookies, to: target, accountExists: exists
-            )
-            working = false
-            if result.succeeded {
-                status = String(
-                    format: fdText("fd_cookie_import_done", language),
-                    result.verified
-                )
-                onImported()
-            } else {
-                status = fdText("fd_cookie_import_failed", language)
-            }
-        }
-    }
-}
-
-/// A4+A5+tutorial in one sheet for a single integration point.
-struct CookieToolsView: View {
-    var accountID: UUID
-    var accountName: String
-    var language: LanguageMode = .system
-    var onImported: () -> Void = {}
-    var accountExists: () -> Bool = { true }
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var showingImport = false
-    @State private var showingBackup = false
-    @State private var showingTutorial = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Button(fdText("fd_cookie_import_title", language)) {
-                        showingImport = true
-                    }
-                    Button(fdText("fd_cookie_backup_title", language)) {
-                        showingBackup = true
-                    }
-                    Button(fdText("fd_cookie_tutorial", language)) {
-                        showingTutorial = true
-                    }
-                } header: {
-                    Text(accountName)
-                } footer: {
-                    Text(fdText("fd_cookie_backup_note", language))
-                }
-            }
-            .navigationTitle(fdText("feature_cookie_tools", language))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.text("done", language: language)) {
-                        dismiss()
-                    }
-                }
-            }
-            .sheet(isPresented: $showingImport) {
-                CookieImportView(
-                    accountID: accountID, accountName: accountName,
-                    language: language, onImported: onImported,
-                    accountExists: accountExists
-                )
-            }
-            .sheet(isPresented: $showingBackup) {
-                CookieBackupView(
-                    accountID: accountID, accountName: accountName,
-                    language: language, onImported: onImported,
-                    accountExists: accountExists
-                )
-            }
-            .sheet(isPresented: $showingTutorial) {
-                CookieImportTutorialView(language: language)
-            }
-        }
-    }
-}
-
 // MARK: - B8: Local draft box (per account)
 
 /// One local draft. Stored only on this device, keyed by account;
@@ -1660,11 +1170,31 @@ final class DraftBoxStore: ObservableObject {
     nonisolated static let maxEncodedBytes = 8 * 1024 * 1024
 
     let accountID: UUID
+    /// Shared decode cache (66): reload-merge runs before
+    /// every mutation and on every appear, and each one
+    /// used to JSON-decode the whole payload (up to 8MB)
+    /// on the main actor. The cache is keyed by the exact
+    /// stored bytes -- a hit requires byte equality with
+    /// what UserDefaults holds right now, so a stale decode
+    /// can never overwrite a newer save from another
+    /// instance (content is the generation). Persist
+    /// refills it, so the save -> reload cycle is free.
+    private nonisolated static let decodeCacheLock = NSLock()
+    nonisolated(unsafe) private static var decodeCache:
+        [String: (data: Data, drafts: [LocalDraft],
+                  blocked: Bool)] = [:]
+
     @Published private(set) var drafts: [LocalDraft] = []
     @Published private(set) var saveError: String?
     /// Stored payload unreadable as a whole: persist is
     /// blocked so the empty list never overwrites it.
     private var loadBlocked = false
+    /// Snapshot as last loaded/persisted (66): a mutation
+    /// that changed nothing (delete miss, same-title save)
+    /// skips the full re-encode. Safe because every
+    /// mutation reload-merges first in the same main-actor
+    /// turn, so equality means defaults already hold this.
+    private var lastPersistedDrafts: [LocalDraft]?
 
     private var defaultsKey: String { Self.key(for: accountID) }
 
@@ -1680,6 +1210,7 @@ final class DraftBoxStore: ObservableObject {
     func reload() {
         let loaded = Self.load(accountID: accountID)
         drafts = loaded.drafts.sorted { $0.updatedAt > $1.updatedAt }
+        lastPersistedDrafts = drafts
         loadBlocked = loaded.blocked
         if loadBlocked { saveError = "save_failed" }
     }
@@ -1750,6 +1281,10 @@ final class DraftBoxStore: ObservableObject {
 
     @discardableResult
     private func persist() -> Bool {
+        if !loadBlocked, drafts == lastPersistedDrafts {
+            saveError = nil
+            return true
+        }
         guard !loadBlocked,
               let data = try? JSONEncoder().encode(drafts),
               data.count <= Self.maxEncodedBytes else {
@@ -1757,6 +1292,12 @@ final class DraftBoxStore: ObservableObject {
             return false
         }
         UserDefaults.standard.set(data, forKey: defaultsKey)
+        Self.decodeCacheLock.lock()
+        Self.decodeCache[defaultsKey] = (
+            data: data, drafts: drafts, blocked: false
+        )
+        Self.decodeCacheLock.unlock()
+        lastPersistedDrafts = drafts
         saveError = nil
         return true
     }
@@ -1766,12 +1307,28 @@ final class DraftBoxStore: ObservableObject {
     ) -> (drafts: [LocalDraft], blocked: Bool) {
         let key = Self.key(for: accountID)
         guard let data = UserDefaults.standard.data(forKey: key)
-        else { return ([], false) }
+        else {
+            decodeCacheLock.lock()
+            decodeCache[key] = nil
+            decodeCacheLock.unlock()
+            return ([], false)
+        }
+        decodeCacheLock.lock()
+        let cached = decodeCache[key]
+        decodeCacheLock.unlock()
+        if let cached, cached.data == data {
+            return (cached.drafts, cached.blocked)
+        }
         guard data.count <= maxEncodedBytes,
               let elements = try? JSONDecoder().decode(
                   [LossyElement<LocalDraft>].self, from: data
               ) else {
             archiveCorruptDefaults(data, key: key)
+            decodeCacheLock.lock()
+            decodeCache[key] = (
+                data: data, drafts: [], blocked: true
+            )
+            decodeCacheLock.unlock()
             return ([], true)
         }
         if elements.contains(where: { $0.value == nil }) {
@@ -1799,11 +1356,19 @@ final class DraftBoxStore: ObservableObject {
             total += draft.body.count
             result.append(draft)
         }
+        decodeCacheLock.lock()
+        decodeCache[key] = (
+            data: data, drafts: result, blocked: false
+        )
+        decodeCacheLock.unlock()
         return (result, false)
     }
 
     /// Account-deletion hook.
     nonisolated static func clear(accountID: UUID) {
+        decodeCacheLock.lock()
+        decodeCache[key(for: accountID)] = nil
+        decodeCacheLock.unlock()
         UserDefaults.standard.removeObject(forKey: key(for: accountID))
         UserDefaults.standard.removeObject(
             forKey: key(for: accountID) + ".corrupt"
@@ -1940,6 +1505,7 @@ struct DraftBoxView: View {
                         dismiss()
                     }
                 )
+                .opaqueSheetBackground()
             }
             .sheet(item: $editing) { draft in
                 DraftEditorView(
@@ -1951,6 +1517,7 @@ struct DraftBoxView: View {
                         dismiss()
                     }
                 )
+                .opaqueSheetBackground()
             }
         }
     }
@@ -2115,9 +1682,18 @@ final class BookmarkStore: ObservableObject {
     nonisolated static let maxURLCharacters = 2048
     nonisolated static let maxEncodedBytes = 2 * 1024 * 1024
 
+    /// Shared decode cache (66), same contract as
+    /// DraftBoxStore: byte-equality hit only, persist
+    /// refills, reload-merge stays exact.
+    private nonisolated static let decodeCacheLock = NSLock()
+    nonisolated(unsafe) private static var decodeCache:
+        (data: Data, bookmarks: [Bookmark], blocked: Bool)?
+
     @Published private(set) var bookmarks: [Bookmark] = []
     @Published private(set) var saveError: String?
     private var loadBlocked = false
+    /// Unchanged-snapshot encode skip (66), as DraftBox.
+    private var lastPersistedBookmarks: [Bookmark]?
 
     init() { reload() }
 
@@ -2125,8 +1701,22 @@ final class BookmarkStore: ObservableObject {
         guard let data = UserDefaults.standard.data(
             forKey: Self.defaultsKey
         ) else {
+            Self.decodeCacheLock.lock()
+            Self.decodeCache = nil
+            Self.decodeCacheLock.unlock()
             bookmarks = []
+            lastPersistedBookmarks = []
             loadBlocked = false
+            return
+        }
+        Self.decodeCacheLock.lock()
+        let cached = Self.decodeCache
+        Self.decodeCacheLock.unlock()
+        if let cached, cached.data == data {
+            bookmarks = cached.bookmarks
+            lastPersistedBookmarks = bookmarks
+            loadBlocked = cached.blocked
+            if loadBlocked { saveError = "save_failed" }
             return
         }
         guard data.count <= Self.maxEncodedBytes,
@@ -2137,6 +1727,12 @@ final class BookmarkStore: ObservableObject {
             bookmarks = []
             loadBlocked = true
             saveError = "save_failed"
+            Self.decodeCacheLock.lock()
+            Self.decodeCache = (
+                data: data, bookmarks: [], blocked: true
+            )
+            Self.decodeCacheLock.unlock()
+            lastPersistedBookmarks = bookmarks
             return
         }
         loadBlocked = false
@@ -2164,6 +1760,12 @@ final class BookmarkStore: ObservableObject {
                 )
                 return bookmark
             }
+        Self.decodeCacheLock.lock()
+        Self.decodeCache = (
+            data: data, bookmarks: bookmarks, blocked: false
+        )
+        Self.decodeCacheLock.unlock()
+        lastPersistedBookmarks = bookmarks
     }
 
     /// Bookmarks visible to an account: its own plus global ones.
@@ -2280,6 +1882,10 @@ final class BookmarkStore: ObservableObject {
 
     @discardableResult
     private func persist() -> Bool {
+        if !loadBlocked, bookmarks == lastPersistedBookmarks {
+            saveError = nil
+            return true
+        }
         guard !loadBlocked,
               let data = try? JSONEncoder().encode(bookmarks),
               data.count <= Self.maxEncodedBytes
@@ -2288,6 +1894,12 @@ final class BookmarkStore: ObservableObject {
             return false
         }
         UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        Self.decodeCacheLock.lock()
+        Self.decodeCache = (
+            data: data, bookmarks: bookmarks, blocked: false
+        )
+        Self.decodeCacheLock.unlock()
+        lastPersistedBookmarks = bookmarks
         saveError = nil
         return true
     }

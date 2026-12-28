@@ -20,15 +20,6 @@ final class ContentAuxStores: ObservableObject {
 struct ContentView: View {
     @ObservedObject var accountStore: AccountStore
     @ObservedObject var webViewStore: WebViewStore
-    /// B4 appearance, read imperatively here. Observation
-    /// lives in FeatureAppearanceRoot below so accent-picker
-    /// drag ticks re-apply tint/environment without
-    /// re-evaluating this whole body (toolbar, account bar,
-    /// web-view representables) per tick.
-    private var appearanceStore: AppearanceSettingsStore {
-        .shared
-    }
-
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -140,19 +131,23 @@ struct ContentView: View {
         webViewStore.selectedNavigationState
     }
 
+    /// Light/dark always follows the system colour scheme.
     private var effectiveDark: Bool {
-        appearanceStore.settings.theme.isDark(
-            systemScheme: systemColorScheme
-        )
+        systemColorScheme == .dark
     }
 
     var body: some View {
+        // 1.5.7 (61): the sheet host is a full-size overlay
+        // INSIDE the root view, not a 0x0 view in
+        // .background outside it. Presenting from a degenerate
+        // 0x0 frame made sheet open/close animate against the
+        // chat page (overlap flicker) and left the sheet's
+        // scroll edge / safe area miscomputed (settings text
+        // ghosting under the bar).
+        // The host itself is clear and hit-test-transparent, so
+        // the page underneath keeps every touch.
         withDialogs(withSheets(withLifecycle(rootContent)))
-            .modifier(FeatureAppearanceRoot(
-                store: appearanceStore,
-                systemScheme: systemColorScheme
-            ))
-            .background {
+            .overlay {
                 ToolbarSheetHost(
                     state: sheetState,
                     accountStore: accountStore,
@@ -160,7 +155,6 @@ struct ContentView: View {
                     taskBoard: taskBoard,
                     sharedSpaceStore: sharedSpaceStore,
                     workflowStore: workflowStore,
-                    appearanceStore: appearanceStore,
                     activatedIDs: activatedAccountIDs,
                     selectedAccount: selectedAccount,
                     onSelect: { selectAccount($0) },
@@ -180,6 +174,10 @@ struct ContentView: View {
                     }
                 )
             }
+            .background(
+                Color(uiColor: .systemBackground)
+                    .ignoresSafeArea()
+            )
     }
 
     private var rootContent: some View {
@@ -203,16 +201,6 @@ struct ContentView: View {
                 )
             ) { _ in
                 consumePendingAccountOpen()
-            }
-            .onChange(of: accountStore.themeMode) { _, newMode in
-                // Mirror external ThemeMode changes into B4
-                // (pure black already maps to dark; keep it).
-                let theme = appearanceStore.settings.theme
-                if theme.themeMode != newMode {
-                    appearanceStore.setTheme(
-                        AppearanceTheme(themeMode: newMode)
-                    )
-                }
             }
             .onChange(of: accountStore.loginStates) { _, states in
                 // A8: a successful sign-in re-arms the prompt
@@ -385,17 +373,6 @@ struct ContentView: View {
 
     @MainActor
     private func handleAppear() {
-
-            // B4 seed: first run after upgrade keeps the
-            // existing ThemeMode choice (see SettingsView).
-            if !appearanceStore.hadPersistedSettings {
-                let seeded = AppearanceTheme(
-                    themeMode: accountStore.themeMode
-                )
-                if appearanceStore.settings.theme != seeded {
-                    appearanceStore.setTheme(seeded)
-                }
-            }
             // B3/C4 rule lists compile on demand at first
             // web-view creation (makeWebView), not at
             // launch: domain lock is opt-in (default off)
@@ -534,6 +511,21 @@ struct ContentView: View {
                 try? await Task.sleep(
                     nanoseconds: 1_200_000_000
                 )
+                // Wait for the first screen (66): avatar
+                // decode is utility-priority but still CPU;
+                // starting it mid-first-load competed with
+                // the visible page. Bounded like the login
+                // sweep; letter tiles cover the wait.
+                var avatarWaited = 0
+                while webViewStore.selectedNavigationState
+                        .isLoading,
+                      avatarWaited < 10 {
+                    try? await Task.sleep(
+                        nanoseconds: 1_000_000_000
+                    )
+                    avatarWaited += 1
+                    if Task.isCancelled { return }
+                }
                 await AvatarPredecodeCache.shared.prewarm(
                     snapshot: snapshot
                 )
@@ -546,6 +538,7 @@ struct ContentView: View {
         view
             .sheet(isPresented: $showingCreateGroup) {
                 WorkGroupEditView(store: accountStore, group: nil)
+                    .opaqueSheetBackground()
             }
             .sheet(item: groupBinding) { group in
                 WorkGroupDetailView(
@@ -562,6 +555,7 @@ struct ContentView: View {
                     onSelectAccount: { selectAccount($0) },
                     onOpenThread: { account, url in openThread(account: account, url: url) }
                 )
+                .opaqueSheetBackground()
             }
             .sheet(item: feedShareBinding) { box in
                 NavigationStack {
@@ -584,12 +578,15 @@ struct ContentView: View {
                     .navigationBarTitleDisplayMode(.inline)
                 }
                 .presentationDetents([.medium])
+                .opaqueSheetBackground()
             }
             .sheet(isPresented: $showingAddAccount) {
                 AccountEditView(store: accountStore, webViewStore: webViewStore, account: nil)
+                    .opaqueSheetBackground()
             }
             .sheet(item: $editingAccount) { account in
                 AccountEditView(store: accountStore, webViewStore: webViewStore, account: account)
+                    .opaqueSheetBackground()
             }
     }
 
@@ -749,9 +746,13 @@ struct ContentView: View {
         }
     }
 
-    /// Account-bar height: 52pt items + 6pt inner vertical padding
-    /// + 6pt outer vertical padding (see `accountBar`).
-    private static let accountBarHeight: CGFloat = 76
+    /// Account-bar height: 48pt items + 6pt inner vertical
+    /// padding x2 + 6pt outer vertical padding x2 (see
+    /// `accountBar`). 1.5.7 (61): items 52->48 so the capsule
+    /// rhythm matches the toolbar row (48pt, 36pt circles,
+    /// 6pt spacing; 62: toolbar inset 15.5pt so its first
+    /// circle edge aligns this bar's first capsule edge).
+    private static let accountBarHeight: CGFloat = 72
 
     /// Top toolbar: ONE row, everything visible, no scrolling
     /// strip. 1.5.7 (60): the old layout fixed back/forward/
@@ -763,11 +764,22 @@ struct ContentView: View {
     /// least-used actions (manual continue, open in Safari)
     /// moved into the tools menu, and the maximum row --
     /// back/forward/reload + task board + workflows + spaces +
-    /// accounts + tools + settings = 9 x 36pt + 8 x 5pt spacing
-    /// + divider + 16pt padding = 381pt -- fits 393pt whole.
-    /// No scroll view, no edge-fade overlay, nothing half-cut.
+    /// accounts + tools + settings = 9 buttons -- fits 393pt
+    /// whole. No scroll view, no edge-fade overlay, nothing
+    /// half-cut.
+    ///
+    /// 1.5.7 (61): buttons are equal flexible cells across
+    /// the full row (36pt circle centred in a ~41pt cell at
+    /// 393pt with 12pt insets, cell = hit area), instead of
+    /// fixed 36pt buttons packed left with 5pt spacing, 8pt
+    /// insets and a trailing Spacer. The old row read crowded
+    /// and its first button sat 12pt left of the account
+    /// bar's first capsule; now both bars share the 12pt
+    /// horizontal inset, 48pt row height and 6pt rhythm, and
+    /// fewer buttons (task board / spaces off) spread evenly
+    /// instead of bunching at the leading edge.
     private var toolbar: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 0) {
             Button(action: goBack) {
                 toolbarIcon("chevron.left")
             }
@@ -900,7 +912,9 @@ struct ContentView: View {
                         Color(uiColor: .secondarySystemFill),
                         in: Circle()
                     )
-                    .contentShape(Circle())
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel(
                 accountStore.t("feature_tools")
@@ -921,11 +935,13 @@ struct ContentView: View {
             }
             .toolbarIconButton()
             .accessibilityLabel(accountStore.t("settings"))
-
-            Spacer(minLength: 0)
         }
         .font(.body)
-        .padding(.horizontal, 8)
+        // 1.5.7 (62): 15.5pt (was 12) so the first/last 36pt
+        // circle's edge lines up with the account bar's first
+        // capsule edge (12 outer + 6 inner = 18pt; at 9
+        // buttons the centred circle sat ~3.5pt inside it).
+        .padding(.horizontal, 15.5)
         .frame(height: 48)
         .background(LegacySurface.fill)
         .overlay(alignment: .bottom) {
@@ -1154,7 +1170,7 @@ struct ContentView: View {
                     addAccountMenu
                         .id("add-account")
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 6)
             }
             .onChange(of: accountStore.selectedAccountID) { _, newID in
@@ -1223,12 +1239,12 @@ struct ContentView: View {
                         Color.secondary.opacity(0.55),
                         style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
                     )
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 40)
                 Image(systemName: "plus")
                     .font(.headline)
                     .foregroundColor(.secondary)
             }
-            .frame(width: 52, height: 52)
+            .frame(width: 48, height: 48)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -1243,7 +1259,7 @@ struct ContentView: View {
             openedGroupID = group.id
         } label: {
             HStack(spacing: containsSelected ? 8 : 0) {
-                WorkGroupAvatarView(group: group, size: 44, circular: true)
+                WorkGroupAvatarView(group: group, size: 40, circular: true)
                 if containsSelected {
                     Text(group.name)
                         .font(.subheadline.weight(.semibold))
@@ -1251,11 +1267,18 @@ struct ContentView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: 180, alignment: .leading)
+                        .transition(.opacity)
                 }
             }
             .padding(.leading, 4)
             .padding(.trailing, containsSelected ? 14 : 4)
-            .frame(height: 52)
+            .frame(height: 48)
+            // 1.5.7 (61): clip to the capsule while its width
+            // animates. Unclipped, the inserted name text kept
+            // its full width during the 0.18s expansion and
+            // painted over the neighbouring capsule -- the
+            // switch-instant ghost image.
+            .clipShape(Capsule())
             .contentShape(Capsule())
             .selectionPill(
                 isSelected: containsSelected,
@@ -1287,7 +1310,7 @@ struct ContentView: View {
             HStack(spacing: isSelected ? 8 : 0) {
                 AccountAvatarView(
                     store: accountStore, account: account,
-                    size: 44, circular: true
+                    size: 40, circular: true
                 )
                 if isSelected {
                     Text(account.displayName)
@@ -1296,11 +1319,13 @@ struct ContentView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: 220, alignment: .leading)
+                        .transition(.opacity)
                 }
             }
             .padding(.leading, 4)
             .padding(.trailing, isSelected ? 14 : 4)
-            .frame(height: 52)
+            .frame(height: 48)
+            .clipShape(Capsule())
             .contentShape(Capsule())
             .selectionPill(
                 isSelected: isSelected,
@@ -1565,6 +1590,18 @@ struct ContentView: View {
                       store.selectedAccountID == selectedID
                 else { break }
             }
+            // Timed out with the selected page still loading
+            // (66): abandon this round instead of starting
+            // the second WebContent process against a slow
+            // first load -- exactly the competition the wait
+            // exists to avoid. The next selection re-arms.
+            guard !webStore.selectedNavigationState.isLoading
+            else {
+                if prewarmScheduledID == selectedID {
+                    prewarmScheduledID = nil
+                }
+                return
+            }
             guard !Task.isCancelled,
                   store.selectedAccountID == selectedID,
                   scenePhase == .active,
@@ -1745,7 +1782,18 @@ struct ContentView: View {
                 url: WebViewStore.homeURL
             )
         }
-        accountStore.refreshLoginState(id: account.id)
+        // Deferred like the identity probe (66): the cookie
+        // sweep ran synchronously in the switch turn,
+        // competing with page creation/teardown. 450ms,
+        // still-selected + foreground re-checked.
+        let refreshID = account.id
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            if accountStore.selectedAccountID == refreshID,
+               scenePhase == .active {
+                accountStore.refreshLoginState(id: refreshID)
+            }
+        }
     }
 
     private func deleteAccount(_ account: Account) {
@@ -2225,7 +2273,6 @@ private struct ToolbarSheetHost: View {
     let taskBoard: TaskBoardStore
     let sharedSpaceStore: SharedSpaceStore
     let workflowStore: WorkflowStore
-    let appearanceStore: AppearanceSettingsStore
     let activatedIDs: Set<UUID>
     let selectedAccount: Account?
     var onSelect: (Account) -> Void
@@ -2235,8 +2282,12 @@ private struct ToolbarSheetHost: View {
     var onFeed: (UUID, [UUID], Account) -> Void
 
     var body: some View {
+        // Full-size presenter (see ContentView.body): sheets
+        // animate from the real screen geometry, and the
+        // clear host never takes a touch from the page.
         Color.clear
-            .frame(width: 0, height: 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(false)
             .sheet(isPresented: $state.showingAccountList) {
                 AccountListView(
                     store: accountStore,
@@ -2245,6 +2296,7 @@ private struct ToolbarSheetHost: View {
                     onDelete: onDelete,
                     onOpenGroup: onOpenGroup
                 )
+                .opaqueSheetBackground()
             }
             .sheet(isPresented: $state.showingTaskBoard) {
                 TaskBoardView(
@@ -2254,6 +2306,7 @@ private struct ToolbarSheetHost: View {
                     activatedIDs: activatedIDs,
                     onOpen: onOpenThread
                 )
+                .opaqueSheetBackground()
             }
             .sheet(isPresented: $state.showingManualContinue) {
                 if let source = selectedAccount {
@@ -2266,6 +2319,7 @@ private struct ToolbarSheetHost: View {
                         },
                         onSwitchTarget: onSelect
                     )
+                    .opaqueSheetBackground()
                 }
             }
             .sheet(isPresented: $state.showingSharedSpaces) {
@@ -2275,18 +2329,20 @@ private struct ToolbarSheetHost: View {
                     onFeed: onFeed,
                     onSelectAccount: onSelect
                 )
+                .opaqueSheetBackground()
             }
             .sheet(isPresented: $state.showingWorkflows) {
                 WorkflowListView(
                     store: accountStore, workflowStore: workflowStore
                 )
+                .opaqueSheetBackground()
             }
             .sheet(isPresented: $state.showingSettings) {
                 SettingsView(
                     store: accountStore, spaceStore: sharedSpaceStore,
                     webViewStore: webViewStore,
-                    appearanceStore: appearanceStore
                 )
+                .opaqueSheetBackground()
             }
             // C3: bookmarks (own + global), bookmark-current
             // page, open navigates the selected account.
@@ -2309,6 +2365,7 @@ private struct ToolbarSheetHost: View {
                         }
                     }
                 )
+                .opaqueSheetBackground()
             }
             // B8: per-account drafts; use fills the composer,
             // never auto-sends.
@@ -2326,30 +2383,8 @@ private struct ToolbarSheetHost: View {
                             }
                         }
                     )
+                    .opaqueSheetBackground()
                 }
             }
-    }
-}
-
-/// B4 root application, isolated observation: only this
-/// modifier re-evaluates when appearance settings change
-/// (accent-picker drags included), re-applying colour scheme,
-/// tint, density/accent environment and the pure-black
-/// background. ContentView's body is not subscribed.
-private struct FeatureAppearanceRoot: ViewModifier {
-    @ObservedObject var store: AppearanceSettingsStore
-    var systemScheme: ColorScheme
-
-    func body(content: Content) -> some View {
-        content
-            .featureAppearance(
-                store.settings, systemScheme: systemScheme
-            )
-            .background(
-                store.settings.theme.backgroundColor(
-                    systemScheme: systemScheme
-                )
-                .ignoresSafeArea()
-            )
     }
 }

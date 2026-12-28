@@ -1043,20 +1043,9 @@ final class WorkflowStore: ObservableObject {
         ))
     }
 
-    private func encodeStoreOffMain() -> Data? {
-        let templates = templates
-        let runs = runs
-        let breakers = breakers
-        return Self.ioQueue.sync {
-            Self.encodeStore(
-                templates: templates, runs: runs, breakers: breakers
-            )
-        }
-    }
-
     /// Prefix cap that avoids scanning/copying short strings:
     /// character count never exceeds UTF-8 byte count.
-    private static func capped(_ text: String, _ limit: Int) -> String {
+    private nonisolated static func capped(_ text: String, _ limit: Int) -> String {
         text.utf8.count > limit ? String(text.prefix(limit)) : text
     }
 
@@ -1065,7 +1054,7 @@ final class WorkflowStore: ObservableObject {
     /// slimming pass must shed. The caller re-encodes and
     /// re-checks the real byte count, so an underestimate just
     /// means another pass, never an oversized write.
-    private static func estimatedBytes(of run: WorkflowRun) -> Int {
+    private nonisolated static func estimatedBytes(of run: WorkflowRun) -> Int {
         var total = 1_024 + run.title.utf8.count + run.task.utf8.count
             + run.summary.utf8.count + run.baselineAssistantText.utf8.count
             + (run.attention?.rawText.utf8.count ?? 0)
@@ -1083,12 +1072,22 @@ final class WorkflowStore: ObservableObject {
     /// least destructive first. `stage` only advances when a
     /// stage has nothing left to shed, so estimate-driven stages
     /// (excerpt/drop oldest finished runs) repeat until the
-    /// encoded size actually fits. Mutates the in-memory state
-    /// so memory and disk stay identical; returns false when
-    /// nothing more can be shed.
-    private func slimStoreForPersist(excessBytes: Int, stage: inout Int) -> Bool {
+    /// encoded size actually fits. Runs on copies on the IO
+    /// queue (66; it used to slim on the main actor between
+    /// two ioQueue.sync blocks); the caller applies the
+    /// slimmed copies back so memory and disk stay identical.
+    /// Returns false when nothing more can be shed.
+    private nonisolated static func slimStoreForPersist(
+        templates: inout [WorkflowTemplate],
+        runs: inout [WorkflowRun],
+        breakers: inout [WorkflowBreaker],
+        excessBytes: Int, stage: inout Int
+    ) -> Bool {
         while stage <= 10 {
-            if applySlimStage(stage, excessBytes: excessBytes) {
+            if applySlimStage(
+                stage, templates: &templates, runs: &runs,
+                breakers: &breakers, excessBytes: excessBytes
+            ) {
                 return true
             }
             stage += 1
@@ -1096,7 +1095,13 @@ final class WorkflowStore: ObservableObject {
         return false
     }
 
-    private func applySlimStage(_ stage: Int, excessBytes: Int) -> Bool {
+    private nonisolated static func applySlimStage(
+        _ stage: Int,
+        templates: inout [WorkflowTemplate],
+        runs: inout [WorkflowRun],
+        breakers: inout [WorkflowBreaker],
+        excessBytes: Int
+    ) -> Bool {
         func isTerminal(_ run: WorkflowRun) -> Bool {
             run.status == .completed || run.status == .cancelled
                 || run.status == .failed
@@ -1250,52 +1255,191 @@ final class WorkflowStore: ObservableObject {
     /// irreversible (sending a prompt) must check this: a baseline
     /// or attempt marker that only exists in memory does not
     /// survive a relaunch, so sending anyway can duplicate.
+    ///
+    /// 66: encode + slim + rotation + write are ONE ioQueue
+    /// work item. The old persist blocked the main actor
+    /// twice (ioQueue.sync to encode, slim on the main
+    /// actor, ioQueue.sync to write). This synchronous form
+    /// remains for manual paths (create/delete/clear) and
+    /// the pre-send saveState markers, whose contract is
+    /// durable-before-return; engine checked paths use
+    /// persistCheckedAsync() and suspend instead of
+    /// blocking the main thread, with the same durability
+    /// point (the await completes only after the write).
     @discardableResult
     private func persist() -> Bool {
         guard isLoaded, !persistenceBlocked else {
             saveError = "save_failed"
             return false
         }
-        guard var data = encodeStoreOffMain() else {
-            saveError = "save_failed"
-            return false
-        }
-        var slimStage = 0
-        while data.count > Self.maxStoreFileBytes {
-            guard slimStoreForPersist(
-                excessBytes: data.count - Self.maxStoreFileBytes,
-                stage: &slimStage
-            ), let slimmed = encodeStoreOffMain() else {
-                saveError = "save_failed"
-                return false
-            }
-            data = slimmed
-        }
-        // Dedupe + rotation + write on the serial IO queue.
         persistGeneration += 1
         pendingPersistTask?.cancel()
         pendingPersistTask = nil
+        let templates = templates
+        let runs = runs
+        let breakers = breakers
+        let url = fileURL
+        let cachedBefore = committedCache
+        let backupBefore = lastBackupData
         let outcome: PersistOutcome = Self.ioQueue.sync {
-            Self.performPersistIO(
-                data: data, url: fileURL,
-                cachedBefore: committedCache,
-                backupBefore: lastBackupData
+            Self.performPersistWork(
+                templates: templates, runs: runs,
+                breakers: breakers, url: url,
+                cachedBefore: cachedBefore,
+                backupBefore: backupBefore
             )
+        }
+        // Main was blocked for the whole write, so state
+        // cannot have moved since capture: applying the
+        // slimmed copies back is exact.
+        applyPersistOutcome(
+            outcome, generation: persistGeneration,
+            capturedTemplates: templates, capturedRuns: runs,
+            capturedBreakers: breakers
+        )
+        return outcome.success
+    }
+
+    /// Checked persist for engine paths: same durability
+    /// contract as persist() (returns only after the write
+    /// lands on the serial IO queue), but the main actor
+    /// suspends instead of blocking, so the UI stays live
+    /// through encode/slim/fsync.
+    @discardableResult
+    private func persistCheckedAsync() async -> Bool {
+        guard isLoaded, !persistenceBlocked else {
+            saveError = "save_failed"
+            return false
+        }
+        persistGeneration += 1
+        let generation = persistGeneration
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
+        let templates = templates
+        let runs = runs
+        let breakers = breakers
+        let url = fileURL
+        let cachedBefore = committedCache
+        let backupBefore = lastBackupData
+        let outcome = await withCheckedContinuation {
+            (continuation: CheckedContinuation<PersistOutcome, Never>) in
+            Self.ioQueue.async {
+                continuation.resume(returning: Self.performPersistWork(
+                    templates: templates, runs: runs,
+                    breakers: breakers, url: url,
+                    cachedBefore: cachedBefore,
+                    backupBefore: backupBefore
+                ))
+            }
+        }
+        applyPersistOutcome(
+            outcome, generation: generation,
+            capturedTemplates: templates, capturedRuns: runs,
+            capturedBreakers: breakers
+        )
+        return outcome.success
+    }
+
+    /// Applies a finished persist work item on the main
+    /// actor. A superseded generation (a newer persist was
+    /// enqueued after this one; IO order is enqueue order,
+    /// so the newer write lands after and owns the cache /
+    /// error state) publishes nothing. Slimmed state is
+    /// applied only when memory still equals the captured
+    /// snapshot -- an interleaved mutation during the
+    /// async wait must never be clobbered by the slimming
+    /// of an older snapshot (the next persist re-slims).
+    private func applyPersistOutcome(
+        _ outcome: PersistOutcome,
+        generation: Int,
+        capturedTemplates: [WorkflowTemplate],
+        capturedRuns: [WorkflowRun],
+        capturedBreakers: [WorkflowBreaker]
+    ) {
+        guard generation == persistGeneration else { return }
+        if let slimmed = outcome.slimmed,
+           templates == capturedTemplates,
+           runs == capturedRuns,
+           breakers == capturedBreakers {
+            templates = slimmed.templates
+            runs = slimmed.runs
+            breakers = slimmed.breakers
         }
         committedCache = outcome.cache
         lastBackupData = outcome.lastBackup
         if outcome.success {
             if saveError != nil { saveError = nil }
-            return true
+        } else {
+            saveError = "save_failed"
         }
-        saveError = "save_failed"
-        return false
     }
 
     struct PersistOutcome {
         var success: Bool
         var cache: (size: Int64, modified: Date, data: Data)?
         var lastBackup: Data?
+        /// State after slimming, when slimming changed it.
+        var slimmed: (
+            templates: [WorkflowTemplate],
+            runs: [WorkflowRun],
+            breakers: [WorkflowBreaker]
+        )? = nil
+    }
+
+    /// Encode + slim-until-fits + dedupe/rotation/write,
+    /// as one IO-queue work item (66). Slimming runs on
+    /// copies here, never on the main actor.
+    private nonisolated static func performPersistWork(
+        templates: [WorkflowTemplate],
+        runs: [WorkflowRun],
+        breakers: [WorkflowBreaker],
+        url: URL,
+        cachedBefore: (size: Int64, modified: Date, data: Data)?,
+        backupBefore: Data?
+    ) -> PersistOutcome {
+        var templates = templates
+        var runs = runs
+        var breakers = breakers
+        var slimmed = false
+        func failure() -> PersistOutcome {
+            PersistOutcome(
+                success: false, cache: cachedBefore,
+                lastBackup: backupBefore,
+                slimmed: slimmed
+                    ? (templates: templates, runs: runs,
+                       breakers: breakers)
+                    : nil
+            )
+        }
+        guard var data = encodeStore(
+            templates: templates, runs: runs, breakers: breakers
+        ) else { return failure() }
+        var slimStage = 0
+        while data.count > maxStoreFileBytes {
+            guard slimStoreForPersist(
+                templates: &templates, runs: &runs,
+                breakers: &breakers,
+                excessBytes: data.count - maxStoreFileBytes,
+                stage: &slimStage
+            ), let reEncoded = encodeStore(
+                templates: templates, runs: runs,
+                breakers: breakers
+            ) else { return failure() }
+            slimmed = true
+            data = reEncoded
+        }
+        var outcome = performPersistIO(
+            data: data, url: url,
+            cachedBefore: cachedBefore,
+            backupBefore: backupBefore
+        )
+        if slimmed {
+            outcome.slimmed = (
+                templates: templates, runs: runs,
+                breakers: breakers
+            )
+        }
+        return outcome
     }
 
     /// Bumped by every persist (sync or async flush); a
@@ -1305,12 +1449,14 @@ final class WorkflowStore: ObservableObject {
 
     /// Coalesced async persist for non-critical mutations
     /// (unchecked mutateRun progress/status transitions).
-    /// Checked paths (mutateNode / mutateRunChecked -- attempt
-    /// markers, baselines, anything preceding an irreversible
-    /// send) and manual create/delete/template paths keep the
-    /// synchronous persist() durability contract. The flush
-    /// captures memory at fire time; a sync persist in the
-    /// meantime writes the same state and cancels this.
+    /// Checked paths (mutateNode / mutateRunChecked --
+    /// attempt markers, baselines, anything preceding an
+    /// irreversible send) keep the durability contract via
+    /// persistCheckedAsync(); manual create/delete/template
+    /// paths and pre-send saveState markers keep the
+    /// synchronous persist(). The flush captures memory at
+    /// fire time; a checked/sync persist in the meantime
+    /// writes the same state and cancels this.
     /// Trade-off: killing the app inside the 600ms window
     /// loses the last non-critical transition (e.g. a pause
     /// flag), which the next checked persist would have
@@ -1325,7 +1471,7 @@ final class WorkflowStore: ObservableObject {
         }
     }
 
-    private func flushPersistAsync(slimPass: Int = 0) {
+    private func flushPersistAsync() {
         guard isLoaded, !persistenceBlocked else {
             saveError = "save_failed"
             return
@@ -1339,67 +1485,21 @@ final class WorkflowStore: ObservableObject {
         let cachedBefore = committedCache
         let backupBefore = lastBackupData
         Self.ioQueue.async { [weak self] in
-            guard let data = Self.encodeStore(
+            let outcome = Self.performPersistWork(
                 templates: templates, runs: runs,
-                breakers: breakers
-            ) else {
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    MainActor.assumeIsolated {
-                        if generation == self.persistGeneration {
-                            self.saveError = "save_failed"
-                        }
-                    }
-                }
-                return
-            }
-            if data.count > Self.maxStoreFileBytes {
-                // Slimming mutates in-memory state; do it on
-                // the main actor only if still current, then
-                // re-flush the slimmed state.
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    MainActor.assumeIsolated {
-                        guard generation
-                            == self.persistGeneration else {
-                            return
-                        }
-                        var stage = slimPass
-                        guard slimPass < 12,
-                              self.slimStoreForPersist(
-                                  excessBytes: data.count
-                                      - Self.maxStoreFileBytes,
-                                  stage: &stage
-                              ) else {
-                            self.saveError = "save_failed"
-                            return
-                        }
-                        self.flushPersistAsync(
-                            slimPass: slimPass + 1
-                        )
-                    }
-                }
-                return
-            }
-            let outcome = Self.performPersistIO(
-                data: data, url: url,
+                breakers: breakers, url: url,
                 cachedBefore: cachedBefore,
                 backupBefore: backupBefore
             )
             DispatchQueue.main.async {
                 guard let self else { return }
                 MainActor.assumeIsolated {
-                    guard generation == self.persistGeneration
-                    else { return }
-                    self.committedCache = outcome.cache
-                    self.lastBackupData = outcome.lastBackup
-                    if outcome.success {
-                        if self.saveError != nil {
-                            self.saveError = nil
-                        }
-                    } else {
-                        self.saveError = "save_failed"
-                    }
+                    self.applyPersistOutcome(
+                        outcome, generation: generation,
+                        capturedTemplates: templates,
+                        capturedRuns: runs,
+                        capturedBreakers: breakers
+                    )
                 }
             }
         }
@@ -1614,6 +1714,44 @@ final class WorkflowStore: ObservableObject {
         }
         return found && result.persisted
     }
+
+    /// Async checked mutation (66): same durability point
+    /// as mutateRunChecked, but the persist suspends the
+    /// engine instead of blocking the main thread. Engine
+    /// paths use this; the synchronous form remains only
+    /// for the pre-send saveState markers, whose closure
+    /// contract is durable-before-return.
+    @discardableResult
+    private func mutateRunCheckedAsync(
+        _ runID: UUID,
+        _ change: (inout WorkflowRun) -> Void
+    ) async -> (run: WorkflowRun?, persisted: Bool) {
+        guard let index = runs.firstIndex(where: { $0.id == runID }) else {
+            return (nil, false)
+        }
+        var run = runs[index]
+        change(&run)
+        if run != runs[index] {
+            run.updatedAt = Date()
+            runs[index] = run
+        }
+        return (run, await persistCheckedAsync())
+    }
+
+    @discardableResult
+    private func mutateNodeAsync(
+        runID: UUID,
+        nodeID: String,
+        _ change: (inout WorkflowNode) -> Void
+    ) async -> Bool {
+        var found = false
+        let result = await mutateRunCheckedAsync(runID) { run in
+            guard let index = run.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+            found = true
+            change(&run.nodes[index])
+        }
+        return found && result.persisted
+    }
 }
 
 // MARK: - Execution loop
@@ -1734,7 +1872,7 @@ extension WorkflowStore {
             if blockedID == nil,
                let blocked = run.nodes.first(where: { $0.status == .pending }) {
                 blockedID = blocked.id
-                mutateNode(runID: runID, nodeID: blocked.id) { node in
+                await mutateNodeAsync(runID: runID, nodeID: blocked.id) { node in
                     node.status = .failed
                     node.lastError = t("workflow_blocked")
                     node.leaseExpiresAt = nil
@@ -1944,7 +2082,7 @@ extension WorkflowStore {
                 accountName(workerID)
             )
         }
-        mutateNode(runID: runID, nodeID: nodeID) { node in
+        await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
             node.status = .running
             node.executorAccountID = workerID
             if !isResume {
@@ -1975,7 +2113,7 @@ extension WorkflowStore {
         case .cancelled:
             return
         case .attention(let attention):
-            recordStepFailure(
+            await recordStepFailure(
                 runID: runID, nodeID: nodeID,
                 accountID: workerID, capability: node.capability,
                 attention: attention
@@ -2014,7 +2152,7 @@ extension WorkflowStore {
             : (acceptedByUser ? nil : WorkflowPrompts.poisonReason(output: candidate))
         let output = String(candidate.prefix(60_000))
         let summary = delivery?.summary ?? String(output.prefix(200))
-        mutateNode(runID: runID, nodeID: nodeID) { node in
+        await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
             node.output = output
             node.outputSummary = summary
             node.status = .verifying
@@ -2024,7 +2162,7 @@ extension WorkflowStore {
             node.leaseExpiresAt = Date().addingTimeInterval(Self.leaseSeconds)
         }
         if let reason = poison {
-            mutateNode(runID: runID, nodeID: nodeID) { node in
+            await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                 node.poisoned = true
                 node.poisonReason = reason
             }
@@ -2047,7 +2185,7 @@ extension WorkflowStore {
         // eligible critic the skip path, or a lenient critic reply,
         // could otherwise PASS a node that produced nothing.
         guard !node.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            mutateNode(runID: runID, nodeID: nodeID) { node in
+            await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                 node.status = .verifying
                 node.poisoned = true
                 node.poisonReason = "empty"
@@ -2113,7 +2251,7 @@ extension WorkflowStore {
                 accountName(criticID)
             )
         }
-        mutateNode(runID: runID, nodeID: nodeID) { node in
+        await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
             node.status = .verifying
             node.criticAccountID = criticID
             node.leaseExpiresAt = Date().addingTimeInterval(Self.leaseSeconds)
@@ -2137,7 +2275,7 @@ extension WorkflowStore {
         case .cancelled:
             return
         case .attention(let attention):
-            recordStepFailure(
+            await recordStepFailure(
                 runID: runID, nodeID: nodeID,
                 accountID: criticID, capability: node.capability,
                 attention: attention
@@ -2174,7 +2312,7 @@ extension WorkflowStore {
         // none of them may commit an empty deliverable.
         if verdict == .pass,
            node.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            mutateNode(runID: runID, nodeID: nodeID) { node in
+            await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                 node.status = .verifying
                 node.poisoned = true
                 node.poisonReason = "empty"
@@ -2192,7 +2330,7 @@ extension WorkflowStore {
         }
         switch verdict {
         case .pass:
-            mutateNode(runID: runID, nodeID: nodeID) { node in
+            await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                 node.status = .committed
                 node.reviewVerdict = .pass
                 node.reviewReason = reason
@@ -2216,7 +2354,7 @@ extension WorkflowStore {
         case .rework:
             let newCount = node.reworkCount + 1
             if newCount > Self.maxRework {
-                mutateNode(runID: runID, nodeID: nodeID) { node in
+                await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                     node.status = .failed
                     node.reviewVerdict = .rework
                     node.reviewReason = reason
@@ -2231,7 +2369,7 @@ extension WorkflowStore {
                 ))
                 return
             }
-            mutateNode(runID: runID, nodeID: nodeID) { node in
+            await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                 node.status = .rework
                 node.reviewVerdict = .rework
                 node.reviewReason = reason
@@ -2244,7 +2382,7 @@ extension WorkflowStore {
             }
             mutateRun(runID) { $0.phase = .executing }
         case .replan:
-            mutateNode(runID: runID, nodeID: nodeID) { node in
+            await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                 node.reviewVerdict = .replan
                 node.reviewReason = reason
                 node.leaseExpiresAt = nil
@@ -2336,7 +2474,7 @@ extension WorkflowStore {
         accountID: UUID,
         capability: WorkflowCapability,
         attention: WorkflowAttention
-    ) {
+    ) async {
         let penalised: [WorkflowAttention.Kind] = [
             .sendFailed, .replyTimeout, .outputMissing, .stepFailed
         ]
@@ -2360,7 +2498,7 @@ extension WorkflowStore {
         let key = failureKey(accountID: accountID, capability: capability)
         let count = (consecutiveFailures[key] ?? 0) + 1
         consecutiveFailures[key] = count
-        mutateNode(runID: runID, nodeID: nodeID) { node in
+        await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
             if !node.failedAccountIDs.contains(accountID) {
                 node.failedAccountIDs.append(accountID)
             }
@@ -2386,7 +2524,7 @@ extension WorkflowStore {
         ))
         consecutiveFailures[key] = 0
         var poisoned = false
-        mutateNode(runID: runID, nodeID: nodeID) { node in
+        await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
             if !node.breakerAccountIDs.contains(accountID) {
                 node.breakerAccountIDs.append(accountID)
             }
@@ -2396,7 +2534,7 @@ extension WorkflowStore {
                 poisoned = true
             }
         }
-        persist()
+        await persistCheckedAsync()
         if poisoned {
             setAttention(runID: runID, attention: WorkflowAttention(
                 kind: .poisonOutput,
@@ -3171,7 +3309,7 @@ extension WorkflowStore {
             await handleSkip(runID: runID, attention: attention, nodeID: nodeID)
         case .acceptOutput:
             if let nodeID {
-                mutateNode(runID: runID, nodeID: nodeID) { node in
+                await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                     node.poisoned = false
                     node.poisonReason = ""
                 }
@@ -3250,7 +3388,7 @@ extension WorkflowStore {
             }
         default:
             if let nodeID {
-                mutateNode(runID: runID, nodeID: nodeID) { node in
+                await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                     node.status = .skipped
                     node.finishedAt = Date()
                     node.leaseExpiresAt = nil
@@ -3336,7 +3474,7 @@ extension WorkflowStore {
                 // machine (evidence-check an unknown attempt, or
                 // capture a fresh baseline and actually send).
                 if let nodeID {
-                    mutateNode(runID: runID, nodeID: nodeID) { node in
+                    await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                         Self.normalizeOrphanedNode(&node)
                     }
                 }
@@ -3361,7 +3499,7 @@ extension WorkflowStore {
             )
         case .verdictParseFailed:
             if let nodeID {
-                mutateNode(runID: runID, nodeID: nodeID) { node in
+                await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                     node.sendState = WorkflowSendState()
                 }
                 await reviewNode(runID: runID, nodeID: nodeID)
@@ -3369,7 +3507,7 @@ extension WorkflowStore {
         case .poisonOutput:
             // Redispatch the node (poison flag cleared, new attempt).
             if let nodeID {
-                mutateNode(runID: runID, nodeID: nodeID) { node in
+                await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                     node.poisoned = false
                     node.poisonReason = ""
                     node.breakerAccountIDs = []
@@ -3385,7 +3523,7 @@ extension WorkflowStore {
             && run.node(id: nodeID ?? "")?.status == .failed:
             // Rework-exhausted node: user grants another round.
             if let nodeID {
-                mutateNode(runID: runID, nodeID: nodeID) { node in
+                await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                     node.status = .rework
                     node.reworkCount = 0
                     node.output = ""
@@ -3409,7 +3547,7 @@ extension WorkflowStore {
             // running node returns to the pool instead of staying
             // invisible to the picker and looping on blocked.
             if let nodeID {
-                mutateNode(runID: runID, nodeID: nodeID) { node in
+                await mutateNodeAsync(runID: runID, nodeID: nodeID) { node in
                     Self.normalizeOrphanedNode(&node)
                 }
             }
@@ -3434,7 +3572,7 @@ extension WorkflowStore {
             return
         case .attention(let attention):
             if let nodeID, let node = run.node(id: nodeID) {
-                recordStepFailure(
+                await recordStepFailure(
                     runID: runID, nodeID: nodeID,
                     accountID: accountID, capability: node.capability,
                     attention: attention

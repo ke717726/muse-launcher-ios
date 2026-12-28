@@ -187,15 +187,19 @@ struct AccountListView: View {
             }
             .sheet(isPresented: $showingAdd) {
                 AccountEditView(store: store, webViewStore: webViewStore, account: nil)
+                    .opaqueSheetBackground()
             }
             .sheet(item: $editingAccount) { account in
                 AccountEditView(store: store, webViewStore: webViewStore, account: account)
+                    .opaqueSheetBackground()
             }
             .sheet(isPresented: $showingCreateGroup) {
                 WorkGroupEditView(store: store, group: nil)
+                    .opaqueSheetBackground()
             }
             .sheet(item: $editingGroup) { group in
                 WorkGroupEditView(store: store, group: group)
+                    .opaqueSheetBackground()
             }
             .confirmationDialog(
                 store.t("delete_account_title"),

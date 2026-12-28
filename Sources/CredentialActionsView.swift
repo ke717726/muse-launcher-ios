@@ -17,8 +17,8 @@ import UIKit
 ///   presenting the result sheet or an error alert during that
 ///   animation is dropped by SwiftUI while the binding stays true,
 ///   so every later attempt also appeared to do nothing.
-/// Device-owner gate for credential/plaintext-cookie export
-/// and copy (56 audit P1-3). Fail-closed: no passcode or
+/// Device-owner gate for credential export (56 audit
+/// P1-3). Fail-closed: no passcode or
 /// biometrics set up = no export.
 enum DeviceOwnerAuth {
     @MainActor
@@ -42,6 +42,12 @@ enum DeviceOwnerAuth {
 struct CredentialActionsView: View {
     @ObservedObject var store: AccountStore
     var showExport: Bool = true
+    /// Fired after a verified cookie import into the given
+    /// account so the presenter can reload its live page.
+    /// Declared before `onImported` so the empty-account
+    /// screen's trailing closure keeps binding to
+    /// `onImported` (the last parameter), not to this one.
+    var onCookieImported: ((UUID) -> Void)?
     var onImported: (([Account]) -> Void)?
 
     private enum ActiveSheet: Identifiable {
@@ -49,6 +55,7 @@ struct CredentialActionsView: View {
         case importPassword
         case exportResult
         case importPreview
+        case cookieImport
 
         var id: String {
             switch self {
@@ -56,6 +63,7 @@ struct CredentialActionsView: View {
             case .importPassword: return "importPassword"
             case .exportResult: return "exportResult"
             case .importPreview: return "importPreview"
+            case .cookieImport: return "cookieImport"
             }
         }
     }
@@ -76,6 +84,11 @@ struct CredentialActionsView: View {
     @State private var exportMissingNames: [String] = []
     @State private var showingFileExporter = false
     @State private var exportSaveMessage: String?
+    /// Cookie-import target captured at tap time: the sheet
+    /// must keep writing to the account the user saw, even
+    /// if selection changes underneath it.
+    @State private var cookieImportAccountID: UUID?
+    @State private var cookieImportAccountName = ""
     @State private var resultTitle = ""
     @State private var resultMessage = ""
     @State private var showingResult = false
@@ -105,10 +118,44 @@ struct CredentialActionsView: View {
                 )
             }
             .disabled(isWorking)
+            // Merged in 1.5.7 (65): the former standalone
+            // Cookie Tools section is gone; multi-format
+            // cookie import (JSON array / Netscape
+            // cookies.txt / raw Cookie header, auto-detected
+            // by CookieImportParser) lives here, next to the
+            // encrypted export/import it duplicates least.
+            // Plain-JSON cookie export was dropped: the
+            // encrypted .musecred export supersedes it, and
+            // plain JSON still imports through this entry.
+            // Only with export shown (Settings): the
+            // empty-account screen has no target account.
+            if showExport {
+                if let account = store.selectedAccount {
+                    Button {
+                        cookieImportAccountID = account.id
+                        cookieImportAccountName =
+                            account.displayName
+                        presentSheet(.cookieImport)
+                    } label: {
+                        Label(
+                            store.t("fd_cookie_import_title"),
+                            systemImage: "key.horizontal"
+                        )
+                    }
+                    .disabled(isWorking)
+                    Text(account.displayName)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    Text(store.t("feature_no_account_selected"))
+                        .foregroundColor(.secondary)
+                }
+            }
             // The single presenter for every sheet/alert/picker in
             // this view; see the type comment.
             .sheet(item: $activeSheet, onDismiss: handleSheetDismissed) { sheet in
                 sheetContent(sheet)
+                    .opaqueSheetBackground()
             }
             .fileImporter(
                 isPresented: $showingFileImporter,
@@ -160,6 +207,23 @@ struct CredentialActionsView: View {
             exportResultSheet
         case .importPreview:
             importPreviewSheet
+        case .cookieImport:
+            if let accountID = cookieImportAccountID {
+                CookieImportView(
+                    accountID: accountID,
+                    accountName: cookieImportAccountName,
+                    language: store.languageMode,
+                    onImported: {
+                        store.refreshLoginState(id: accountID)
+                        onCookieImported?(accountID)
+                    },
+                    accountExists: {
+                        store.accounts.contains {
+                            $0.id == accountID
+                        }
+                    }
+                )
+            }
         }
     }
 
@@ -191,6 +255,9 @@ struct CredentialActionsView: View {
             } else {
                 pendingImported = []
             }
+        case .cookieImport:
+            cookieImportAccountID = nil
+            cookieImportAccountName = ""
         case .exportResult:
             // The staged export contains session cookies; do not
             // leave it sitting in the temporary directory after

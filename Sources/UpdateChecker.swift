@@ -12,6 +12,26 @@ enum UpdateChecker {
         var downloadPageURL: URL
     }
 
+    /// Dedicated session instead of URLSession.shared (67) so
+    /// cellular access is explicit: allowsCellularAccess /
+    /// allowsExpensiveNetworkAccess /
+    /// allowsConstrainedNetworkAccess all true (the update
+    /// check must work on cellular and in Low Data Mode --
+    /// it is a few KB and user-visible in settings).
+    /// waitsForConnectivity rides out a brief connectivity
+    /// gap (e.g. Wi-Fi -> cellular handover) instead of
+    /// failing instantly; the 30 s resource timeout caps the
+    /// total wait so the settings check can never hang.
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.allowsCellularAccess = true
+        configuration.allowsExpensiveNetworkAccess = true
+        configuration.allowsConstrainedNetworkAccess = true
+        configuration.waitsForConnectivity = true
+        configuration.timeoutIntervalForResource = 30
+        return URLSession(configuration: configuration)
+    }()
+
     private static let repositoryPath = "ke717726/muse-launcher-ios"
     private static let latestReleaseAPI =
         "https://api.github.com/repos/ke717726/muse-launcher-ios/releases/latest"
@@ -92,7 +112,7 @@ enum UpdateChecker {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                   let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let tag = object["tag_name"] as? String,

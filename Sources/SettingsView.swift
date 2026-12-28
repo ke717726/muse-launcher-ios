@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Global settings: theme, language, auto-approve level, credential
+/// Global settings: language, auto-approve level, credential
 /// import/export, update check and about.
 struct SettingsView: View {
     @ObservedObject var store: AccountStore
@@ -9,18 +9,14 @@ struct SettingsView: View {
     /// re-rendered the whole Form on every shared-space publish
     /// (import progress ticks included) while Settings was open.
     var spaceStore: SharedSpaceStore
-    /// Plain references (actions only): observing WebViewStore
-    /// would re-render the Form on navigation publishes, and
-    /// AppearanceSettingsStore is observed by
-    /// FeatureSettingsSection alone (accent-picker ticks must
-    /// not redraw the whole Form).
+    /// Plain reference (actions only): observing WebViewStore
+    /// would re-render the Form on navigation publishes.
     var webViewStore: WebViewStore?
     var appearanceStore: AppearanceSettingsStore = .shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
     @State private var showingAutoApproveConfirm = false
-    @State private var showingCookieTools = false
     @State private var updateStatus: UpdateStatus = .idle
 
     private enum UpdateStatus: Equatable {
@@ -34,20 +30,14 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                // B4 (four themes incl. pure black, accent,
-                // density, import/export) + B3/C4 rule toggles.
-                // Theme mirrors into AccountStore.themeMode so
-                // the web-view theme and every existing reader
-                // stay in sync; pure black maps to dark there.
+                // Density + B3/C4 rule toggles. Light/dark
+                // follows the system colour scheme.
                 FeatureSettingsSection(
                     appearanceStore: appearanceStore,
                     language: store.languageMode,
                     onRulesChanged: {
                         webViewStore?
                             .applyContentRuleListsToLiveWebViews()
-                    },
-                    onThemeChanged: { theme in
-                        store.setThemeMode(theme.themeMode)
                     }
                 )
 
@@ -93,7 +83,14 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    CredentialActionsView(store: store)
+                    CredentialActionsView(
+                        store: store,
+                        onCookieImported: { accountID in
+                            webViewStore?.existingWebView(
+                                for: accountID
+                            )?.reload()
+                        }
+                    )
                     Text(store.t("credentials_note"))
                         .font(.footnote)
                         .foregroundColor(.secondary)
@@ -112,36 +109,6 @@ struct SettingsView: View {
                             enabled: enabled
                         )
                     }
-                }
-
-                // A4/A5: cookie import / plain-JSON backup for
-                // the selected account. Import applies through
-                // CookieService with read-back verification
-                // (CookieImportService); on success the login
-                // state refreshes and the page reloads so the
-                // imported session takes effect.
-                Section {
-                    if let account = store.selectedAccount {
-                        Button {
-                            showingCookieTools = true
-                        } label: {
-                            Label(
-                                store.t("feature_cookie_tools"),
-                                systemImage: "key.horizontal"
-                            )
-                        }
-                        Text(account.displayName)
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                    } else {
-                        Text(store.t("feature_no_account_selected"))
-                            .foregroundColor(.secondary)
-                    }
-                    Text(store.t("feature_cookie_tools_note"))
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } header: {
-                    Text(store.t("feature_cookie_tools"))
                 }
 
                 Section(store.t("updates")) {
@@ -170,10 +137,15 @@ struct SettingsView: View {
                     case .available(let version, let url):
                         HStack {
                             Text("\(store.t("update_available")): \(version)")
+                                .fixedSize(
+                                    horizontal: false,
+                                    vertical: true
+                                )
                             Spacer()
                             Button(store.t("open_download_page")) {
                                 openURL(url)
                             }
+                            .fixedSize()
                         }
                     }
                 }
@@ -205,29 +177,22 @@ struct SettingsView: View {
             )
             .toolbarBackground(.visible, for: .navigationBar)
             .contentMargins(.top, 8, for: .scrollContent)
+            // 1.5.7 (61): force opaque scroll + row
+            // backgrounds. With the default (translucent
+            // scroll edge over a live WKWebView presenter)
+            // reused Form cells ghosted the previous row's
+            // text while scrolling; explicit opaque grouped
+            // backgrounds make every cell repaint clean.
+            .scrollContentBackground(.visible)
+            .background(
+                Color(uiColor: .systemGroupedBackground)
+            )
+            .listRowBackground(
+                Color(uiColor: .secondarySystemGroupedBackground)
+            )
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(store.t("done")) { dismiss() }
-                }
-            }
-            .sheet(isPresented: $showingCookieTools) {
-                if let account = store.selectedAccount {
-                    CookieToolsView(
-                        accountID: account.id,
-                        accountName: account.displayName,
-                        language: store.languageMode,
-                        onImported: {
-                            store.refreshLoginState(id: account.id)
-                            webViewStore?.existingWebView(
-                                for: account.id
-                            )?.reload()
-                        },
-                        accountExists: {
-                            store.accounts.contains {
-                                $0.id == account.id
-                            }
-                        }
-                    )
                 }
             }
             .alert(

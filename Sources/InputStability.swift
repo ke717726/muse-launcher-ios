@@ -40,8 +40,18 @@ final class KeyboardActivityCenter: ObservableObject {
     /// height first and then tracking the keyboard.
     /// Zero duration = no animation (background reset,
     /// foreground recalibration, interactive frame changes).
-    @Published private(set) var transitionDuration: TimeInterval = 0
-    @Published private(set) var transitionCurveRawValue: Int = 0
+    // Deliberately NOT @Published (1.5.7 (61)): publishing
+    // duration and curve before the isVisible flip fired
+    // three objectWillChange invalidations per keyboard
+    // transition, re-laying-out the collapsible slot (and
+    // everything observing the centre) two extra times at
+    // the exact start of the keyboard animation -- a visible
+    // stutter of the bottom bar. They are only ever read in
+    // the body pass the isVisible flip triggers, in the same
+    // main-actor turn, so plain storage is both correct and
+    // single-invalidation.
+    private(set) var transitionDuration: TimeInterval = 0
+    private(set) var transitionCurveRawValue: Int = 0
     private(set) var lastChangeAt = Date.distantPast
     /// H1: willHide flips isVisible at the START of the hide
     /// animation; page work must stay deferred until it ends.
@@ -142,8 +152,13 @@ final class KeyboardActivityCenter: ObservableObject {
             hideGraceUntil = Date().addingTimeInterval(
                 max(duration, 0.2) + 0.05
             )
+            // Interactive drag-dismiss reports duration 0:
+            // restoring the bar instantly popped it in.
+            // A short animation covers that case; a real
+            // system duration still wins.
             setVisible(
-                false, duration: duration, curveRawValue: curveRawValue
+                false, duration: max(duration, 0.18),
+                curveRawValue: curveRawValue
             )
         case UIResponder.keyboardDidHideNotification:
             frameBeforeBackgroundReset = nil
@@ -186,8 +201,11 @@ final class KeyboardActivityCenter: ObservableObject {
             if name == UIResponder.keyboardWillChangeFrameNotification,
                isVisible {
                 if Self.overlapHeight(frame: frame) == 0 {
+                    // Interactive drag to zero overlap carries
+                    // duration 0; give the bar restore the
+                    // same short animation as willHide.
                     setVisible(
-                        false, duration: duration,
+                        false, duration: max(duration, 0.18),
                         curveRawValue: curveRawValue
                     )
                 }
@@ -451,17 +469,32 @@ struct KeyboardCollapsibleBar<Content: View>: View {
         // height (fixedSize + clipped, never removed), so the
         // bar's scroll offset survives both flips.
         content
+            // Pin the content to its full height inside the
+            // shrinking slot (1.5.7 (61)): the account bar's
+            // horizontal ScrollView otherwise re-laid-out its
+            // capsules on every frame of the collapse, which
+            // read as the bar jittering against the keyboard.
+            // Now only the outer clip frame animates; the
+            // bar's own layout never changes during the
+            // transition.
+            .frame(height: height)
             .fixedSize(horizontal: false, vertical: true)
             .frame(height: keyboardVisible ? 0 : height,
                    alignment: .top)
             .clipped()
-            .opacity(keyboardVisible ? 0 : 1)
             .allowsHitTesting(!keyboardVisible)
             .accessibilityHidden(keyboardVisible)
             .animation(
                 keyboardCenter.transitionAnimation,
                 value: keyboardVisible
             )
+            // Opacity AFTER the animation modifier (66):
+            // before it, opacity animated per frame and the
+            // renderer composited the fading bar through the
+            // whole keyboard transition. After it, the flip
+            // is instant -- hidden before the collapse runs,
+            // back before the restore reveals it.
+            .opacity(keyboardVisible ? 0 : 1)
     }
 }
 

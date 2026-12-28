@@ -39,7 +39,6 @@ final class AccountStore: ObservableObject {
         }
     }
     @Published private(set) var selectedAccountID: UUID?
-    @Published private(set) var themeMode: ThemeMode = .system
     @Published private(set) var languageMode: LanguageMode = .system
     /// 0 = off, 1 = current account only. Higher levels need background
     /// keep-alive, which iOS does not allow for web views.
@@ -136,9 +135,12 @@ final class AccountStore: ObservableObject {
     /// lock the app out of its own data on the next launch.
 
     /// File size without loading the file; nil when unknown.
-    private func fileSize(at url: URL) -> Int? {
+    private func fileSize(at url: URL) -> Int64? {
         let attributes = try? fileManager.attributesOfItem(atPath: url.path)
-        return (attributes?[.size] as? NSNumber)?.intValue
+        // int64Value (63, unified with WorkflowEngine.fileSize):
+        // intValue truncates past 2GB, which could wrap an
+        // oversized file under the size ceiling.
+        return (attributes?[.size] as? NSNumber)?.int64Value
     }
 
     /// Lightweight mirror of the selected account ID. Switching
@@ -324,7 +326,6 @@ final class AccountStore: ObservableObject {
         var accounts: [Account]
         var selectedAccountID: UUID?
         var nextSeq: Int64
-        var themeMode: ThemeMode
         var languageMode: LanguageMode
         var autoApproveLevel: Int
         var lastUpdateCheckAt: Int64
@@ -589,7 +590,6 @@ final class AccountStore: ObservableObject {
         accounts = state.accounts
         selectedAccountID = state.selectedAccountID
         nextSeq = state.nextSeq
-        themeMode = state.themeMode
         languageMode = state.languageMode
         autoApproveLevel = state.autoApproveLevel
         lastUpdateCheckAt = state.lastUpdateCheckAt
@@ -655,7 +655,8 @@ final class AccountStore: ObservableObject {
     }
 
     private func readState(from url: URL) throws -> LoadedState {
-        if let size = fileSize(at: url), size > AccountLimits.maxAccountsFileSize {
+        if let size = fileSize(at: url),
+           size > Int64(AccountLimits.maxAccountsFileSize) {
             throw CocoaError(.fileReadCorruptFile)
         }
         let data = try Data(contentsOf: url)
@@ -766,7 +767,6 @@ final class AccountStore: ObservableObject {
             accounts: loadedAccounts,
             selectedAccountID: selected,
             nextSeq: nextSeq,
-            themeMode: ThemeMode(rawValue: root["themeMode"] as? String ?? "") ?? .system,
             languageMode: LanguageMode(rawValue: root["language"] as? String ?? "") ?? .system,
             autoApproveLevel: min(1, max(0, (root["autoApproveLevel"] as? NSNumber)?.intValue ?? 0)),
             lastUpdateCheckAt: (root["lastUpdateCheckAt"] as? NSNumber)?.int64Value ?? 0,
@@ -1154,7 +1154,6 @@ final class AccountStore: ObservableObject {
         var accounts: [Account]
         var selectedID: UUID?
         var nextSeq: Int64
-        var themeRaw: String
         var languageRaw: String
         var autoApproveLevel: Int
         var taskBoardEnabled: Bool
@@ -1201,7 +1200,6 @@ final class AccountStore: ObservableObject {
             "list": listString,
             "nextId": NSNumber(value: input.nextSeq),
             "currentId": input.selectedID?.uuidString ?? "",
-            "themeMode": input.themeRaw,
             "language": input.languageRaw,
             "autoApproveLevel": NSNumber(value: input.autoApproveLevel),
             "autoApprove": input.autoApproveLevel > 0,
@@ -1463,7 +1461,6 @@ final class AccountStore: ObservableObject {
             accounts: accounts,
             selectedID: selectedAccountID,
             nextSeq: nextSeq,
-            themeRaw: themeMode.rawValue,
             languageRaw: languageMode.rawValue,
             autoApproveLevel: autoApproveLevel,
             taskBoardEnabled: taskBoardEnabled,
@@ -1677,7 +1674,6 @@ final class AccountStore: ObservableObject {
             accounts: candidateAccounts,
             selectedID: selectedID,
             nextSeq: candidateNextSeq,
-            themeRaw: themeMode.rawValue,
             languageRaw: languageMode.rawValue,
             autoApproveLevel: autoApproveLevel,
             taskBoardEnabled: candidateTaskBoard ?? taskBoardEnabled,
@@ -2658,12 +2654,6 @@ final class AccountStore: ObservableObject {
     // Settings setters no-op on an unchanged value: a redundant
     // persist is a full serialize + backup rotation + fsync on
     // the main actor, felt as a tap hitch in Settings.
-    func setThemeMode(_ mode: ThemeMode) {
-        guard themeMode != mode else { return }
-        themeMode = mode
-        scheduleSettingsPersist()
-    }
-
     func setLanguageMode(_ mode: LanguageMode) {
         guard languageMode != mode else { return }
         languageMode = mode

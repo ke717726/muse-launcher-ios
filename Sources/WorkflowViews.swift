@@ -121,6 +121,7 @@ struct WorkflowListView: View {
                 ) { runID in
                     path.append(runID)
                 }
+                .opaqueSheetBackground()
             }
         }
     }
@@ -391,6 +392,7 @@ struct WorkflowDetailView: View {
             ) { edited, deleted in
                 applyNodeEdit(edited, deleted: deleted)
             }
+            .opaqueSheetBackground()
         }
         .sheet(isPresented: $addingNode) {
             WorkflowNodeEditView(
@@ -401,6 +403,7 @@ struct WorkflowDetailView: View {
             ) { edited, _ in
                 applyNodeEdit(edited, deleted: false)
             }
+            .opaqueSheetBackground()
         }
     }
 

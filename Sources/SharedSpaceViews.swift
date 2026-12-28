@@ -4,6 +4,35 @@ import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Import-progress overlay (66): the only view observing
+/// the progress reporter, so copy-progress ticks redraw
+/// this card alone instead of the whole detail page.
+struct SharedSpaceImportOverlay: View {
+    @ObservedObject var reporter: SharedSpaceImportProgress
+    var isWorking: Bool
+    var workingText: String
+
+    var body: some View {
+        if isWorking || reporter.progress != nil {
+            VStack(spacing: 10) {
+                if let progress = reporter.progress {
+                    ProgressView(
+                        value: min(1, max(0, progress))
+                    ) {
+                        Text(reporter.importingName ?? workingText)
+                            .lineLimit(1)
+                    }
+                    .frame(width: 220)
+                } else {
+                    ProgressView(workingText)
+                }
+            }
+            .padding()
+            .surfaceCard(cornerRadius: 16)
+        }
+    }
+}
+
 /// Shared-space list: every space with its locked binding, plus
 /// create and .musespace.zip import entry points.
 struct SharedSpaceListView: View {
@@ -84,6 +113,7 @@ struct SharedSpaceListView: View {
             }
             .sheet(isPresented: $showingCreate) {
                 SharedSpaceCreateView(store: store, spaceStore: spaceStore)
+                    .opaqueSheetBackground()
             }
             .sheet(item: pendingImportBinding) { pending in
                 SharedSpaceCreateView(
@@ -91,6 +121,7 @@ struct SharedSpaceListView: View {
                     spaceStore: spaceStore,
                     pendingImport: pending.value
                 )
+                .opaqueSheetBackground()
             }
             .fileImporter(
                 isPresented: $showingZipImporter,
@@ -538,21 +569,11 @@ struct SharedSpaceDetailView: View {
         .toolbar { toolbarContent(access: access, entriesEmpty: currentEntries.isEmpty) }
         .environment(\.editMode, $editMode)
         .overlay {
-            if isWorking || spaceStore.importProgress != nil {
-                VStack(spacing: 10) {
-                    if let progress = spaceStore.importProgress {
-                        ProgressView(value: min(1, max(0, progress))) {
-                            Text(spaceStore.importingName ?? store.t("working"))
-                                .lineLimit(1)
-                        }
-                        .frame(width: 220)
-                    } else {
-                        ProgressView(store.t("working"))
-                    }
-                }
-                .padding()
-                .surfaceCard(cornerRadius: 16)
-            }
+            SharedSpaceImportOverlay(
+                reporter: spaceStore.importProgressReporter,
+                isWorking: isWorking,
+                workingText: store.t("working")
+            )
         }
         .fileImporter(
             isPresented: $showingFileImporter,
@@ -585,12 +606,15 @@ struct SharedSpaceDetailView: View {
         .quickLookPreview($previewURL)
         .sheet(item: $shareBox) { box in
             shareSheet(url: box.url)
+                .opaqueSheetBackground()
         }
         .sheet(isPresented: $showingTextEditor) {
             textEditorSheet
+                .opaqueSheetBackground()
         }
         .sheet(isPresented: feedTargetBinding) {
             feedTargetSheet(live: live)
+                .opaqueSheetBackground()
         }
         .alert(store.t("space_rename_file"), isPresented: Binding(
             get: { renamingEntry != nil },
