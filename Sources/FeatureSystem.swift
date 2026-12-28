@@ -252,8 +252,8 @@ enum ColdStartPreconnect {
             let parameters = NWParameters.tls
             // Metered / Low Data Mode links: the warm-up is
             // an optimisation, never worth metered bytes.
-            parameters.prohibitsExpensivePaths = true
-            parameters.prohibitsConstrainedPaths = true
+            parameters.prohibitExpensivePaths = true
+            parameters.prohibitConstrainedPaths = true
             let connection = NWConnection(
                 host: NWEndpoint.Host(host),
                 port: 443,
