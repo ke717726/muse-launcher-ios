@@ -260,7 +260,7 @@ struct WorkflowCreateView: View {
                               systemImage: "play.fill")
                             .frame(maxWidth: .infinity)
                     }
-                    .glassProminentButton()
+                    .prominentButton()
                     .disabled(!canStart)
                 }
             }
@@ -548,14 +548,14 @@ struct WorkflowDetailView: View {
                 } label: {
                     Label(store.t("workflow_start_planning"), systemImage: "play.fill")
                 }
-                .glassProminentButton()
+                .prominentButton()
             case .planReview:
                 Button {
                     workflowStore.startRun(id: runID)
                 } label: {
                     Label(store.t("workflow_start_execution"), systemImage: "play.fill")
                 }
-                .glassProminentButton()
+                .prominentButton()
                 .disabled(run.nodes.isEmpty)
                 cancelButton
             case .planning, .running:
@@ -572,7 +572,7 @@ struct WorkflowDetailView: View {
                 } label: {
                     Label(store.t("workflow_resume"), systemImage: "play.fill")
                 }
-                .glassProminentButton()
+                .prominentButton()
                 cancelButton
             case .needsAttention:
                 cancelButton
@@ -582,7 +582,7 @@ struct WorkflowDetailView: View {
                 } label: {
                     Label(store.t("workflow_resume"), systemImage: "arrow.clockwise")
                 }
-                .glassProminentButton()
+                .prominentButton()
             case .completed:
                 Button {
                     duplicate(run)
@@ -694,7 +694,7 @@ struct WorkflowDetailView: View {
                 } label: {
                     Label(store.t("workflow_retry"), systemImage: "arrow.clockwise")
                 }
-                .glassProminentButton()
+                .prominentButton()
                 Button {
                     resolve(.skip)
                 } label: {

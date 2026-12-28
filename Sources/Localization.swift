@@ -225,15 +225,6 @@ enum L10n {
         "language_system": Entry(zh: "跟随系统", en: "System"),
         "language_zh": Entry(zh: "简体中文", en: "Simplified Chinese"),
         "language_en": Entry(zh: "English", en: "English"),
-        "liquid_glass": Entry(zh: "液态玻璃", en: "Liquid Glass"),
-        "liquid_glass_note": Entry(
-            zh: "iOS 26 的液态玻璃效果：工具栏、账号栏与横幅使用玻璃材质。关闭后回退到普通材质，可对比效果或省电。",
-            en: "iOS 26 Liquid Glass for the toolbar, account bar and banners. Turn it off to fall back to plain materials, for comparison or battery saving."
-        ),
-        "liquid_glass_unavailable": Entry(
-            zh: "液态玻璃需要 iOS 26 或更高版本，当前系统使用普通材质。",
-            en: "Liquid Glass requires iOS 26 or later; this system uses plain materials."
-        ),
         "auto_approve": Entry(zh: "自动审批", en: "Auto-approve"),
         "auto_approve_off": Entry(zh: "关闭（L0）", en: "Off (L0)"),
         "auto_approve_l1": Entry(zh: "仅当前账号（L1）", en: "Current account only (L1)"),

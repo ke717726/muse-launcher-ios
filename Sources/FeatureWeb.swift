@@ -110,9 +110,20 @@ struct DesktopUserAgentToggle: View {
 
 // MARK: - A9 Last chat URL persistence
 
-/// Per-account last muse.ai URL, persisted across launches.
+/// Per-account last CHAT URL, persisted across launches.
 /// WebViewStore.resumeURLs already covers eviction within one
 /// launch; this is the on-disk counterpart used to seed it.
+///
+/// 1.5.7 (60) root-cause fix: validation used to accept ANY
+/// non-root, non-auth muse.ai path as a "chat" URL, so leaving
+/// an account on the feed （动态） or spaces （空间） page recorded
+/// that route and cold start / account switch restored straight
+/// back onto it instead of the chat (message-box) page -- the
+/// exact regression ke reported. Only chat routes are now
+/// storable/restorable (allowlist below); anything else falls
+/// back to the chat home. A legacy stored feed/spaces URL
+/// fails validation on load and is purged, so upgrading fixes
+/// existing installs with no migration.
 ///
 /// Only https muse.ai URLs are stored (validated on both save
 /// and load, so a tampered/legacy defaults value can never
@@ -131,6 +142,40 @@ enum LastChatURLStore {
         "login", "logout", "signin", "sign-in", "signup", "sign-up",
         "auth", "oauth", "oauth2", "callback", "sso"
     ]
+
+    /// First path segments that ARE chat routes: the
+    /// conversation list/new-chat composer and a conversation
+    /// (/chat, /chat/<id>, /new). Everything else on muse.ai
+    /// (feed, spaces, goals, settings, ...) is not a page cold
+    /// start or an account switch may land on. Unknown future
+    /// chat routes simply fall back to the chat home, which is
+    /// still the message-box page -- fail-safe direction.
+    private static let chatPathSegments: Set<String> = [
+        "chat", "new"
+    ]
+
+    /// True for a muse.ai page that is neither chat, root nor
+    /// auth -- i.e. feed/spaces-style routes an account entry
+    /// must not land on. External and auth pages return false:
+    /// entry never yanks a sign-in flow or an external page
+    /// the user deliberately opened.
+    static func isNonChatMusePage(_ url: URL?) -> Bool {
+        guard let url, URLPolicy.isMuseHost(url.host) else {
+            return false
+        }
+        let segments = url.path
+            .lowercased()
+            .split(separator: "/")
+            .map(String.init)
+        guard let first = segments.first else { return false }
+        if chatPathSegments.contains(first) { return false }
+        if segments.contains(
+            where: { authPathSegments.contains($0) }
+        ) {
+            return false
+        }
+        return true
+    }
 
     static func defaultsKey(accountID: UUID) -> String {
         keyPrefix + accountID.uuidString
@@ -157,8 +202,11 @@ enum LastChatURLStore {
         // The root is the home page, not a chat: recording it
         // would let a logged-out redirect to home overwrite
         // the conversation the user should return to, and
-        // home is the fallback initial URL anyway.
-        guard !segments.isEmpty,
+        // home is the fallback initial URL anyway. Non-chat
+        // routes (feed/spaces/...) are rejected by the
+        // allowlist -- see the type comment (60).
+        guard let first = segments.first,
+              chatPathSegments.contains(first),
               !segments.contains(where: { authPathSegments.contains($0) })
         else {
             return nil
@@ -644,7 +692,7 @@ struct LoginPromptOverlay: View {
             }
             .padding(24)
             .frame(maxWidth: 420)
-            .glassSurface(cornerRadius: 24)
+            .surfaceCard(cornerRadius: 24)
             .padding(.horizontal, 24)
             .accessibilityElement(children: .contain)
         }

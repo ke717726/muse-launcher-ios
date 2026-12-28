@@ -527,10 +527,9 @@ struct ColdStartAccountBarView: View {
                         .padding(.vertical, 6)
                     }
                     .buttonStyle(.plain)
-                    .glassCapsule(
+                    .surfaceCapsule(
                         tint: entry.id == snapshot.selectedAccountID
-                            ? entry.color.opacity(0.55) : nil,
-                        interactive: true
+                            ? entry.color.opacity(0.55) : nil
                     )
                     .accessibilityLabel(entry.name)
                 }

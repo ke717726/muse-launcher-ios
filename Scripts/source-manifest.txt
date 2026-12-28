@@ -1,4 +1,4 @@
-# MuseLauncher 1.5.7 (57) source-package manifest: every file that must be
+# MuseLauncher 1.5.7 (60) source-package manifest: every file that must be
 # in MuseLauncher-1.5.7-source.zip, one relative path per line, sorted.
 # Scripts/package-source.sh packages exactly this list from the worktree;
 # .github/workflows/unpack-source.yml hard-codes the same list and refuses
@@ -41,7 +41,6 @@ Sources/FeatureData.swift
 Sources/FeatureGroup.swift
 Sources/FeatureSystem.swift
 Sources/FeatureWeb.swift
-Sources/GlassStyle.swift
 Sources/InputStability.swift
 Sources/KeychainHelper.swift
 Sources/Localization.swift
@@ -50,6 +49,7 @@ Sources/Scripts.swift
 Sources/SettingsView.swift
 Sources/SharedSpace.swift
 Sources/SharedSpaceViews.swift
+Sources/SurfaceStyle.swift
 Sources/TaskBoard.swift
 Sources/URLPolicy.swift
 Sources/UpdateChecker.swift

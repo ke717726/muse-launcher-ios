@@ -1002,7 +1002,7 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         }
         activeDownloads[key]?.watchdogWorkItem = work
         // Fire when the stall window actually expires, not on
-        // a fixed 60 s poll: progress at t=59 re-armed for
+        // a fixed 60 s poll: progress just before it re-armed for
         // another full poll and the cancel landed up to
         // ~2x the timeout after the last byte.
         let lastProgressAt = activeDownloads[key]?.lastProgressAt

@@ -69,7 +69,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.misskey24.muselauncher
         PRODUCT_NAME: MuseLauncher
         MARKETING_VERSION: "1.5.7"
-        CURRENT_PROJECT_VERSION: "57"
+        CURRENT_PROJECT_VERSION: "60"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
@@ -110,7 +110,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.misskey24.muselauncher.share
         PRODUCT_NAME: MuseShareExtension
         MARKETING_VERSION: "1.5.7"
-        CURRENT_PROJECT_VERSION: "57"
+        CURRENT_PROJECT_VERSION: "60"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"

@@ -79,7 +79,7 @@ struct SharedSpaceListView: View {
                 if isWorking {
                     ProgressView(store.t("working"))
                         .padding()
-                        .glassSurface(cornerRadius: 16)
+                        .surfaceCard(cornerRadius: 16)
                 }
             }
             .sheet(isPresented: $showingCreate) {
@@ -128,7 +128,7 @@ struct SharedSpaceListView: View {
                 Label(store.t("space_create"), systemImage: "folder.badge.plus")
                     .frame(maxWidth: 280)
             }
-            .glassProminentButton()
+            .prominentButton()
             Button {
                 showingZipImporter = true
             } label: {
@@ -333,7 +333,7 @@ struct SharedSpaceCreateView: View {
                 if isWorking {
                     ProgressView(store.t("working"))
                         .padding()
-                        .glassSurface(cornerRadius: 16)
+                        .surfaceCard(cornerRadius: 16)
                 }
             }
             // A commit streams from the staging files; dismissing
@@ -551,7 +551,7 @@ struct SharedSpaceDetailView: View {
                     }
                 }
                 .padding()
-                .glassSurface(cornerRadius: 16)
+                .surfaceCard(cornerRadius: 16)
             }
         }
         .fileImporter(
@@ -993,7 +993,7 @@ struct SharedSpaceDetailView: View {
                     Label(store.t("space_share"), systemImage: "square.and.arrow.up")
                         .frame(maxWidth: .infinity)
                 }
-                .glassProminentButton()
+                .prominentButton()
                 Spacer()
             }
             .padding()

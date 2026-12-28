@@ -55,9 +55,6 @@ final class AccountStore: ObservableObject {
     @Published private(set) var workGroups: [WorkGroup] = []
     @Published private(set) var mergedThreads: [MergedThreadRecord] = []
     @Published private(set) var taskBoardEnabled: Bool = false
-    /// Liquid Glass styling (iOS 26+). Default on; turning it off
-    /// falls back to material surfaces everywhere.
-    @Published private(set) var liquidGlassEnabled: Bool = true
     @Published var recoveryNotice: String?
     @Published private(set) var loadFailure: String?
     @Published var saveError: String?
@@ -362,7 +359,6 @@ final class AccountStore: ObservableObject {
         /// start defers it; see deferredMergedThreadsRaw).
         var deferredMergedThreadsRaw: String?
         var taskBoardEnabled: Bool
-        var liquidGlassEnabled: Bool
     }
 
     private func persistLightweightCurrentID(_ id: UUID?) {
@@ -606,7 +602,6 @@ final class AccountStore: ObservableObject {
         pendingMergedThreadsRaw = state.mergedThreadsRawFallback
         deferredMergedThreadsRaw = state.deferredMergedThreadsRaw
         taskBoardEnabled = state.taskBoardEnabled
-        liquidGlassEnabled = state.liquidGlassEnabled
     }
 
     private var pendingListPrev: String?
@@ -790,8 +785,7 @@ final class AccountStore: ObservableObject {
             workGroupsRawFallback: decodedGroups.rawFallback,
             mergedThreadsRawFallback: rawThreads,
             deferredMergedThreadsRaw: rawThreads,
-            taskBoardEnabled: root["taskBoardEnabled"] as? Bool ?? false,
-            liquidGlassEnabled: root["liquidGlassEnabled"] as? Bool ?? true
+            taskBoardEnabled: root["taskBoardEnabled"] as? Bool ?? false
         )
     }
 
@@ -1164,7 +1158,6 @@ final class AccountStore: ObservableObject {
         var languageRaw: String
         var autoApproveLevel: Int
         var taskBoardEnabled: Bool
-        var liquidGlassEnabled: Bool
         var lastUpdateCheckAt: Int64
         var groups: [WorkGroup]?
         var groupsRaw: String?
@@ -1213,7 +1206,6 @@ final class AccountStore: ObservableObject {
             "autoApproveLevel": NSNumber(value: input.autoApproveLevel),
             "autoApprove": input.autoApproveLevel > 0,
             "taskBoardEnabled": input.taskBoardEnabled,
-            "liquidGlassEnabled": input.liquidGlassEnabled,
             "lastUpdateCheckAt": NSNumber(value: input.lastUpdateCheckAt)
         ]
         // Groups/threads: a raw fallback (undecodable entries
@@ -1475,7 +1467,6 @@ final class AccountStore: ObservableObject {
             languageRaw: languageMode.rawValue,
             autoApproveLevel: autoApproveLevel,
             taskBoardEnabled: taskBoardEnabled,
-            liquidGlassEnabled: liquidGlassEnabled,
             lastUpdateCheckAt: lastUpdateCheckAt,
             groups: pendingWorkGroupsRaw == nil ? workGroups : nil,
             groupsRaw: pendingWorkGroupsRaw,
@@ -1690,7 +1681,6 @@ final class AccountStore: ObservableObject {
             languageRaw: languageMode.rawValue,
             autoApproveLevel: autoApproveLevel,
             taskBoardEnabled: candidateTaskBoard ?? taskBoardEnabled,
-            liquidGlassEnabled: liquidGlassEnabled,
             lastUpdateCheckAt: lastUpdateCheckAt,
             groups: candidateGroups
                 ?? (pendingWorkGroupsRaw == nil ? workGroups : nil),
@@ -2684,12 +2674,6 @@ final class AccountStore: ObservableObject {
         let clamped = min(1, max(0, level))
         guard autoApproveLevel != clamped else { return }
         autoApproveLevel = clamped
-        scheduleSettingsPersist()
-    }
-
-    func setLiquidGlassEnabled(_ enabled: Bool) {
-        guard liquidGlassEnabled != enabled else { return }
-        liquidGlassEnabled = enabled
         scheduleSettingsPersist()
     }
 

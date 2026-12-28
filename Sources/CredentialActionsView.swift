@@ -235,7 +235,7 @@ struct CredentialActionsView: View {
                         Label(store.t("export_save_to_files"), systemImage: "folder")
                             .frame(maxWidth: .infinity)
                     }
-                    .glassProminentButton()
+                    .prominentButton()
                     ShareLink(item: exportFileURL) {
                         Label(exportFileURL.lastPathComponent, systemImage: "square.and.arrow.up")
                             .frame(maxWidth: .infinity)

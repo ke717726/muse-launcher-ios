@@ -71,8 +71,14 @@ struct ContentView: View {
     /// first screen (account tile + placeholder bars). Armed
     /// once per process in onAppear, dismissed on first finish
     /// (+settle), on error/blocked/terminated, on account
-    /// switch, or by an 8s hard timeout -- it can never wedge
+    /// switch, or by a 3.5s hard timeout -- it can never wedge
     /// the page. Toolbar and account bar stay live above it.
+    /// 1.5.7 (60): the old 8s cap matched the ~9s blank-card
+    /// stall in the 真机录屏 -- isLoading can stay true long
+    /// after first paint while subresources/avatar images
+    /// trickle in, so waiting for it hid an already-usable
+    /// page. 3.5s reveals the real page (its own loading UI
+    /// included) instead of covering it.
     @State private var coldSkeletonAccountID: UUID?
     @State private var coldSkeletonArmed = true
     @State private var coldSkeletonTimeoutTask: Task<Void, Never>?
@@ -82,7 +88,6 @@ struct ContentView: View {
     @State private var prewarmTask: Task<Void, Never>?
     @State private var prewarmScheduledID: UUID?
     @State private var lastEnsuredAccountID: UUID?
-    @Namespace private var accountBarNamespace
     /// Keyboard state is deliberately NOT observed here.
     /// KeyboardActivityCenter is the single source (shared with
     /// WebViewStore's deferral checks), but observing it in
@@ -143,7 +148,6 @@ struct ContentView: View {
 
     var body: some View {
         withDialogs(withSheets(withLifecycle(rootContent)))
-            .environment(\.liquidGlassEnabled, accountStore.liquidGlassEnabled)
             .modifier(FeatureAppearanceRoot(
                 store: appearanceStore,
                 systemScheme: systemColorScheme
@@ -189,152 +193,6 @@ struct ContentView: View {
             }
         }
     }
-
-    private func handleAppear() {
-                // B4 seed: first run after upgrade keeps the
-                // existing ThemeMode choice (see SettingsView).
-                if !appearanceStore.hadPersistedSettings {
-                    let seeded = AppearanceTheme(
-                        themeMode: accountStore.themeMode
-                    )
-                    if appearanceStore.settings.theme != seeded {
-                        appearanceStore.setTheme(seeded)
-                    }
-                }
-                // B3/C4 rule lists compile on demand at first
-                // web-view creation (makeWebView), not at
-                // launch: domain lock is opt-in (default off)
-                // and tracker blocking must not tax cold start
-                // before the first page even exists.
-                // C5: consume a pending App-Intent account open
-                // BEFORE the first web view is created, so cold
-                // start builds the requested account's page
-                // instead of building the previously selected
-                // account's page and then switching (two web
-                // views, two loads, for one launch).
-                if let pending = pendingAccountOpenTarget() {
-                    activatedAccountIDs.insert(pending.id)
-                    webViewStore.selectedAccountID = pending.id
-                    accountStore.selectAccount(id: pending.id)
-                } else if let selected = accountStore.selectedAccount {
-                    activatedAccountIDs.insert(selected.id)
-                }
-                // Arm the skeleton BEFORE the first web view
-                // is created/mounted, so the first rendered
-                // frame of the page area is the static first
-                // screen, never a blank/half-laid-out dynamic
-                // page. Selection (incl. pending open) is
-                // already settled above.
-                armColdSkeleton()
-                syncWebViewStore()
-                ensureActivatedWebViews()
-                workflowStore.configure(
-                    accountStore: accountStore,
-                    webViewStore: webViewStore,
-                    onActivateAccounts: { ids in
-                        for id in ids { activatedAccountIDs.insert(id) }
-                        ensureActivatedWebViews()
-                    },
-                    onSelectAccount: { id in
-                        activatedAccountIDs.insert(id)
-                        // Sync the web-view store first so its
-                        // selection side effects (stop old probe/
-                        // auto-approve, publish nav state) target
-                        // the new account before anything creates
-                        // or loads its web view.
-                        webViewStore.selectedAccountID = id
-                        accountStore.selectAccount(id: id)
-                        ensureActivatedWebViews()
-                    }
-                )
-                workflowStore.setForeground(scenePhase == .active)
-                let store = accountStore
-                let webStore = webViewStore
-                webViewStore.onPageFinished = { [weak store, weak webStore] accountID in
-                    store?.refreshLoginState(id: accountID)
-                    // Detect the registered email/phone for display,
-                    // then the assistant avatar -- serially, in one
-                    // task. They used to run as two parallel tasks
-                    // evaluating heavy DOM scans in the same page at
-                    // the same time, competing with each other (and
-                    // the keyboard) on page finish. Rate limiting
-                    // lives in WebViewStore.
-                    Task { @MainActor in
-                        guard let store, let webStore else { return }
-                        // Prewarm (non-selected) pages do not
-                        // probe: identity/avatar DOM scans run
-                        // when the account is actually selected.
-                        guard store.selectedAccountID == accountID
-                        else { return }
-                        await Self.probeAndApplyIdentity(
-                            accountID: accountID, store: store, webStore: webStore
-                        )
-                        await Self.probeAndApplyAvatar(
-                            accountID: accountID, store: store, webStore: webStore
-                        )
-                        // A3 quota probe, last and throttled: it
-                        // is a DOM scan, so it runs only for the
-                        // selected account, only when the cached
-                        // quota is missing/stale (>15 min), never
-                        // under the keyboard, and serially after
-                        // the identity/avatar probes above.
-                        // Group-chat picking reads this cache;
-                        // accounts never opened keep unknown
-                        // quota and fall back to round-robin.
-                        guard store.selectedAccountID == accountID,
-                              !KeyboardActivityCenter.shared
-                                  .isBusyForPageWork,
-                              let account = store.accounts.first(
-                                  where: { $0.id == accountID }
-                              ),
-                              let webView = webStore
-                                  .existingWebView(for: accountID)
-                        else { return }
-                        if let cached = AccountQuotaStore.shared
-                            .quota(for: accountID),
-                           Date().timeIntervalSince(cached.updatedAt)
-                               < 900 {
-                            return
-                        }
-                        try? await Task.sleep(
-                            nanoseconds: 1_500_000_000
-                        )
-                        guard !Task.isCancelled,
-                              store.selectedAccountID == accountID,
-                              !KeyboardActivityCenter.shared
-                                  .isBusyForPageWork,
-                              webStore.existingWebView(
-                                  for: accountID
-                              ) === webView
-                        else { return }
-                        await AccountQuotaProbe.refresh(
-                            account: account, webView: webView,
-                            into: .shared
-                        )
-                    }
-                }
-                checkUpdatesIfDue()
-                // B6: consume a share-extension payload that
-                // arrived before the UI existed. (The C5
-                // pending account open was consumed above,
-                // before the first web view was created.)
-                consumePendingShare()
-                // B1: load the snapshot + pre-decode avatars
-                // off the first-frame path.
-                Task { @MainActor in
-                    let snapshot = await Task.detached(
-                        priority: .utility
-                    ) { ColdStartCache.load() }.value
-                    coldSnapshot = snapshot
-                    try? await Task.sleep(
-                        nanoseconds: 1_200_000_000
-                    )
-                    await AvatarPredecodeCache.shared.prewarm(
-                        snapshot: snapshot
-                    )
-                    accountStore.noteAvatarPrewarmLanded()
-                }
-                }
 
     private func withLifecycle<V: View>(_ view: V) -> some View {
         view
@@ -465,7 +323,45 @@ struct ContentView: View {
             }
     }
 
-            private func refreshLoginStatesAfterFirstLoad() async {
+    @MainActor
+    private func pollTaskBoard() async {
+
+            // Foreground-only task-board polling. Single owner:
+            // TaskBoardView does not poll (it refreshes once on
+            // open), so accounts are probed once per cycle
+            // whether or not the sheet is up.
+            guard accountStore.taskBoardEnabled else { return }
+            // Idle降频: 6s while anything runs/waits,
+            // backing off to 12s then 24s when every
+            // account stays idle; activity resets to 6s.
+            var idleCycles = 0
+            while !Task.isCancelled {
+                let interval: UInt64 = idleCycles >= 5
+                    ? 24_000_000_000
+                    : (idleCycles >= 2
+                        ? 12_000_000_000 : 6_000_000_000)
+                try? await Task.sleep(nanoseconds: interval)
+                if accountStore.taskBoardEnabled, scenePhase == .active,
+                   !KeyboardActivityCenter.shared.isBusyForPageWork {
+                    await taskBoard.refresh(
+                        accounts: accountStore.accounts,
+                        activatedIDs: activatedAccountIDs,
+                        webViewStore: webViewStore
+                    )
+                    let active: Bool = taskBoard.snapshots.values
+                        .contains {
+                            $0.status == .running
+                                || $0.status == .waitingApproval
+                        }
+                    idleCycles = active ? 0 : idleCycles + 1
+                }
+            }
+        
+    }
+
+    @MainActor
+    private func refreshLoginStatesAfterFirstLoad() async {
+
             // Let the first web view finish creating/loading before
             // touching per-account cookie stores for login dots.
             // 1.5.7 (55): a fixed 2s still landed mid-first-load
@@ -476,7 +372,7 @@ struct ContentView: View {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             var waited = 0
             while webViewStore.selectedNavigationState.isLoading,
-                waited < 10 {
+                  waited < 10 {
                 try? await Task.sleep(
                     nanoseconds: 1_000_000_000
                 )
@@ -484,40 +380,167 @@ struct ContentView: View {
                 if Task.isCancelled { return }
             }
             accountStore.refreshLoginStates()
-        }
+        
+    }
 
-    private func pollTaskBoard() async {
-                // Foreground-only task-board polling. Single owner:
-                // TaskBoardView does not poll (it refreshes once on
-                // open), so accounts are probed once per cycle
-                // whether or not the sheet is up.
-                guard accountStore.taskBoardEnabled else { return }
-                // Idle降频: 6s while anything runs/waits,
-                // backing off to 12s then 24s when every
-                // account stays idle; activity resets to 6s.
-                var idleCycles = 0
-                while !Task.isCancelled {
-                    let interval: UInt64 = idleCycles >= 5
-                        ? 24_000_000_000
-                        : (idleCycles >= 2
-                            ? 12_000_000_000 : 6_000_000_000)
-                    try? await Task.sleep(nanoseconds: interval)
-                    if accountStore.taskBoardEnabled, scenePhase == .active,
-                       !KeyboardActivityCenter.shared.isBusyForPageWork {
-                        await taskBoard.refresh(
-                            accounts: accountStore.accounts,
-                            activatedIDs: activatedAccountIDs,
-                            webViewStore: webViewStore
-                        )
-                        let active: Bool = taskBoard.snapshots.values
-                            .contains {
-                                $0.status == .running
-                                    || $0.status == .waitingApproval
-                            }
-                        idleCycles = active ? 0 : idleCycles + 1
-                    }
+    @MainActor
+    private func handleAppear() {
+
+            // B4 seed: first run after upgrade keeps the
+            // existing ThemeMode choice (see SettingsView).
+            if !appearanceStore.hadPersistedSettings {
+                let seeded = AppearanceTheme(
+                    themeMode: accountStore.themeMode
+                )
+                if appearanceStore.settings.theme != seeded {
+                    appearanceStore.setTheme(seeded)
                 }
             }
+            // B3/C4 rule lists compile on demand at first
+            // web-view creation (makeWebView), not at
+            // launch: domain lock is opt-in (default off)
+            // and tracker blocking must not tax cold start
+            // before the first page even exists.
+            // C5: consume a pending App-Intent account open
+            // BEFORE the first web view is created, so cold
+            // start builds the requested account's page
+            // instead of building the previously selected
+            // account's page and then switching (two web
+            // views, two loads, for one launch).
+            if let pending = pendingAccountOpenTarget() {
+                activatedAccountIDs.insert(pending.id)
+                webViewStore.selectedAccountID = pending.id
+                accountStore.selectAccount(id: pending.id)
+            } else if let selected = accountStore.selectedAccount {
+                activatedAccountIDs.insert(selected.id)
+            }
+            // Arm the skeleton BEFORE the first web view
+            // is created/mounted, so the first rendered
+            // frame of the page area is the static first
+            // screen, never a blank/half-laid-out dynamic
+            // page. Selection (incl. pending open) is
+            // already settled above.
+            armColdSkeleton()
+            syncWebViewStore()
+            ensureActivatedWebViews()
+            workflowStore.configure(
+                accountStore: accountStore,
+                webViewStore: webViewStore,
+                onActivateAccounts: { ids in
+                    for id in ids { activatedAccountIDs.insert(id) }
+                    ensureActivatedWebViews()
+                },
+                onSelectAccount: { id in
+                    activatedAccountIDs.insert(id)
+                    // Sync the web-view store first so its
+                    // selection side effects (stop old probe/
+                    // auto-approve, publish nav state) target
+                    // the new account before anything creates
+                    // or loads its web view.
+                    webViewStore.selectedAccountID = id
+                    accountStore.selectAccount(id: id)
+                    ensureActivatedWebViews()
+                }
+            )
+            workflowStore.setForeground(scenePhase == .active)
+            let store = accountStore
+            let webStore = webViewStore
+            webViewStore.onPageFinished = { [weak store, weak webStore] accountID in
+                store?.refreshLoginState(id: accountID)
+                // Detect the registered email/phone for display,
+                // then the assistant avatar -- serially, in one
+                // task. They used to run as two parallel tasks
+                // evaluating heavy DOM scans in the same page at
+                // the same time, competing with each other (and
+                // the keyboard) on page finish. Rate limiting
+                // lives in WebViewStore.
+                Task { @MainActor in
+                    guard let store, let webStore else { return }
+                    // 1.5.7 (60): let the page hydrate and its
+                    // images land before the DOM scans below
+                    // compete for the main thread / WebContent
+                    // CPU -- on first load they ran at the exact
+                    // moment the dynamic page was still painting
+                    // its skeleton and avatars (真机录屏).
+                    try? await Task.sleep(
+                        nanoseconds: 700_000_000
+                    )
+                    guard !Task.isCancelled else { return }
+                    // Prewarm (non-selected) pages do not
+                    // probe: identity/avatar DOM scans run
+                    // when the account is actually selected.
+                    guard store.selectedAccountID == accountID
+                    else { return }
+                    await Self.probeAndApplyIdentity(
+                        accountID: accountID, store: store, webStore: webStore
+                    )
+                    await Self.probeAndApplyAvatar(
+                        accountID: accountID, store: store, webStore: webStore
+                    )
+                    // A3 quota probe, last and throttled: it
+                    // is a DOM scan, so it runs only for the
+                    // selected account, only when the cached
+                    // quota is missing/stale (>15 min), never
+                    // under the keyboard, and serially after
+                    // the identity/avatar probes above.
+                    // Group-chat picking reads this cache;
+                    // accounts never opened keep unknown
+                    // quota and fall back to round-robin.
+                    guard store.selectedAccountID == accountID,
+                          !KeyboardActivityCenter.shared
+                              .isBusyForPageWork,
+                          let account = store.accounts.first(
+                              where: { $0.id == accountID }
+                          ),
+                          let webView = webStore
+                              .existingWebView(for: accountID)
+                    else { return }
+                    if let cached = AccountQuotaStore.shared
+                        .quota(for: accountID),
+                       Date().timeIntervalSince(cached.updatedAt)
+                           < 900 {
+                        return
+                    }
+                    try? await Task.sleep(
+                        nanoseconds: 1_500_000_000
+                    )
+                    guard !Task.isCancelled,
+                          store.selectedAccountID == accountID,
+                          !KeyboardActivityCenter.shared
+                              .isBusyForPageWork,
+                          webStore.existingWebView(
+                              for: accountID
+                          ) === webView
+                    else { return }
+                    await AccountQuotaProbe.refresh(
+                        account: account, webView: webView,
+                        into: .shared
+                    )
+                }
+            }
+            checkUpdatesIfDue()
+            // B6: consume a share-extension payload that
+            // arrived before the UI existed. (The C5
+            // pending account open was consumed above,
+            // before the first web view was created.)
+            consumePendingShare()
+            // B1: load the snapshot + pre-decode avatars
+            // off the first-frame path.
+            Task { @MainActor in
+                let snapshot = await Task.detached(
+                    priority: .utility
+                ) { ColdStartCache.load() }.value
+                coldSnapshot = snapshot
+                try? await Task.sleep(
+                    nanoseconds: 1_200_000_000
+                )
+                await AvatarPredecodeCache.shared.prewarm(
+                    snapshot: snapshot
+                )
+                accountStore.noteAvatarPrewarmLanded()
+            }
+        
+    }
 
     private func withSheets<V: View>(_ view: V) -> some View {
         view
@@ -553,7 +576,7 @@ struct ContentView: View {
                             Label(accountStore.t("space_share"), systemImage: "square.and.arrow.up")
                                 .frame(maxWidth: .infinity)
                         }
-                        .glassProminentButton()
+                        .prominentButton()
                         Spacer()
                     }
                     .padding()
@@ -730,205 +753,190 @@ struct ContentView: View {
     /// + 6pt outer vertical padding (see `accountBar`).
     private static let accountBarHeight: CGFloat = 76
 
-    /// Top toolbar: back/forward/reload stay fixed on the left;
-    /// every other action lives in a horizontally scrollable
-    /// strip (the glass buttons overflowed the screen width when
-    /// laid out in one row). The strip fades at both ends to hint
-    /// that it scrolls, and the next button peeks in half-cut at
-    /// the trailing edge on first layout.
+    /// Top toolbar: ONE row, everything visible, no scrolling
+    /// strip. 1.5.7 (60): the old layout fixed back/forward/
+    /// reload on the left and hid the rest in a horizontal
+    /// ScrollView whose next button peeked in half-cut at the
+    /// trailing edge -- on iPhone 15 (393pt) the rightmost icon
+    /// read as truncated (真机录屏). Buttons are now a
+    /// deterministic 36pt circle (see SurfaceStyle), the two
+    /// least-used actions (manual continue, open in Safari)
+    /// moved into the tools menu, and the maximum row --
+    /// back/forward/reload + task board + workflows + spaces +
+    /// accounts + tools + settings = 9 x 36pt + 8 x 5pt spacing
+    /// + divider + 16pt padding = 381pt -- fits 393pt whole.
+    /// No scroll view, no edge-fade overlay, nothing half-cut.
     private var toolbar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Button(action: goBack) {
-                    toolbarIcon("chevron.left")
-                }
-                // Never disabled: an in-page message menu/dialog
-                // has no WK history entry, so canGoBack is false
-                // exactly when back is needed to close it.
-                .glassIconButton()
-                .accessibilityLabel(accountStore.t("back"))
-
-                Button(action: goForward) {
-                    toolbarIcon("chevron.right")
-                }
-                .disabled(!selectedNavigationState.canGoForward)
-                .glassIconButton()
-                .accessibilityLabel(accountStore.t("forward"))
-
-                Button(action: reload) {
-                    toolbarIcon("arrow.clockwise")
-                }
-                .glassIconButton()
-                .accessibilityLabel(accountStore.t("reload"))
+        HStack(spacing: 5) {
+            Button(action: goBack) {
+                toolbarIcon("chevron.left")
             }
+            // Never disabled: an in-page message menu/dialog
+            // has no WK history entry, so canGoBack is false
+            // exactly when back is needed to close it.
+            .toolbarIconButton()
+            .accessibilityLabel(accountStore.t("back"))
+
+            Button(action: goForward) {
+                toolbarIcon("chevron.right")
+            }
+            .disabled(!selectedNavigationState.canGoForward)
+            .toolbarIconButton()
+            .accessibilityLabel(accountStore.t("forward"))
+
+            Button(action: reload) {
+                toolbarIcon("arrow.clockwise")
+            }
+            .toolbarIconButton()
+            .accessibilityLabel(accountStore.t("reload"))
 
             Divider()
-                .frame(height: 28)
+                .frame(height: 24)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if accountStore.accounts.count >= 2 {
-                        Button {
-                            sheetState.showingManualContinue = true
-                        } label: {
-                            toolbarIcon("arrowshape.turn.up.right")
+            if accountStore.taskBoardEnabled {
+                Button {
+                    sheetState.showingTaskBoard = true
+                } label: {
+                    toolbarIcon("list.bullet.rectangle")
+                        .overlay(alignment: .topTrailing) {
+                            TaskBoardBadgeView(taskBoard: taskBoard)
                         }
-                        .glassIconButton()
-                        .accessibilityLabel(accountStore.t("manual_continue"))
-                    }
-
-                    if accountStore.taskBoardEnabled {
-                        Button {
-                            sheetState.showingTaskBoard = true
-                        } label: {
-                            toolbarIcon("list.bullet.rectangle")
-                                .overlay(alignment: .topTrailing) {
-                                    TaskBoardBadgeView(taskBoard: taskBoard)
-                                }
-                        }
-                        .glassIconButton()
-                        .accessibilityLabel(accountStore.t("task_board"))
-                    }
-
-                    Button {
-                        sheetState.showingWorkflows = true
-                    } label: {
-                        toolbarIcon("arrow.triangle.branch")
-                            .overlay(alignment: .topTrailing) {
-                                WorkflowBadgeView(workflowStore: workflowStore)
-                            }
-                    }
-                    .glassIconButton()
-                    .accessibilityLabel(accountStore.t("workflows"))
-
-                    if sharedSpaceStore.isEnabled {
-                        Button {
-                            sheetState.showingSharedSpaces = true
-                        } label: {
-                            toolbarIcon("folder")
-                        }
-                        .glassIconButton()
-                        .accessibilityLabel(accountStore.t("shared_spaces"))
-                    }
-
-                    Button {
-                        sheetState.showingAccountList = true
-                    } label: {
-                        toolbarIcon("person.2")
-                    }
-                    .glassIconButton()
-                    .accessibilityLabel(accountStore.t("account_list"))
-
-                    // C1/C3/B8 in ONE tools menu: the toolbar
-                    // strip already carries the core actions, so
-                    // find/bookmarks/drafts share a single entry
-                    // instead of three more icon buttons. The
-                    // sheets behind it build only when opened.
-                    Menu {
-                        Button {
-                            if let selectedAccount,
-                               let webView = webViewStore
-                                   .existingWebView(
-                                       for: selectedAccount.id
-                                   ) {
-                                FindInPage.present(on: webView)
-                            }
-                        } label: {
-                            Label(
-                                accountStore.t(
-                                    "feature_find_in_page"
-                                ),
-                                systemImage: "magnifyingglass"
-                            )
-                        }
-                        Button {
-                            sheetState.showingBookmarks = true
-                        } label: {
-                            Label(
-                                accountStore.t(
-                                    "fd_bookmarks_title"
-                                ),
-                                systemImage: "bookmark"
-                            )
-                        }
-                        Button {
-                            sheetState.showingDrafts = true
-                        } label: {
-                            Label(
-                                accountStore.t("fd_drafts_title"),
-                                systemImage: "note.text"
-                            )
-                        }
-                    } label: {
-                        toolbarIcon("ellipsis")
-                    }
-                    .glassIconButton()
-                    .accessibilityLabel(
-                        accountStore.t("feature_tools")
-                    )
-
-                    Button(action: openInSafari) {
-                        toolbarIcon("safari")
-                    }
-                    .glassIconButton()
-                    .accessibilityLabel(accountStore.t("open_in_safari"))
-
-                    Button {
-                        sheetState.showingSettings = true
-                    } label: {
-                        toolbarIcon("gearshape")
-                            .overlay(alignment: .topTrailing) {
-                                if accountStore.updateInfo != nil {
-                                    Circle()
-                                        .fill(Color.red)
-                                        .frame(width: 8, height: 8)
-                                        .offset(x: 6, y: -6)
-                                }
-                            }
-                    }
-                    .glassIconButton()
-                    .accessibilityLabel(accountStore.t("settings"))
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 6)
+                .toolbarIconButton()
+                .accessibilityLabel(accountStore.t("task_board"))
             }
-            // Edge fade as an overlay gradient to the toolbar's
-            // solid background colour instead of a .mask: a mask
-            // forces an offscreen render pass over the scrolling
-            // strip every frame on iOS 17; two static gradient
-            // quads composite for free and look identical over
-            // LegacySurface.fill.
-            .overlay {
-                HStack(spacing: 0) {
-                    LinearGradient(
-                        colors: [LegacySurface.fill, .clear],
-                        startPoint: .leading, endPoint: .trailing
-                    )
-                    .frame(width: 18)
-                    Spacer()
-                    LinearGradient(
-                        colors: [.clear, LegacySurface.fill],
-                        startPoint: .leading, endPoint: .trailing
-                    )
-                    .frame(width: 18)
+
+            Button {
+                sheetState.showingWorkflows = true
+            } label: {
+                toolbarIcon("arrow.triangle.branch")
+                    .overlay(alignment: .topTrailing) {
+                        WorkflowBadgeView(workflowStore: workflowStore)
+                    }
+            }
+            .toolbarIconButton()
+            .accessibilityLabel(accountStore.t("workflows"))
+
+            if sharedSpaceStore.isEnabled {
+                Button {
+                    sheetState.showingSharedSpaces = true
+                } label: {
+                    toolbarIcon("folder")
                 }
-                .allowsHitTesting(false)
+                .toolbarIconButton()
+                .accessibilityLabel(accountStore.t("shared_spaces"))
             }
+
+            Button {
+                sheetState.showingAccountList = true
+            } label: {
+                toolbarIcon("person.2")
+            }
+            .toolbarIconButton()
+            .accessibilityLabel(accountStore.t("account_list"))
+
+            // Tools menu: find/bookmarks/drafts plus (60) manual
+            // continue and open-in-Safari, moved off the row so
+            // the row fits whole. Sheets build only when opened.
+            Menu {
+                if accountStore.accounts.count >= 2 {
+                    Button {
+                        sheetState.showingManualContinue = true
+                    } label: {
+                        Label(
+                            accountStore.t("manual_continue"),
+                            systemImage: "arrowshape.turn.up.right"
+                        )
+                    }
+                }
+                Button {
+                    if let selectedAccount,
+                       let webView = webViewStore
+                           .existingWebView(
+                               for: selectedAccount.id
+                           ) {
+                        FindInPage.present(on: webView)
+                    }
+                } label: {
+                    Label(
+                        accountStore.t(
+                            "feature_find_in_page"
+                        ),
+                        systemImage: "magnifyingglass"
+                    )
+                }
+                Button {
+                    sheetState.showingBookmarks = true
+                } label: {
+                    Label(
+                        accountStore.t(
+                            "fd_bookmarks_title"
+                        ),
+                        systemImage: "bookmark"
+                    )
+                }
+                Button {
+                    sheetState.showingDrafts = true
+                } label: {
+                    Label(
+                        accountStore.t("fd_drafts_title"),
+                        systemImage: "note.text"
+                    )
+                }
+                Button(action: openInSafari) {
+                    Label(
+                        accountStore.t("open_in_safari"),
+                        systemImage: "safari"
+                    )
+                }
+            } label: {
+                // Menu does not reliably take a custom
+                // ButtonStyle, so the label carries the same
+                // fixed 36pt circle the buttons get from
+                // toolbarIconButton().
+                toolbarIcon("ellipsis")
+                    .frame(width: 36, height: 36)
+                    .background(
+                        Color(uiColor: .secondarySystemFill),
+                        in: Circle()
+                    )
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel(
+                accountStore.t("feature_tools")
+            )
+
+            Button {
+                sheetState.showingSettings = true
+            } label: {
+                toolbarIcon("gearshape")
+                    .overlay(alignment: .topTrailing) {
+                        if accountStore.updateInfo != nil {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 8, height: 8)
+                                .offset(x: 6, y: -6)
+                        }
+                    }
+            }
+            .toolbarIconButton()
+            .accessibilityLabel(accountStore.t("settings"))
+
+            Spacer(minLength: 0)
         }
         .font(.body)
-        .padding(.horizontal, 10)
-        .frame(height: 56)
+        .padding(.horizontal, 8)
+        .frame(height: 48)
         .background(LegacySurface.fill)
         .overlay(alignment: .bottom) {
             NavigationProgressBar(model: webViewStore.progressModel)
         }
     }
 
-    /// Fixed-size toolbar glyph so every glass button renders as
-    /// the same circle instead of stretching into an oval.
+    /// Fixed-size toolbar glyph inside the 36pt circle.
     private func toolbarIcon(_ systemName: String) -> some View {
         Image(systemName: systemName)
-            .frame(width: 20, height: 20)
+            .frame(width: 18, height: 18)
     }
 
     private var externalBar: some View {
@@ -958,7 +966,7 @@ struct ContentView: View {
         .font(.subheadline)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .glassCapsule(tint: Color.orange.opacity(0.55))
+        .surfaceCapsule(tint: Color.orange.opacity(0.55))
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
     }
@@ -1117,83 +1125,82 @@ struct ContentView: View {
             || !(url.host.map { URLPolicy.isMuseHost($0) } ?? false)
     }
 
-    /// Floating glass account bar. Each item is a capsule with the
+    /// Floating account bar. Each item is a capsule with the
     /// avatar centred inside it: unselected items show only the
     /// circular avatar, the selected item expands to avatar +
-    /// display name (email) inside the same capsule, morphing via
-    /// the glass selection pill. Nothing hangs below the capsule,
-    /// so names are never clipped by it.
+    /// display name (email) inside the same capsule. The pill
+    /// is per-capsule (no shared-geometry morph -- see
+    /// SurfaceStyle.selectionPill for the ghosting it caused).
+    /// Nothing hangs below the capsule, so names are never
+    /// clipped by it.
     private var accountBar: some View {
-        GlassContainer(spacing: 12) {
-            ScrollViewReader { scroller in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    // Lazy: only on-screen capsules are built, so a
-                    // long account list no longer constructs every
-                    // avatar/glass button up front. IDs are unchanged,
-                    // so scrollTo(selected) and the resident bar's
-                    // preserved offset (KeyboardCollapsibleBar never
-                    // removes this content) behave as before.
-                    LazyHStack(spacing: 6) {
-                        ForEach(accountStore.workGroups) { group in
-                            groupButton(for: group)
-                                .id("group-\(group.id.uuidString)")
-                        }
-                        ForEach(accountStore.ungroupedAccounts) { account in
-                            accountButton(for: account)
-                                .id("account-\(account.id.uuidString)")
-                        }
-                        addAccountMenu
-                            .id("add-account")
+        ScrollViewReader { scroller in
+            ScrollView(.horizontal, showsIndicators: false) {
+                // Lazy: only on-screen capsules are built, so a
+                // long account list no longer constructs every
+                // avatar button up front. IDs are unchanged,
+                // so scrollTo(selected) and the resident bar's
+                // preserved offset (KeyboardCollapsibleBar never
+                // removes this content) behave as before.
+                LazyHStack(spacing: 6) {
+                    ForEach(accountStore.workGroups) { group in
+                        groupButton(for: group)
+                            .id("group-\(group.id.uuidString)")
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    ForEach(accountStore.ungroupedAccounts) { account in
+                        accountButton(for: account)
+                            .id("account-\(account.id.uuidString)")
+                    }
+                    addAccountMenu
+                        .id("add-account")
                 }
-                .onChange(of: accountStore.selectedAccountID) { _, newID in
-                    guard let newID else { return }
-                    // Grouped accounts have no account-<id> capsule
-                    // in the bar (only their group capsule), so
-                    // scroll to the group; ungrouped accounts keep
-                    // their own capsule ID.
-                    let targetID = accountStore.group(forAccountID: newID)
-                        .map { "group-\($0.id.uuidString)" }
-                        ?? "account-\(newID.uuidString)"
-                    // No spring on scrollTo: a springy scroll
-                    // fighting the selection-pill morph dropped
-                    // frames on iOS 17. A short ease lands the
-                    // same place deterministically.
-                    //
-                    // While the keyboard is up the bar is collapsed
-                    // and invisible, so re-centre instantly instead:
-                    // an animated scrollTo there burned frames
-                    // nobody could see, and the old extra scrollTo
-                    // on keyboard-hide then animated the bar's
-                    // content offset in lockstep with the keyboard
-                    // dismissal — a second animation competing with
-                    // it. Instant re-centring here makes that
-                    // hide-time scroll unnecessary: the resident
-                    // bar's offset already points at the selected
-                    // account when it reappears.
-                    if KeyboardActivityCenter.shared.isVisible {
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+            }
+            .onChange(of: accountStore.selectedAccountID) { _, newID in
+                guard let newID else { return }
+                // Grouped accounts have no account-<id> capsule
+                // in the bar (only their group capsule), so
+                // scroll to the group; ungrouped accounts keep
+                // their own capsule ID.
+                let targetID = accountStore.group(forAccountID: newID)
+                    .map { "group-\($0.id.uuidString)" }
+                    ?? "account-\(newID.uuidString)"
+                // No spring on scrollTo: a springy scroll
+                // fighting the selection-pill morph dropped
+                // frames on iOS 17. A short ease lands the
+                // same place deterministically.
+                //
+                // While the keyboard is up the bar is collapsed
+                // and invisible, so re-centre instantly instead:
+                // an animated scrollTo there burned frames
+                // nobody could see, and the old extra scrollTo
+                // on keyboard-hide then animated the bar's
+                // content offset in lockstep with the keyboard
+                // dismissal — a second animation competing with
+                // it. Instant re-centring here makes that
+                // hide-time scroll unnecessary: the resident
+                // bar's offset already points at the selected
+                // account when it reappears.
+                if KeyboardActivityCenter.shared.isVisible {
+                    scroller.scrollTo(targetID, anchor: .center)
+                } else {
+                    withAnimation(.easeInOut(duration: 0.18)) {
                         scroller.scrollTo(targetID, anchor: .center)
-                    } else {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            scroller.scrollTo(targetID, anchor: .center)
-                        }
                     }
                 }
             }
-            .clipShape(Capsule())
-            .glassCapsule()
         }
+        .clipShape(Capsule())
+        .surfaceCapsule()
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         // No whole-bar .animation(value: selectedAccountID): it
-        // put every capsule (and the glass surface) in the
-        // animation transaction on each switch. The ease now
-        // hangs off each capsule's own selected flag in
-        // groupButton/accountButton, so only the two capsules
-        // whose flag flips animate; the scrollTo ease above
-        // still moves with them.
+        // put every capsule in the animation transaction on
+        // each switch. The ease hangs off each capsule's own
+        // selected flag in groupButton/accountButton, so only
+        // the two capsules whose flag flips animate; the
+        // scrollTo ease above still moves with them.
     }
 
     private var addAccountMenu: some View {
@@ -1244,17 +1251,15 @@ struct ContentView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: 180, alignment: .leading)
-                        .transition(.opacity)
                 }
             }
             .padding(.leading, 4)
             .padding(.trailing, containsSelected ? 14 : 4)
             .frame(height: 52)
             .contentShape(Capsule())
-            .glassSelectionPill(
+            .selectionPill(
                 isSelected: containsSelected,
-                tint: Color(hex: group.colorHex),
-                in: accountBarNamespace
+                tint: Color(hex: group.colorHex)
             )
         }
         // Per-capsule ease (was whole-bar): only the capsules
@@ -1291,17 +1296,15 @@ struct ContentView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: 220, alignment: .leading)
-                        .transition(.opacity)
                 }
             }
             .padding(.leading, 4)
             .padding(.trailing, isSelected ? 14 : 4)
             .frame(height: 52)
             .contentShape(Capsule())
-            .glassSelectionPill(
+            .selectionPill(
                 isSelected: isSelected,
-                tint: account.color,
-                in: accountBarNamespace
+                tint: account.color
             )
         }
         .animation(.easeInOut(duration: 0.18), value: isSelected)
@@ -1362,7 +1365,7 @@ struct ContentView: View {
                 Label(accountStore.t("add_account"), systemImage: "plus")
                     .frame(maxWidth: 280)
             }
-            .glassProminentButton()
+            .prominentButton()
             CredentialActionsView(store: accountStore, showExport: false) { created in
                 if let first = created.first {
                     activatedAccountIDs.insert(first.id)
@@ -1449,7 +1452,7 @@ struct ContentView: View {
         // the skeleton forever.
         coldSkeletonTimeoutTask?.cancel()
         coldSkeletonTimeoutTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard !Task.isCancelled else { return }
             dismissColdSkeleton()
         }
@@ -1475,13 +1478,13 @@ struct ContentView: View {
         guard state.currentURL != nil, !state.isLoading else {
             return
         }
-        // Settle is a SEPARATE task from the 8s hard
+        // Settle is a SEPARATE task from the 3.5s hard
         // timeout: cancelling the timeout here would let a
         // redirect/SPA re-load that then hangs keep the
         // skeleton forever.
         coldSkeletonSettleTask?.cancel()
         coldSkeletonSettleTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled,
                   coldSkeletonAccountID == skeletonID,
                   selectedAccount?.id == skeletonID,
@@ -1726,6 +1729,22 @@ struct ContentView: View {
         webViewStore.selectedAccountID = account.id
         accountStore.selectAccount(id: account.id)
         ensureActivatedWebViews()
+        // 1.5.7 (60): entering an account opens the chat
+        // (message-box) page, never the feed/spaces page the
+        // account was left on. A live page sitting on a
+        // non-chat muse.ai route is sent home; chat, root,
+        // auth and external pages are left exactly as they are
+        // (an explicit openThread/bookmark load issued after
+        // this call still wins). Evicted/cold pages are
+        // filtered at creation in WebViewStore.webView(for:).
+        if let url = webViewStore
+            .existingWebView(for: account.id)?.url,
+           LastChatURLStore.isNonChatMusePage(url) {
+            webViewStore.load(
+                accountID: account.id,
+                url: WebViewStore.homeURL
+            )
+        }
         accountStore.refreshLoginState(id: account.id)
     }
 
@@ -2154,7 +2173,7 @@ private struct WorkflowBannerView: View {
             .font(.subheadline)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .glassCapsule(tint: Color.accentColor.opacity(0.55))
+            .surfaceCapsule(tint: Color.accentColor.opacity(0.55))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
         }

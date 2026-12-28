@@ -390,9 +390,21 @@ final class WebViewStore: ObservableObject {
         // A9: seed from the persisted last chat URL when this
         // launch has no in-memory resume URL yet (validated
         // https muse.ai chat URLs only; see LastChatURLStore).
+        // 1.5.7 (60): the in-memory resume URL is recorded
+        // unvalidated at eviction (whatever page the account
+        // was left on -- feed/spaces included), so creation
+        // re-validates it through the same chat allowlist:
+        // a non-chat resume lands on the chat home, never back
+        // on feed/spaces. Explicit loads queued via load()
+        // (openThread/bookmark) still override the initial URL
+        // in the initial-load task, and rebuild/recover keep
+        // preserving their page -- only entry is filtered.
+        let resume = resumeURLs[account.id].flatMap {
+            LastChatURLStore.validatedURL($0)
+        }
         return makeWebView(
             for: account,
-            initialURL: resumeURLs[account.id]
+            initialURL: resume
                 ?? LastChatURLStore.load(accountID: account.id)
                 ?? Self.homeURL
         )
