@@ -2749,12 +2749,16 @@ final class AccountStore: ObservableObject {
                                 let legacyRemaining =
                                     cleanupDeadline
                                         .timeIntervalSinceNow
-                                removed = legacyRemaining > 0
-                                    && await removeDataStore(
+                                if legacyRemaining > 0 {
+                                    removed = await removeDataStore(
                                         identifier: legacyID,
                                         timeout: legacyRemaining
                                     )
-                            }
+                            } else {
+                                    removed = false
+                                }
+                               }
+                            
                             if !removed, attempt < 6 {
                                 let pause = min(
                                     0.25,
