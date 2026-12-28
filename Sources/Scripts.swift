@@ -6748,7 +6748,7 @@ enum InjectedScripts {
             }
           }
           var trimmedTail = tailText
-            .replace(/\u00a0/g, " ").trim();
+            .replace(/\\u00a0/g, " ").trim();
           result.assistantText = trimmedTail.substring(
             Math.max(0, trimmedTail.length - 80000)
           );
