@@ -510,7 +510,7 @@ def check_share_overlay(root):
     for rel in ("Sources/FeatureSystem.swift",
                 "ShareExtension/ShareViewController.swift"):
         body = (root / rel).read_text(encoding="utf-8")
-        check(group in body and "ml.pendingShare.v1" in body,
+        check(group in body and "ml.pendingShareQueue.v1" in body,
               f"{rel} pending-share group/key out of sync")
 
 def check_manifest_copies(root, manifest):
@@ -555,6 +555,71 @@ def check_manifest_copies(root, manifest):
               f"first diff: "
               f"{next((f'{a!r} != {b!r}' for a, b in zip(entries, manifest) if a != b), f'length {len(entries)} != {len(manifest)}')}")
 
+def check_swift_escapes(root, manifest):
+    # Non-raw Swift strings: only \\ \" \' \n \r \t \0 \( and
+    # \u{...} are legal escapes. JS regex escapes (\s, \u00a0)
+    # must be doubled (\\s, \\u00a0) or use a #""" raw literal;
+    # \u00a0 alone is a compile error swiftc parse catches but
+    # the structured/selftest modes (no swiftc) used to miss.
+    valid = set('\\"\'' + "nrt0(")
+    for rel in manifest:
+        if not rel.endswith(".swift"):
+            continue
+        lines = (root / rel).read_text(encoding="utf-8").splitlines()
+        multiline_lines = set()
+        i = 0
+        while i < len(lines):
+            m = re.search(r'(#+)"""|"""', lines[i])
+            if not m:
+                i += 1
+                continue
+            hashes = m.group(1) or ""
+            if '"""' + hashes in lines[i][m.end():]:
+                i += 1
+                continue
+            i += 1
+            while i < len(lines) and not re.match(
+                    r'\s*"""' + re.escape(hashes), lines[i]):
+                multiline_lines.add(i + 1)
+                if not hashes:
+                    for em in re.finditer(r"\\(.)", lines[i]):
+                        c = em.group(1)
+                        if c == "u" and lines[i][em.end():em.end()+1] == "{":
+                            continue
+                        check(c in valid,
+                              f"{rel}:{i+1} illegal Swift string escape "
+                              f"\\{c} (JS regex must double it: \\\\{c})")
+                i += 1
+            i += 1
+        for lineno, line in enumerate(lines, 1):
+            if lineno in multiline_lines:
+                continue  # already checked above (raw bodies exempt)
+            if line.lstrip().startswith("//") or '"""' in line:
+                continue
+            # await cannot suspend inside the autoclosure RHS of
+            # && / || / ?? (compile error); branch instead.
+            # Strip string literals and trailing comments first so
+            # JS-in-Swift text cannot false-positive; also catch
+            # the operator-at-EOL / await-on-next-line shape.
+            code = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+            code = code.split("//", 1)[0]
+            await_rhs = r"[(!\s]*(try[?!]?\s+)?await\b"
+            bad = re.search(r"(&&|\|\||\?\?)" + await_rhs, code)
+            if not bad and lineno >= 2:
+                prev = re.sub(r'"(?:\\.|[^"\\])*"', '""',
+                              lines[lineno - 2]).split("//", 1)[0]
+                if re.search(r"(&&|\|\||\?\?)\s*$", prev):
+                    bad = re.match(r"\s*" + await_rhs, code)
+            check(not bad, f"{rel}:{lineno} await on autoclosure RHS")
+            for sm in re.finditer(r'(?<!#)"((?:\\.|[^"\\])*)"', line):
+                s = sm.group(1)
+                for em in re.finditer(r"\\(.)", s):
+                    c = em.group(1)
+                    if c == "u" and s[em.end():em.end()+1] == "{":
+                        continue
+                    check(c in valid,
+                          f"{rel}:{lineno} illegal Swift string escape \\{c}")
+
 def structured(root):
     check((root / "project.yml").is_file(), f"{root} is not the repo root")
     check(not (root / "hidden").exists() and not (root / "hidden").is_symlink(),
@@ -589,6 +654,7 @@ def structured(root):
           f"tree file set != 59-file manifest; extra={sorted(set(actual)-set(manifest))} "
           f"missing={sorted(set(manifest)-set(actual))}")
     check_manifest_copies(root, manifest)
+    check_swift_escapes(root, manifest)
     swift = sorted(p.name for p in (root / "Sources").glob("*.swift"))
     manifest_swift = sorted(Path(m).name for m in manifest if m.startswith("Sources/"))
     check(swift == manifest_swift, f"Sources/*.swift {swift} != manifest {manifest_swift}")
@@ -1059,7 +1125,16 @@ def selftest(root):
             js = "\n".join(ln[cut:] if len(ln) >= cut else ln
                            for ln in lines)
             js = re.sub(r"\\\((?:[^()]|\([^()]*\))*\)", "0", js)
-            js = js.replace("\\\\", "\\")
+            # Swift literal decoding (P1-2): non-raw strings
+            # decode escapes at compile time; simulate so a
+            # source "\n" becomes a real newline for node.
+            js = js.replace("\\\\", "\x00")
+            js = (js.replace("\\n", "\n").replace("\\r", "\r")
+                    .replace("\\t", "\t").replace('\\"', '"')
+                    .replace("\\'", "'"))
+            js = re.sub(r"\\u\{([0-9a-fA-F]+)\}",
+                        lambda m: chr(int(m.group(1), 16)), js)
+            js = js.replace("\x00", "\\")
             if "(" in js or "function" in js:
                 scripts.setdefault(name, js)
     ok(len(scripts) >= 20, f"js.extracted-{len(scripts)}")

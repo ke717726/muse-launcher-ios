@@ -765,6 +765,16 @@ struct SharedSpaceDetailView: View {
                     Label(store.t("space_degraded_note"), systemImage: "exclamationmark.triangle")
                         .font(.footnote)
                         .foregroundColor(.orange)
+                    Button {
+                        spaceStore.recoverDegradedSpace(
+                            spaceID: spaceID
+                        )
+                    } label: {
+                        Label(
+                            store.t("space_recover_manifest"),
+                            systemImage: "wrench.and.screwdriver"
+                        )
+                    }
                 }
             }
             if locked {

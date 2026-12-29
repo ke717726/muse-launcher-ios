@@ -302,9 +302,21 @@ enum GroupMentionParser {
                 // "@alice2" / "@alice-smith" must not match "alice".
                 if following.isASCII,
                    following.isLetter || following.isNumber
-                    || following == "_" || following == "."
-                    || following == "-" {
+                    || following == "_" || following == "-" {
                     return nil
+                }
+                // Sentence-final "." ("@alice. hi") still
+                // matches; domain-like ".com" does not.
+                if following == "." {
+                    let afterDot = rest.index(after: end)
+                    if afterDot < rest.endIndex {
+                        let next = rest[afterDot]
+                        if next.isASCII,
+                           next.isLetter || next.isNumber
+                            || next == "_" || next == "-" {
+                            return nil
+                        }
+                    }
                 }
             }
             // CJK-ending names accept a directly following character
@@ -928,6 +940,9 @@ enum GroupSubmitResult: Equatable {
     )
     /// Nothing but mentions (or nothing at all) was typed.
     case emptyBody(unresolvedMentions: [String])
+    /// Mentions were attempted but none resolved: never
+    /// silently auto-pick a different member.
+    case unresolvedMentionOnly(unresolvedMentions: [String])
     /// No mention and auto-picking found nobody eligible.
     case noAccountAvailable
     case noMembers
@@ -987,6 +1002,12 @@ final class GroupDispatchCoordinator: ObservableObject {
             return .emptyBody(unresolvedMentions: parsed.unresolvedMentions)
         }
 
+        if parsed.targetIDs.isEmpty,
+           !parsed.unresolvedMentions.isEmpty {
+            return .unresolvedMentionOnly(
+                unresolvedMentions: parsed.unresolvedMentions
+            )
+        }
         let memberIDs = members.map(\.id)
         var targets = parsed.targetIDs
         var autoPickedID: UUID? = nil
@@ -1072,11 +1093,11 @@ final class GroupDispatchCoordinator: ObservableObject {
     }
 
     private func cancel(jobID: UUID, pumpAfter: Bool) {
-        cancelledJobIDs.insert(jobID)
         guard let jobIndex = jobs.firstIndex(where: { $0.id == jobID }) else {
             if pumpAfter { pump() }
             return
         }
+        cancelledJobIDs.insert(jobID)
         for stepIndex in jobs[jobIndex].steps.indices {
             let jobStep = jobs[jobIndex].steps[stepIndex]
             switch jobStep.state {
@@ -1084,7 +1105,13 @@ final class GroupDispatchCoordinator: ObservableObject {
                 jobs[jobIndex].steps[stepIndex].state = .cancelled
                 jobs[jobIndex].steps[stepIndex].finishedAt = Date()
             case .running:
+                // Settle immediately and free the slot; a
+                // late executor result is fenced by
+                // finishStep's .running state check.
+                jobs[jobIndex].steps[stepIndex].state = .cancelled
+                jobs[jobIndex].steps[stepIndex].finishedAt = Date()
                 runningTasks[jobStep.id]?.cancel()
+                runningTasks[jobStep.id] = nil
             case .succeeded, .failed, .skipped, .cancelled:
                 break
             }
@@ -1257,6 +1284,33 @@ final class GroupDispatchCoordinator: ObservableObject {
             guard let self else { return }
             self.finishStep(jobID: job.id, stepID: step.id, outcome: outcome)
         }
+        // Step watchdog: an executor that never returns
+        // must not hold its concurrency slot forever.
+        let watchdogJobID = job.id
+        let watchdogStepID = step.id
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: 600 * 1_000_000_000
+            )
+            guard let self,
+                  let jobIndex = self.jobs.firstIndex(
+                      where: { $0.id == watchdogJobID }
+                  ),
+                  let stepIndex = self.jobs[jobIndex].steps
+                      .firstIndex(
+                          where: { $0.id == watchdogStepID }
+                      ),
+                  self.jobs[jobIndex].steps[stepIndex].state
+                      == .running
+            else { return }
+            self.jobs[jobIndex].steps[stepIndex].state = .failed
+            self.jobs[jobIndex].steps[stepIndex].errorMessage =
+                "step timeout"
+            self.jobs[jobIndex].steps[stepIndex].finishedAt = Date()
+            self.runningTasks[watchdogStepID]?.cancel()
+            self.runningTasks[watchdogStepID] = nil
+            self.pump()
+        }
     }
 
     private func finishStep(
@@ -1305,7 +1359,20 @@ final class GroupDispatchCoordinator: ObservableObject {
         job: GroupDispatchJob,
         step: GroupDispatchStep
     ) -> String {
+        // No upstream dependency (Parallel / first A2A
+        // step): placeholders are literal user text.
+        guard !step.dependsOn.isEmpty else {
+            return step.promptTemplate
+        }
+        let sentinelO = "\u{E000}ML_LITERAL_O\u{E001}"
+        let sentinelP = "\u{E000}ML_LITERAL_P\u{E001}"
         var prompt = step.promptTemplate
+            .replacingOccurrences(
+                of: "\\{{outputs}}", with: sentinelO
+            )
+            .replacingOccurrences(
+                of: "\\{{previous}}", with: sentinelP
+            )
         if prompt.contains("{{outputs}}") {
             let labelled = step.dependsOn.compactMap { dependencyID -> String? in
                 guard let dependency = job.steps.first(
@@ -1331,6 +1398,12 @@ final class GroupDispatchCoordinator: ObservableObject {
             )
         }
         return prompt
+            .replacingOccurrences(
+                of: sentinelO, with: "{{outputs}}"
+            )
+            .replacingOccurrences(
+                of: sentinelP, with: "{{previous}}"
+            )
     }
 }
 
@@ -1631,6 +1704,11 @@ struct GroupMentionComposerView: View {
                         "group_dispatch_review_degraded", language: language
                     )
                 }
+            case .unresolvedMentionOnly(let unresolved):
+                notice = FeatureGroupL10n.text(
+                    "group_dispatch_unresolved", language: language
+                ) + ": " + unresolved
+                    .map { "@\($0)" }.joined(separator: " ")
             case .emptyBody:
                 notice = FeatureGroupL10n.text(
                     "group_dispatch_empty_body", language: language

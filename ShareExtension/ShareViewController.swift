@@ -20,7 +20,7 @@ import UniformTypeIdentifiers
 final class ShareViewController: UIViewController {
     private static let appGroupID =
         "group.com.misskey24.muselauncher"
-    private static let defaultsKey = "ml.pendingShare.v1"
+    private static let queueKey = "ml.pendingShareQueue.v1"
     private static let maxCharacters = 20_000
 
     private let statusLabel = UILabel()
@@ -155,7 +155,19 @@ final class ShareViewController: UIViewController {
         if let sharedURL, sharedURL.count <= 2048 {
             payload["url"] = sharedURL
         }
-        suite.set(payload, forKey: Self.defaultsKey)
+        // Append to the queue (cap 20, drop >7d) instead of
+        // overwriting an unconsumed share.
+        var queue = suite.array(forKey: Self.queueKey)?
+            .compactMap { $0 as? [String: Any] } ?? []
+        let cutoff = Date().timeIntervalSince1970 - 7 * 24 * 3600
+        queue.removeAll {
+            (($0["at"] as? NSNumber)?.doubleValue ?? 0) < cutoff
+        }
+        queue.append(payload)
+        if queue.count > 20 {
+            queue.removeFirst(queue.count - 20)
+        }
+        suite.set(queue, forKey: Self.queueKey)
         finish(
             message: "已保存，打开 Muse Launcher 后会填入"
                 + "当前账号输入框（不会自动发送）。\n"

@@ -183,7 +183,9 @@ enum CredentialArchive {
     // MARK: - Envelope
 
     static func encrypt(payload: Payload, password: String) throws -> Data {
-        guard !password.isEmpty, password.count <= 1024 else {
+        // Floor enforced here too, not only in the UI sheet;
+        // decrypt stays permissive for cross-platform files.
+        guard password.count >= 12, password.count <= 1024 else {
             throw ArchiveError.authenticationFailed
         }
         let encoder = JSONEncoder()

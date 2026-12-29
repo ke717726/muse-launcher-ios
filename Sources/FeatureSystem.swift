@@ -740,13 +740,14 @@ enum ContentRuleLists {
     /// is rejected rather than escaped into a surprising rule.
     static func isValidRuleDomain(_ domain: String) -> Bool {
         let lowered = domain.lowercased()
-        guard lowered.count >= 4, lowered.count <= 253,
+        guard lowered.count >= 4, lowered.utf8.count <= 253,
               lowered.contains("."),
               !lowered.hasPrefix("."), !lowered.hasSuffix("."),
               !lowered.hasPrefix("-"), !lowered.hasSuffix("-")
         else { return false }
         return lowered.allSatisfy {
-            $0.isLetter || $0.isNumber || $0 == "-" || $0 == "."
+            $0.isASCII && ($0.isLetter || $0.isNumber
+                           || $0 == "-" || $0 == ".")
         } && !lowered.contains("..")
     }
 
@@ -1516,7 +1517,9 @@ actor RequestGovernor {
         baseDelay: TimeInterval = 0.5,
         maxDelay: TimeInterval = 30,
         shouldRetry: @Sendable (Error) -> Bool = { RequestGovernor.isRetryable($0) },
-        retryAfter: @Sendable (Error) -> TimeInterval? = { _ in nil },
+        retryAfter: @Sendable (Error) -> TimeInterval? = {
+            ($0 as? GovernedHTTPError)?.retryAfterSeconds
+        },
         operation: @Sendable () async throws -> T
     ) async throws -> T {
         let attempts = min(max(maxAttempts, 1), 10)
@@ -1849,7 +1852,7 @@ struct MuseLauncherShortcuts: AppShortcutsProvider {
 enum PendingShareInbox {
     static let appGroupID = "group.com.misskey24.muselauncher"
     static let defaultsKey = "ml.pendingShare.v1"
-    static let maxAge: TimeInterval = 3600
+    static let maxAge: TimeInterval = 7 * 24 * 3600
     static let maxCharacters = 20_000
 
     struct Share: Equatable {
@@ -1861,19 +1864,21 @@ enum PendingShareInbox {
         /// URL alone. Capped so a hostile share cannot wedge
         /// the composer fill script.
         var composerText: String {
-            var parts: [String] = []
             let trimmed = text.trimmingCharacters(
                 in: .whitespacesAndNewlines
             )
-            if !trimmed.isEmpty { parts.append(trimmed) }
+            // Reserve room for the URL first: truncating the
+            // joined string cut the appended link in half.
             if let urlString, !urlString.isEmpty,
                !trimmed.contains(urlString) {
-                parts.append(urlString)
+                let room = max(0, PendingShareInbox.maxCharacters
+                               - urlString.count - 1)
+                let head = String(trimmed.prefix(room))
+                return head.isEmpty ? urlString
+                    : head + "\n" + urlString
             }
-            return String(
-                parts.joined(separator: "\n")
-                    .prefix(PendingShareInbox.maxCharacters)
-            )
+            return String(trimmed.prefix(
+                PendingShareInbox.maxCharacters))
         }
     }
 
@@ -1885,11 +1890,25 @@ enum PendingShareInbox {
 
     /// Read-and-clear the pending share, if fresh. Stale or
     /// malformed payloads are dropped, never replayed.
+    static let queueKey = "ml.pendingShareQueue.v1"
+
     static func consume(now: Date = Date()) -> Share? {
-        guard let suite,
-              let payload = suite.dictionary(forKey: defaultsKey)
-        else { return nil }
-        suite.removeObject(forKey: defaultsKey)
+        guard let suite else { return nil }
+        // Queue first (extension appends, never overwrites);
+        // legacy single slot is migrated into it.
+        var queue = suite.array(forKey: queueKey)?
+            .compactMap { $0 as? [String: Any] } ?? []
+        if let legacy = suite.dictionary(forKey: defaultsKey) {
+            queue.insert(legacy, at: 0)
+            suite.removeObject(forKey: defaultsKey)
+        }
+        guard !queue.isEmpty else { return nil }
+        let payload = queue.removeFirst()
+        if queue.isEmpty {
+            suite.removeObject(forKey: queueKey)
+        } else {
+            suite.set(queue, forKey: queueKey)
+        }
         let stamp = (payload["at"] as? NSNumber)?.doubleValue ?? 0
         guard stamp > 0,
               now.timeIntervalSince1970 - stamp <= maxAge,

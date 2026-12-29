@@ -6550,6 +6550,14 @@ enum InjectedScripts {
         // text nodes.
         var markerCharsLeft = 120000;
         function containsMarker(el) {
+          var ASSIST_SEL = '[data-role="assistant"], '
+            + '[data-author="assistant"], '
+            + '[data-testid*="assistant" i], '
+            + '[class*="assistant-message" i]';
+          if (el.matches && (el.matches(ASSIST_SEL)
+              || (el.closest && el.closest(ASSIST_SEL)))) {
+            return false;
+          }
           var marker = "[ML-WORKFLOW]";
           var walker = document.createTreeWalker(
             el, NodeFilter.SHOW_TEXT
@@ -6564,11 +6572,11 @@ enum InjectedScripts {
           // whose marker sits deeper is treated as
           // unmarked rather than walked whole per poll.
           while ((current = walker.nextNode()) !== null
-                 && visited < 2000 && scannedChars < 4096
+                 && visited < 2000 && scannedChars < 256
                  && markerCharsLeft > 0 && budgetLeft()) {
             visited += 1;
             var chunk = (current.nodeValue || "")
-              .substring(0, Math.min(4096 - scannedChars,
+              .substring(0, Math.min(256 - scannedChars,
                                      markerCharsLeft));
             scannedChars += chunk.length;
             markerCharsLeft -= chunk.length;
@@ -6737,8 +6745,8 @@ enum InjectedScripts {
               tailText += value;
             } else if (/^(P|DIV|LI|PRE|BR|H[1-6]|TR|BLOCKQUOTE)$/
                          .test(tailNode.tagName || "")) {
-              if (tailText && !tailText.endsWith("\n")) {
-                tailText += "\n";
+              if (tailText && !tailText.endsWith("\\n")) {
+                tailText += "\\n";
               }
             }
             if (tailText.length > 120000) {
@@ -6769,8 +6777,29 @@ enum InjectedScripts {
           }
         }
         var composer = document.querySelector(
-          'textarea, [contenteditable="true"], [role="textbox"]'
-        );
+          '[data-ml-workflow-composer="1"]');
+        function usableComposer(el) {
+          if (!el || !el.isConnected) return false;
+          var rects = el.getClientRects();
+          if (!rects || rects.length === 0) return false;
+          if (el.disabled || el.readOnly) return false;
+          var st = window.getComputedStyle(el);
+          return st.display !== "none"
+            && st.visibility !== "hidden";
+        }
+        if (!usableComposer(composer)) {
+          composer = null;
+          var cands = document.querySelectorAll(
+            'textarea, [contenteditable="true"], '
+            + '[role="textbox"]');
+          for (var ci = cands.length - 1,
+               cFloor = Math.max(0, cands.length - 500);
+               ci >= cFloor; ci--) {
+            if (usableComposer(cands[ci])) {
+              composer = cands[ci]; break;
+            }
+          }
+        }
         if (composer) {
           // No full-text materialisation / trim copy (66):
           // textarea value is scanned in place; a

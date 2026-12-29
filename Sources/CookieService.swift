@@ -1004,7 +1004,7 @@ enum CookieService {
         ]
         guard !badDomains.contains(where: {
             domain == $0 || domain.hasSuffix("." + $0)
-        }), !domain.contains("example") else {
+        }) else {
             return nil
         }
         return local + "@" + domain

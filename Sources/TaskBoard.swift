@@ -258,7 +258,12 @@ final class TaskBoardStore: ObservableObject {
         _ snapshot: AccountTaskSnapshot
     ) -> TaskBoardHistoryItem? {
         let previous = previousStatuses[snapshot.accountID]
-        previousStatuses[snapshot.accountID] = snapshot.status
+        // .unknown is a failed probe, not a state: keep the
+        // last known status so running -> unknown -> idle
+        // still records the completion (like .dormant).
+        if snapshot.status != .unknown {
+            previousStatuses[snapshot.accountID] = snapshot.status
+        }
         guard let previous,
               previous == .running || previous == .waitingApproval,
               snapshot.status == .idle else {

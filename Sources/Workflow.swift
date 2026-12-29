@@ -344,7 +344,7 @@ enum WorkflowPlanParser {
             // renaming the node would orphan every dependency that
             // references the planner's id (dropped dependencies).
             if rawID != nil, sanitizeID(rawID) == nil {
-                return .failure(ParseFailure(message: "duplicate_id"))
+                return .failure(ParseFailure(message: "invalid_id"))
             }
             let id = sanitizeID(rawID) ?? "node_\(index + 1)"
             guard !seenIDs.contains(id), !allowedExternalIDs.contains(id) else {
@@ -434,6 +434,8 @@ enum WorkflowPlanParser {
     /// or {"id": ...} objects. Returns nil when any part is present
     /// but unreadable, so the caller fails instead of dropping it.
     private static func dependencyIDs(from value: Any) -> [String]? {
+        // LLM JSON routinely writes "dependencies": null for none.
+        if value is NSNull { return [] }
         switch value {
         case let list as [Any]:
             var result: [String] = []
@@ -495,7 +497,7 @@ enum WorkflowPlanParser {
             }
             return true
         }
-        if let mapValue = root["dependencies"] {
+        if let mapValue = root["dependencies"], !(mapValue is NSNull) {
             guard let map = mapValue as? [String: Any] else { return false }
             for (rawNodeID, value) in map {
                 guard let nodeID = sanitizeID(rawNodeID),
@@ -508,7 +510,7 @@ enum WorkflowPlanParser {
             }
         }
         for key in ["edges", "links", "connections"] {
-            guard let value = root[key] else { continue }
+            guard let value = root[key], !(value is NSNull) else { continue }
             guard let edges = value as? [Any] else { return false }
             for edge in edges {
                 if let pair = edge as? [Any] {
@@ -590,8 +592,10 @@ enum WorkflowPlanParser {
         guard !nodes.isEmpty, nodes.count <= maxNodes else { return "node_count" }
         var seen = Set<String>()
         for node in nodes {
-            guard sanitizeID(node.id) == node.id,
-                  !seen.contains(node.id),
+            guard sanitizeID(node.id) == node.id else {
+                return "invalid_id"
+            }
+            guard !seen.contains(node.id),
                   !allowedExternalIDs.contains(node.id) else {
                 return "duplicate_id"
             }
@@ -692,7 +696,7 @@ enum WorkflowPlanParser {
         }
         // First token: letters/underscore/CJK up to a delimiter.
         let token = String(head.prefix(while: {
-            $0.isLetter || $0 == "_"
+            $0.isLetter || $0 == "_" || $0 == "-"
         }))
         guard !token.isEmpty else { return nil }
         // The token must end at a word boundary, not run into
@@ -702,7 +706,20 @@ enum WorkflowPlanParser {
         if let next = after.first, next.isNumber {
             return nil
         }
-        return verdictToken(token)
+        let verdict = verdictToken(token)
+        // "PASS but do not merge" / "PASS (with reservations)"
+        // is not a pass: a limiting phrase right after the
+        // token downgrades to unrecognized (retry), never pass.
+        if verdict == .pass {
+            let window = String(after.prefix(60)).lowercased()
+            let limiters = ["but ", "however", "do not merge",
+                            "don't merge", "not pass",
+                            "with reservations", "with changes"]
+            if limiters.contains(where: { window.contains($0) }) {
+                return nil
+            }
+        }
+        return verdict
     }
 
     /// Delivery block a worker may append; plain text is also accepted.
@@ -773,28 +790,57 @@ enum WorkflowPlanParser {
         if let last = blocks.last {
             return last
         }
-        // Bare JSON embedded in prose: outermost span.
-        let firstBrace = capped.firstIndex(of: "{")
-        let firstBracket = capped.firstIndex(of: "[")
-        let start: String.Index?
-        switch (firstBrace, firstBracket) {
-        case let (brace?, bracket?): start = min(brace, bracket)
-        case let (brace?, nil): start = brace
-        case let (nil, bracket?): start = bracket
-        case (nil, nil): start = nil
+        // Bare JSON embedded in prose: bracket-balanced,
+        // string/escape-aware candidate scan. The old
+        // first-open-to-last-close span broke whenever the
+        // prose around the JSON contained [brackets]/{braces}.
+        // Every matched pair is a candidate; prefer the last
+        // parseable one carrying a known payload key.
+        let chars = Array(capped)
+        var stack: [(ch: Character, at: Int)] = []
+        var spans: [(Int, Int)] = []
+        var inString = false
+        var escaped = false
+        for i in chars.indices {
+            let c = chars[i]
+            if inString {
+                if escaped { escaped = false }
+                else if c == "\\" { escaped = true }
+                else if c == "\"" { inString = false }
+                continue
+            }
+            switch c {
+            case "\"":
+                inString = true
+            case "{", "[":
+                if stack.count < 512 { stack.append((c, i)) }
+            case "}", "]":
+                let want: Character = c == "}" ? "{" : "["
+                if let top = stack.last, top.ch == want {
+                    stack.removeLast()
+                    spans.append((top.at, i))
+                    if spans.count > 400 { spans.removeFirst(200) }
+                }
+            default:
+                break
+            }
         }
-        guard let start else { return nil }
-        let lastBrace = capped.lastIndex(of: "}")
-        let lastBracket = capped.lastIndex(of: "]")
-        let end: String.Index?
-        switch (lastBrace, lastBracket) {
-        case let (brace?, bracket?): end = max(brace, bracket)
-        case let (brace?, nil): end = brace
-        case let (nil, bracket?): end = bracket
-        case (nil, nil): end = nil
+        let knownKeys = ["nodes", "verdict", "decision", "result",
+                         "conclusion", "output", "deliverable",
+                         "content", "summary"]
+        var fallback: String?
+        for (lo, hi) in spans.reversed() {
+            let candidate = String(chars[lo...hi])
+            guard let data = candidate.data(using: .utf8),
+                  let object = try? JSONSerialization
+                      .jsonObject(with: data) else { continue }
+            if let dict = object as? [String: Any],
+               knownKeys.contains(where: { dict[$0] != nil }) {
+                return candidate
+            }
+            if fallback == nil { fallback = candidate }
         }
-        guard let end, end > start else { return nil }
-        return String(capped[start...end])
+        return fallback
     }
 
     static func sanitizeID(_ raw: String?) -> String? {
@@ -1115,13 +1161,16 @@ enum WorkflowPrompts {
 // Encoding stays synthesized (all keys written).
 
 private struct LossyDecodableArray<Element: Decodable>: Decodable {
-    var elements: [Element] = []; init() {}
+    var elements: [Element] = []
+    var skippedCount = 0
+    init() {}
     init(from decoder: Decoder) throws {
         var container = try decoder.unkeyedContainer()
         while !container.isAtEnd {
             if let element = try? container.decode(Element.self) {
                 elements.append(element)
             } else {
+                skippedCount += 1
                 // Skip the bad element without losing the rest.
                 _ = try? container.decode(
                     LossyDecodableArray<Bool>.Skip.self
@@ -1166,7 +1215,16 @@ extension WorkflowNode {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = c.tolerant(String.self, forKey: .id, default: "")
+        // Node identity is strict (P2-6): an empty/default id
+        // collides across nodes and corrupts DAG addressing;
+        // throwing routes the store file to quarantine/.bak.
+        id = try c.decode(String.self, forKey: .id)
+        guard !id.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .id, in: c,
+                debugDescription: "empty workflow node id"
+            )
+        }
         title = c.tolerant(String.self, forKey: .title, default: "")
         instructions = c.tolerant(
             String.self, forKey: .instructions, default: ""
@@ -1302,14 +1360,14 @@ extension WorkflowRun {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = c.tolerant(UUID.self, forKey: .id, default: UUID())
+        id = try c.decode(UUID.self, forKey: .id)
         title = c.tolerant(String.self, forKey: .title, default: "")
         task = c.tolerant(String.self, forKey: .task, default: "")
         participantIDs = c.tolerant(
             [UUID].self, forKey: .participantIDs, default: []
         )
-        plannerAccountID = c.tolerant(
-            UUID.self, forKey: .plannerAccountID, default: UUID()
+        plannerAccountID = try c.decode(
+            UUID.self, forKey: .plannerAccountID
         )
         status = WorkflowRunStatus(
             rawValue: c.tolerant(
@@ -1321,11 +1379,19 @@ extension WorkflowRun {
                 String.self, forKey: .phase, default: "planning"
             )
         ) ?? .planning
-        nodes = c.tolerant(
+        // A skipped node silently breaks DAG dependencies;
+        // fail the whole file so quarantine/.bak takes over.
+        let decodedNodes = try c.decodeIfPresent(
             LossyDecodableArray<WorkflowNode>.self,
-            forKey: .nodes,
-            default: LossyDecodableArray<WorkflowNode>()
-        ).elements
+            forKey: .nodes
+        ) ?? LossyDecodableArray<WorkflowNode>()
+        guard decodedNodes.skippedCount == 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .nodes, in: c,
+                debugDescription: "undecodable workflow node"
+            )
+        }
+        nodes = decodedNodes.elements
         graphVersion = max(
             1, c.tolerant(Int.self, forKey: .graphVersion, default: 1)
         )
@@ -1394,7 +1460,7 @@ extension WorkflowTemplate {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = c.tolerant(UUID.self, forKey: .id, default: UUID())
+        id = try c.decode(UUID.self, forKey: .id)
         name = c.tolerant(String.self, forKey: .name, default: "")
         task = c.tolerant(String.self, forKey: .task, default: "")
         participantIDs = c.tolerant(

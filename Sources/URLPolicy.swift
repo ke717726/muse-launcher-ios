@@ -75,7 +75,10 @@ enum URLPolicy {
     /// (56 P2-12). Subdomains and usercontent hosts prompt.
 
     static func hostMatches(_ host: String, domains: [String]) -> Bool {
-        let normalized = host.lowercased()
+        var normalized = host.lowercased()
+        // FQDN root dot: muse.ai. == muse.ai (one dot only;
+        // muse.ai.. stays unmatched).
+        if normalized.hasSuffix(".") { normalized.removeLast() }
         return domains.contains { domain in
             normalized == domain || normalized.hasSuffix("." + domain)
         }

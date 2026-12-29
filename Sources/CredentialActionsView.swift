@@ -76,6 +76,15 @@ enum DeviceOwnerAuth {
     }
 }
 
+/// P2-8: .musecred opened from Files lands here; the
+/// credential view consumes it once accounts are loaded.
+@MainActor
+enum ExternalCredentialInbox {
+    static var pendingData: Data?
+    static let arrived = Notification.Name(
+        "ml.externalCredentialArrived")
+}
+
 struct CredentialActionsView: View {
     @ObservedObject var store: AccountStore
     var showExport: Bool = true
@@ -174,8 +183,24 @@ struct CredentialActionsView: View {
             ) { result in
                 handlePickedFile(result)
             }
+            .task {
+                if let data = ExternalCredentialInbox.pendingData {
+                    ExternalCredentialInbox.pendingData = nil
+                    pendingImportData = data
+                    presentSheet(.importPassword)
+                }
+            }
             .alert(resultTitle, isPresented: $showingResult) {
-                Button(store.t("ok"), role: .cancel) {}
+                if pendingImportData != nil {
+                    Button(store.t("retry")) {
+                        presentAfterPickerDismissal {
+                            presentSheet(.importPassword)
+                        }
+                    }
+                }
+                Button(store.t("ok"), role: .cancel) {
+                    pendingImportData = nil
+                }
             } message: {
                 Text(resultMessage)
             }
@@ -645,7 +670,6 @@ struct CredentialActionsView: View {
             )
             return
         }
-        pendingImportData = nil
         isWorking = true
         Task {
             defer { isWorking = false }
@@ -662,10 +686,13 @@ struct CredentialActionsView: View {
                     )
                     return
                 }
+                pendingImportData = nil
                 pendingImported = imported
                 isWorking = false
                 presentSheet(.importPreview)
             } catch {
+                // Keep pendingImportData so a mistyped password
+                // can be retried without re-picking the file.
                 isWorking = false
                 showResult(
                     title: store.t("import_credentials"),

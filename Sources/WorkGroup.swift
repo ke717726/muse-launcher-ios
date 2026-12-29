@@ -134,8 +134,10 @@ extension WorkGroup {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = ((try? c.decodeIfPresent(UUID.self, forKey: .id))
-            ?? nil) ?? UUID()
+        // Identity fields decode strictly (P2-6): a random
+        // UUID would bypass decodeWorkGroups' skipped/raw
+        // fallback and permanently pollute accounts.json.
+        id = try c.decode(UUID.self, forKey: .id)
         name = ((try? c.decodeIfPresent(String.self, forKey: .name))
             ?? nil) ?? ""
         memberIDs = ((try? c.decodeIfPresent(
@@ -161,11 +163,8 @@ extension MergedThreadRecord {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        groupID = ((try? c.decodeIfPresent(UUID.self, forKey: .groupID))
-            ?? nil) ?? UUID()
-        accountID = ((try? c.decodeIfPresent(
-            UUID.self, forKey: .accountID
-        )) ?? nil) ?? UUID()
+        groupID = try c.decode(UUID.self, forKey: .groupID)
+        accountID = try c.decode(UUID.self, forKey: .accountID)
         accountName = ((try? c.decodeIfPresent(
             String.self, forKey: .accountName
         )) ?? nil) ?? ""

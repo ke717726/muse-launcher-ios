@@ -706,6 +706,81 @@ final class SharedSpaceStore: ObservableObject {
         return ok
     }
 
+    /// Explicit degraded-space recovery (P2-5). The UI used
+    /// to promise "adding a file rebuilds the manifest" while
+    /// importEntry refused degraded spaces, leaving deletion
+    /// (and total file loss) as the only exit. Recovery keeps
+    /// the filtered in-memory entries when present; when the
+    /// manifest was unreadable it rebuilds entries from the
+    /// files actually on disk. writeJSON archives a corrupt
+    /// main aside / rotates a decodable one into .bak, so the
+    /// original manifest bytes are preserved either way. Any
+    /// failure restores the degraded flag and in-memory list.
+    @discardableResult
+    func recoverDegradedSpace(spaceID: UUID) -> Bool {
+        guard isLoaded, !isIndexBlocked,
+              degradedSpaceIDs.contains(spaceID),
+              space(id: spaceID) != nil,
+              !deletedSpaceIDs.contains(spaceID) else {
+            saveError = "save_failed"
+            return false
+        }
+        let previous = entriesBySpace[spaceID] ?? []
+        var recovered = previous
+        if recovered.isEmpty {
+            let directory = filesDirectory(spaceID)
+            let names = (try? FileManager.default
+                .contentsOfDirectory(atPath: directory.path)) ?? []
+            var seen: Set<String> = []
+            recovered = names.sorted().compactMap { name in
+                guard !name.hasPrefix("."),
+                      seen.insert(name.lowercased()).inserted
+                else { return nil }
+                let url = directory.appendingPathComponent(name)
+                let attributes = try? FileManager.default
+                    .attributesOfItem(atPath: url.path)
+                guard (attributes?[.type] as? FileAttributeType)
+                        == .typeRegular else { return nil }
+                let size = min(
+                    max(
+                        (attributes?[.size] as? NSNumber)?
+                            .int64Value ?? 0, 0
+                    ),
+                    Self.maxFileSize
+                )
+                let modified = attributes?[.modificationDate]
+                    as? Date ?? Date()
+                return SharedFileEntry(
+                    id: UUID(),
+                    fileName: name,
+                    storedFileName: name,
+                    size: size,
+                    kind: SharedFileKind.detect(
+                        fileName: name, mimeType: ""
+                    ),
+                    mimeType: "",
+                    summary: "",
+                    sourceAccountID: nil,
+                    sourceAccountName: nil,
+                    createdAt: modified
+                )
+            }
+            recovered = Array(
+                recovered.prefix(Self.maxEntriesPerSpace)
+            )
+        }
+        entriesBySpace[spaceID] = recovered
+        degradedSpaceIDs.remove(spaceID)
+        guard persistManifest(spaceID: spaceID) else {
+            entriesBySpace[spaceID] = previous
+            degradedSpaceIDs.insert(spaceID)
+            saveError = "save_failed"
+            return false
+        }
+        saveError = nil
+        return true
+    }
+
     @discardableResult
     private func persistManifest(spaceID: UUID) -> Bool {
         // A deleted space's manifest must never be rewritten
@@ -1786,6 +1861,9 @@ final class SharedSpaceStore: ObservableObject {
         do {
             try fm.copyItem(at: sourceURL, to: destination)
             excludeFromBackup(destination)
+            try? fm.setAttributes(
+                [.protectionKey: FileProtectionType.complete],
+                ofItemAtPath: destination.path)
             return destination
         } catch {
             return nil
@@ -1804,7 +1882,9 @@ final class SharedSpaceStore: ObservableObject {
             in: directory
         )
         do {
-            try data.write(to: destination, options: [.atomic])
+            try data.write(
+                to: destination,
+                options: [.atomic, .completeFileProtection])
             excludeFromBackup(destination)
             return destination
         } catch {
@@ -1869,8 +1949,8 @@ final class SharedSpaceStore: ObservableObject {
         guard let space = self.space(id: spaceID) else { return nil }
         // A degraded space's entry list is unknown, not empty:
         // exporting it would stage a complete-looking archive
-        // with none of the files. Refuse until the manifest is
-        // rebuilt by adding a file (corrupt copy archived aside).
+        // with none of the files. Refuse until the user runs
+        // recoverDegradedSpace (corrupt copy archived aside).
         guard !degradedSpaceIDs.contains(spaceID) else { return nil }
         let spaceEntries = entries(for: spaceID)
         // Export cap (matches the import cap, so an export always
@@ -1986,6 +2066,9 @@ final class SharedSpaceStore: ObservableObject {
             return nil
         }
         excludeFromBackup(tmp)
+        try? fm.setAttributes(
+            [.protectionKey: FileProtectionType.complete],
+            ofItemAtPath: tmp.path)
         // Rename onto a name no earlier staged file holds. The
         // move itself refuses to overwrite, so a name taken by a
         // concurrent export just retries with the next suffix.
@@ -2372,7 +2455,9 @@ final class SharedSpaceStore: ObservableObject {
         }
         var total: Int64 = 0
         for entry in archive {
-            if entry.path.contains("..") || entry.path.hasPrefix("/") {
+            if entry.path.split(separator: "/").contains("..")
+                || entry.path.contains("\\")
+                || entry.path.hasPrefix("/") {
                 return .failure(.invalidArchive)
             }
             if entry.size > maxFileSize {
@@ -2429,7 +2514,9 @@ final class SharedSpaceStore: ObservableObject {
             let name = (raw["name"] as? String) ?? (raw["title"] as? String) ?? ""
             let filePath = (raw["file"] as? String) ?? (raw["path"] as? String) ?? ""
             guard !name.isEmpty, !filePath.isEmpty,
-                  !filePath.contains(".."), !filePath.hasPrefix("/") else {
+                  !filePath.split(separator: "/").contains(".."),
+                  !filePath.contains("\\"),
+                  !filePath.hasPrefix("/") else {
                 return .failure(.invalidArchive)
             }
             let resolvedPath: String

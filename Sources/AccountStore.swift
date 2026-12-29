@@ -1371,7 +1371,7 @@ final class AccountStore: ObservableObject {
             ]
             return entry
         }
-        guard let innerData = try? JSONSerialization.data(withJSONObject: inner),
+        guard let innerData = try? JSONSerialization.data(withJSONObject: inner, options: [.sortedKeys]),
               let listString = String(data: innerData, encoding: .utf8) else {
             return nil
         }
@@ -2627,6 +2627,8 @@ final class AccountStore: ObservableObject {
         // this account must now abort without touching the
         // store mapping or resurrecting a deleted store.
         CookieService.markAccountDeleted(id)
+        CredentialService.forgetKeychainQueue(accountID: id)
+        lastLoginProbeAt.removeValue(forKey: id)
         loginStates.removeValue(forKey: id)
         loginStateProbeTokens.removeValue(forKey: id)
         // Surface credential-cleanup failures instead of
@@ -2749,16 +2751,19 @@ final class AccountStore: ObservableObject {
                                 let legacyRemaining =
                                     cleanupDeadline
                                         .timeIntervalSinceNow
+                                // No `await` on the RHS of `&&`:
+                                // it is an autoclosure and cannot
+                                // suspend. Keep the short-circuit
+                                // by branching instead.
                                 if legacyRemaining > 0 {
                                     removed = await removeDataStore(
                                         identifier: legacyID,
                                         timeout: legacyRemaining
                                     )
-                            } else {
+                                } else {
                                     removed = false
                                 }
-                               }
-                            
+                            }
                             if !removed, attempt < 6 {
                                 let pause = min(
                                     0.25,
@@ -2910,6 +2915,18 @@ final class AccountStore: ObservableObject {
                     ))
                 }
             }.value
+            // All-or-nothing (P2-11): a failed avatar write
+            // aborts the import instead of silently importing
+            // that account without its chosen avatar.
+            if results.contains(where: { $0.fileName == nil }) {
+                for result in results {
+                    if let fileName = result.fileName {
+                        deleteAvatarImage(fileName: fileName)
+                    }
+                }
+                saveError = t("save_failed")
+                return []
+            }
             for result in results {
                 guard let fileName = result.fileName else { continue }
                 missingAvatarFiles.remove(fileName)
@@ -2974,7 +2991,7 @@ final class AccountStore: ObservableObject {
                 // moved on. Re-commit current memory (without
                 // the import) so disk and the reported
                 // failure agree, then clean up avatars.
-                _ = await commitAsyncCandidate(
+                let compensation = await commitAsyncCandidate(
                     accounts: accounts,
                     selectedID: selectedAccountID,
                     nextSeq: nextSeq,
@@ -2983,7 +3000,16 @@ final class AccountStore: ObservableObject {
                     baseNextSeq: nextSeq
                 )
                 saveError = t("save_failed")
-                writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
+                // Only delete avatars once disk is confirmed
+                // to hold the non-import state (P2-11); if the
+                // compensation did not land, disk may still
+                // reference these files -- orphaned files are
+                // reclaimable, dangling references are not.
+                if case .success = compensation {
+                    writtenFiles.forEach {
+                        deleteAvatarImage(fileName: $0)
+                    }
+                }
                 return []
             }
         }

@@ -58,6 +58,26 @@ struct MuseLauncherApp: App {
                 initialSnapshot: initialSnapshot
             )
             .onAppear { AppMetrics.endColdStart() }
+            .onOpenURL { url in
+                guard url.isFileURL,
+                      url.pathExtension.lowercased()
+                          == "musecred" else { return }
+                let scoped =
+                    url.startAccessingSecurityScopedResource()
+                defer {
+                    if scoped {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                }
+                guard let data = ZipArchive.readBounded(
+                    url: url,
+                    limit: CredentialArchive.maxFileLength
+                ), !data.isEmpty else { return }
+                ExternalCredentialInbox.pendingData = data
+                NotificationCenter.default.post(
+                    name: ExternalCredentialInbox.arrived,
+                    object: nil)
+            }
         }
     }
 }

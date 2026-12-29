@@ -28,7 +28,10 @@ enum LocalPasteboard {
         }
         UIPasteboard.general.setItems(
             [["public.png": data]],
-            options: [.localOnly: true]
+            options: [
+                .localOnly: true,
+                .expirationDate: Date().addingTimeInterval(600),
+            ]
         )
     }
 }
@@ -443,9 +446,10 @@ enum L10n {
             en: "All bound accounts were deleted: preview, share, export or delete still work, but feeding and importing are disabled."
         ),
         "space_degraded": Entry(zh: "空间数据损坏", en: "Space data damaged"),
+        "space_recover_manifest": Entry(zh: "恢复空间清单", en: "Recover Manifest"),
         "space_degraded_note": Entry(
-            zh: "该空间的清单文件损坏，文件保留在磁盘上但暂不显示，导出已暂停；新增文件会重建清单，损坏的清单会另存保留、不会覆盖备份。",
-            en: "This space's manifest is damaged. Files remain on disk but are hidden and export is paused; adding a file rebuilds the manifest, archiving the damaged copy aside without overwriting the backup."
+            zh: "该空间的清单文件损坏，文件保留在磁盘上，导出已暂停；点「恢复空间清单」重建清单，损坏的清单会另存保留、不会覆盖备份。请勿删除空间。",
+            en: "This space's manifest is damaged. Files remain on disk and export is paused; tap Recover Manifest to rebuild it, archiving the damaged copy aside without overwriting the backup. Do not delete the space."
         ),
         "space_preview": Entry(zh: "预览", en: "Preview"),
         "space_share": Entry(zh: "分享", en: "Share"),
@@ -572,6 +576,7 @@ enum L10n {
         "workflow_parse_no_json": Entry(zh: "回复里找不到 JSON", en: "No JSON found in the reply"),
         "workflow_parse_no_nodes": Entry(zh: "JSON 里没有子任务列表", en: "No subtask list in the JSON"),
         "workflow_parse_node_count": Entry(zh: "子任务数量不合法（1–30）", en: "Invalid subtask count (1-30)"),
+        "workflow_parse_invalid_id": Entry(zh: "子任务 id 不合法", en: "Invalid subtask id"),
         "workflow_parse_duplicate_id": Entry(zh: "子任务 id 重复或与已完成节点重名", en: "Duplicate subtask id, or reuse of a committed id"),
         "workflow_parse_empty_node": Entry(zh: "有子任务标题或说明为空", en: "A subtask has an empty title or instructions"),
         "workflow_parse_bad_dependency": Entry(zh: "依赖引用不存在或指向自己", en: "Dependency references a missing node or itself"),

@@ -4751,9 +4751,19 @@ final class WebViewStore: ObservableObject {
         if host.contains(":") {
             return false
         }
-        let labels = host.split(separator: ".")
-        if labels.count == 4,
-           labels.allSatisfy({ UInt8($0) != nil }) {
+        // Non-standard IPv4 forms (2130706433, 127.1,
+        // 0177.0.0.1, 0x7f000001) resolve to loopback in
+        // inet_aton-style parsers; reject anything IP-shaped
+        // that is not a plain public name.
+        let labels = host.split(
+            separator: ".", omittingEmptySubsequences: false)
+        if labels.contains(where: {
+            $0.lowercased().hasPrefix("0x")
+        }) {
+            return false
+        }
+        if host.allSatisfy({ $0.isASCII
+            && ($0.isNumber || $0 == ".") }) {
             return false
         }
         return true

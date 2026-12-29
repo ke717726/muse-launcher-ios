@@ -167,12 +167,18 @@ enum UpdateChecker {
         guard let core = parts.first, !core.isEmpty else { return false }
         let segments = core.split(separator: ".", omittingEmptySubsequences: false)
         guard !segments.isEmpty,
-              segments.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) else {
+              segments.allSatisfy({ !$0.isEmpty && $0.allSatisfy {
+                  $0.isASCII && $0.isNumber
+              } }) else {
             return false
         }
         if parts.count > 1 {
             let prerelease = parts[1]
             guard !prerelease.isEmpty,
+                  prerelease.split(
+                      separator: ".",
+                      omittingEmptySubsequences: false
+                  ).allSatisfy({ !$0.isEmpty }),
                   prerelease.allSatisfy({
                       $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-")
                   }) else {

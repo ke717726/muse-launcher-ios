@@ -430,6 +430,14 @@ enum CredentialService {
         return queue.sync(execute: work)
     }
 
+    /// Drop the per-account queue on deletion; in-flight
+    /// closures hold their own queue reference and finish.
+    nonisolated static func forgetKeychainQueue(accountID: UUID) {
+        keychainQueueLock.lock()
+        keychainQueues[accountID] = nil
+        keychainQueueLock.unlock()
+    }
+
     @MainActor
     private static func enqueuePending(
         accountID: UUID,

@@ -19,6 +19,7 @@
 // overwrites the fields it actually found.
 
 import Combine
+import CoreFoundation
 import Foundation
 import WebKit
 
@@ -466,7 +467,9 @@ enum AccountQuotaProbe {
             return parsed
         }
         func amount(_ key: String) -> Double? {
-            guard let number = object[key] as? NSNumber else { return nil }
+            guard let number = object[key] as? NSNumber,
+                  CFGetTypeID(number as CFTypeRef)
+                      != CFBooleanGetTypeID() else { return nil }
             let value = number.doubleValue
             guard value.isFinite, value >= 0, value <= 1e9 else {
                 return nil

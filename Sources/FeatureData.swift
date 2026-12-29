@@ -24,17 +24,28 @@ struct LossyElement<T: Decodable>: Decodable {
     }
 }
 
-/// Archives unreadable bytes once under `<key>.corrupt`.
+/// Archives unreadable bytes under `<key>.corrupt`, rotating
+/// up to 3 generations (P2-7: the old write-once archive kept
+/// only the earliest corruption forever, so later losses were
+/// unrecoverable). Identical bytes are not re-archived.
 /// Returns true when an archive copy exists afterwards.
 @discardableResult
 func archiveCorruptDefaults(_ data: Data, key: String) -> Bool {
     let corruptKey = key + ".corrupt"
-    if UserDefaults.standard.data(forKey: corruptKey) != nil {
+    let clipped = Data(data.prefix(1_000_000))
+    if UserDefaults.standard.data(forKey: corruptKey) == clipped {
         return true
     }
-    UserDefaults.standard.set(
-        Data(data.prefix(1_000_000)), forKey: corruptKey
-    )
+    for generation in stride(from: 2, through: 1, by: -1) {
+        let from = generation == 1
+            ? corruptKey : corruptKey + ".\(generation)"
+        if let previous = UserDefaults.standard.data(forKey: from) {
+            UserDefaults.standard.set(
+                previous, forKey: corruptKey + ".\(generation + 1)"
+            )
+        }
+    }
+    UserDefaults.standard.set(clipped, forKey: corruptKey)
     return UserDefaults.standard.data(forKey: corruptKey) != nil
 }
 
@@ -405,6 +416,13 @@ enum CookieImportParser {
             let session = boolValue(dict["session"]) == true
             let expiryRaw = dict["expires"] ?? dict["expirationDate"]
                 ?? dict["expiry"] ?? dict["expiresUnixSeconds"]
+            // Present-but-unparseable expiry must not
+            // silently become a session cookie.
+            if !session, let expiryRaw,
+               !(expiryRaw is NSNull),
+               parseExpiry(expiryRaw) == nil {
+                return nil
+            }
             return RawRecord(
                 name: name,
                 value: value,
@@ -472,10 +490,6 @@ enum CookieImportParser {
         var overflow = 0
         for rawLine in text.split(separator: "\n",
                                   omittingEmptySubsequences: false) {
-            if records.count >= maxRecords {
-                overflow += 1
-                continue
-            }
             var line = String(rawLine)
             if line.hasSuffix("\r") { line.removeLast() }
             var httpOnly = false
@@ -487,6 +501,10 @@ enum CookieImportParser {
                 continue
             }
             if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                continue
+            }
+            if records.count >= maxRecords {
+                overflow += 1
                 continue
             }
             // domain, tailmatch, path, secure, expires, name, value
@@ -530,13 +548,13 @@ enum CookieImportParser {
         var overflow = 0
         for rawLine in text.split(separator: "\n",
                                   omittingEmptySubsequences: false) {
+            var line = String(rawLine)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
             if records.count >= maxRecords {
                 overflow += 1
                 continue
             }
-            var line = String(rawLine)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty { continue }
             let lower = line.lowercased()
             var isSetCookie = false
             if lower.hasPrefix("set-cookie:") {
@@ -560,12 +578,21 @@ enum CookieImportParser {
             guard !parts.isEmpty else { continue }
             // A Set-Cookie line has attributes after the first pair;
             // a Cookie header is pairs all the way down.
+            // "domain"/"path" are also ordinary cookie
+            // names in a Cookie header; treating them as
+            // Set-Cookie attributes silently dropped the
+            // rest of the line. Only unambiguous
+            // attributes (or bare Secure/HttpOnly) count
+            // without an explicit Set-Cookie: prefix.
             let attributeNames: Set<String> = [
-                "domain", "path", "expires", "max-age", "secure",
-                "httponly", "samesite", "partitioned",
+                "expires", "max-age", "samesite", "partitioned",
             ]
             let hasAttributes = isSetCookie || parts.dropFirst().contains {
-                attributeNames.contains(
+                let lower = $0.lowercased()
+                if lower == "secure" || lower == "httponly" {
+                    return true
+                }
+                return attributeNames.contains(
                     $0.split(separator: "=", maxSplits: 1)
                         .first.map { $0.lowercased() } ?? ""
                 )
@@ -774,7 +801,13 @@ enum CookieImportService {
             // relaunch; a persistent hatch_sess needs the stale copy
             // gone. Either way pending must mirror this import.
             let sessionArchive = cookies
-                .filter { $0.expiresDate == nil }
+                .filter {
+                    $0.expiresDate == nil
+                        && $0.name
+                            == CookieService.sessionCookieName
+                        && CookieService
+                            .isMuseCookieDomain($0.domain)
+                }
                 .compactMap(CredentialService.archiveCookie(from:))
             // Serialized with applyPending/restore on
             // CredentialService's per-account chain: a direct
@@ -1389,11 +1422,11 @@ final class DraftBoxStore: ObservableObject {
             decodeCacheLock.unlock()
             return ([], true)
         }
-        if elements.contains(where: { $0.value == nil }) {
-            // Preserve original bytes before any later save
-            // rewrites the list without the damaged elements.
-            archiveCorruptDefaults(data, key: key)
-        }
+        // Any dropped element (damaged, duplicate, over cap)
+        // blocks later persists (P2-7): the recovered subset
+        // stays readable, but overwriting the original key
+        // would silently erase the dropped records.
+        var dropped = elements.contains(where: { $0.value == nil })
         let decoded = elements.compactMap(\.value)
         var seen: Set<UUID> = []
         var total = 0
@@ -1402,7 +1435,10 @@ final class DraftBoxStore: ObservableObject {
             .filter({ $0.accountID == accountID })
             .sorted(by: { $0.updatedAt > $1.updatedAt }) {
             guard seen.insert(draft.id).inserted,
-                  result.count < maxDrafts else { continue }
+                  result.count < maxDrafts else {
+                dropped = true
+                continue
+            }
             draft.title = String(
                 draft.title.prefix(maxTitleCharacters)
             )
@@ -1410,16 +1446,22 @@ final class DraftBoxStore: ObservableObject {
                 draft.body.prefix(maxBodyCharacters)
             )
             if total + draft.body.count
-                > maxTotalBodyCharacters { continue }
+                > maxTotalBodyCharacters {
+                dropped = true
+                continue
+            }
             total += draft.body.count
             result.append(draft)
         }
+        if dropped {
+            archiveCorruptDefaults(data, key: key)
+        }
         decodeCacheLock.lock()
         decodeCache[key] = (
-            data: data, drafts: result, blocked: false
+            data: data, drafts: result, blocked: dropped
         )
         decodeCacheLock.unlock()
-        return (result, false)
+        return (result, dropped)
     }
 
     /// Account-deletion hook.
@@ -1801,13 +1843,13 @@ final class BookmarkStore: ObservableObject {
             lastPersistedBookmarks = bookmarks
             return
         }
-        loadBlocked = false
-        if elements.contains(where: { $0.value == nil }) {
-            archiveCorruptDefaults(data, key: Self.defaultsKey)
-        }
+        // Same P2-7 rule as drafts: any dropped element
+        // blocks persist so the original key is not silently
+        // overwritten with the trimmed subset.
+        var dropped = elements.contains(where: { $0.value == nil })
         let decoded = elements.compactMap(\.value)
         var seen: Set<UUID> = []
-        bookmarks = decoded
+        let filteredBookmarks = decoded
             .sorted { $0.createdAt > $1.createdAt }
             .filter { bookmark in
                 guard seen.insert(bookmark.id).inserted,
@@ -1815,9 +1857,21 @@ final class BookmarkStore: ObservableObject {
                           <= Self.maxURLCharacters,
                       Self.isBookmarkable(
                           URL(string: bookmark.urlString)
-                      ) else { return false }
+                      ) else {
+                    dropped = true
+                    return false
+                }
                 return true
             }
+        if filteredBookmarks.count > Self.maxBookmarks {
+            dropped = true
+        }
+        loadBlocked = dropped
+        if dropped {
+            archiveCorruptDefaults(data, key: Self.defaultsKey)
+            saveError = "save_failed"
+        }
+        bookmarks = filteredBookmarks
             .prefix(Self.maxBookmarks)
             .map { bookmark in
                 var bookmark = bookmark
@@ -1828,7 +1882,7 @@ final class BookmarkStore: ObservableObject {
             }
         Self.decodeCacheLock.lock()
         Self.decodeCache = (
-            data: data, bookmarks: bookmarks, blocked: false
+            data: data, bookmarks: bookmarks, blocked: dropped
         )
         Self.decodeCacheLock.unlock()
         lastPersistedBookmarks = bookmarks

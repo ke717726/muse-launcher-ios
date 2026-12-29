@@ -2454,7 +2454,7 @@ struct ContentView: View {
                     message: accountStore.t("feature_share_filled")
                 ))
             } else {
-                LocalPasteboard.setString(text)
+                LocalPasteboard.setString(text, sensitive: true)
                 showFeedNotice(FeedNotice(
                     title: accountStore.t(
                         "feature_share_received"
@@ -2739,6 +2739,10 @@ private struct ToolbarSheetHost: View {
                     store: accountStore, workflowStore: workflowStore
                 )
                 .opaqueSheetBackground()
+            }
+            .onReceive(NotificationCenter.default.publisher(
+                for: ExternalCredentialInbox.arrived)) { _ in
+                state.showingSettings = true
             }
             .sheet(isPresented: $state.showingSettings) {
                 SettingsView(
